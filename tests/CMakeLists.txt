@@ -129,6 +129,72 @@ set_tests_properties(crpc_test_rpc_lanes PROPERTIES TIMEOUT 300)
 set_tests_properties(crpc_test_io_connect_latency PROPERTIES
     TIMEOUT 120 RUN_SERIAL TRUE)
 
+# --- fmt negative-compile gate -----------------------------------------------
+# Keep try_compile compile-only: an executable target can fail at link time and
+# accidentally make valid format strings look rejected.
+set(CRPC_FMT_COMPILE_FAIL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/fmt_compile_fail")
+set(CRPC_FMT_MUST_FAIL
+    currency_needs_symbol.cpp
+    out_of_range.cpp
+    runtime_string_rejected.cpp
+    type_mismatch.cpp
+    unknown_specifier.cpp)
+set(CRPC_FMT_MUST_PASS valid_control.cpp)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+
+foreach(file ${CRPC_FMT_MUST_FAIL})
+    try_compile(CRPC_FMT_NEGATIVE_COMPILED
+        "${CMAKE_CURRENT_BINARY_DIR}/fmt_compile_fail/${file}"
+        "${CRPC_FMT_COMPILE_FAIL_DIR}/${file}"
+        CMAKE_FLAGS
+            "-DCMAKE_CXX_STANDARD=17"
+            "-DCMAKE_CXX_STANDARD_REQUIRED=ON"
+            "-DCMAKE_CXX_EXTENSIONS=OFF"
+            "-DINCLUDE_DIRECTORIES=${CMAKE_SOURCE_DIR}/include"
+        OUTPUT_VARIABLE CRPC_FMT_NEGATIVE_OUT)
+    if(CRPC_FMT_NEGATIVE_COMPILED)
+        message(FATAL_ERROR
+            "tests/fmt_compile_fail/${file} compiled but must not compile")
+    endif()
+    if(CRPC_FMT_NEGATIVE_OUT MATCHES "C1083"
+       OR CRPC_FMT_NEGATIVE_OUT MATCHES "LNK[0-9]"
+       OR CRPC_FMT_NEGATIVE_OUT MATCHES "No such file or directory"
+       OR CRPC_FMT_NEGATIVE_OUT MATCHES "file not found")
+        message(FATAL_ERROR
+            "tests/fmt_compile_fail/${file} failed for the wrong reason "
+            "(missing header or link error):\n${CRPC_FMT_NEGATIVE_OUT}")
+    endif()
+    if(CRPC_FMT_NEGATIVE_OUT MATCHES "UNRELATED_FMT_MARKER")
+        message(FATAL_ERROR
+            "tests/fmt_compile_fail/${file} failed for an unrelated reason:\n${CRPC_FMT_NEGATIVE_OUT}")
+    endif()
+    if(file STREQUAL "runtime_string_rejected.cpp")
+        if(NOT CRPC_FMT_NEGATIVE_OUT MATCHES "no matching function|cannot convert|no viable|not a member")
+            message(FATAL_ERROR
+                "tests/fmt_compile_fail/${file} failed without a format-wrapper diagnostic:\n${CRPC_FMT_NEGATIVE_OUT}")
+        endif()
+    else()
+        if(NOT CRPC_FMT_NEGATIVE_OUT MATCHES "static assertion failed|static_assert")
+            message(FATAL_ERROR
+                "tests/fmt_compile_fail/${file} failed without a static assertion:\n${CRPC_FMT_NEGATIVE_OUT}")
+        endif()
+    endif()
+endforeach()
+
+try_compile(CRPC_FMT_POSITIVE_COMPILED
+    "${CMAKE_CURRENT_BINARY_DIR}/fmt_compile_fail/${CRPC_FMT_MUST_PASS}"
+    "${CRPC_FMT_COMPILE_FAIL_DIR}/${CRPC_FMT_MUST_PASS}"
+    CMAKE_FLAGS
+        "-DCMAKE_CXX_STANDARD=17"
+        "-DCMAKE_CXX_STANDARD_REQUIRED=ON"
+        "-DCMAKE_CXX_EXTENSIONS=OFF"
+        "-DINCLUDE_DIRECTORIES=${CMAKE_SOURCE_DIR}/include"
+    OUTPUT_VARIABLE CRPC_FMT_POSITIVE_OUT)
+if(NOT CRPC_FMT_POSITIVE_COMPILED)
+    message(FATAL_ERROR
+        "tests/fmt_compile_fail/${CRPC_FMT_MUST_PASS} must compile but did not:\n${CRPC_FMT_POSITIVE_OUT}")
+endif()
+
 # --- C ABI smoke test --------------------------------------------------------
 # Compiled as C and linked against the (C++) library. LINKER_LANGUAGE CXX is
 # required because the library needs the C++ runtime at link time.
