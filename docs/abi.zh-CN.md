@@ -442,6 +442,9 @@ x64 上**断言该文件中列出的记录的绝对 `sizeof` 与关键 `offsetof
 - `::crpc::system::process_options`
 - `::crpc::system::process_result`
 - `::crpc::text::pinyin_options`
+- `::crpc::text::detail::fmt_spec`
+- `::crpc::text::fmt_arg`
+- `::crpc::text::runtime_format`
 - `::crpc::time::date_time`
 - `::crpc::time::local_time_options`
 - `::crpc::time::local_time_result`

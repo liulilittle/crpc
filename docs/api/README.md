@@ -415,6 +415,7 @@ without registering it here fails the suite.
 - [`text/case.hpp`](../../include/crpc/text/case.hpp)
 - [`text/number.hpp`](../../include/crpc/text/number.hpp)
 - [`text/string_ops.hpp`](../../include/crpc/text/string_ops.hpp)
+- [`text/fmt.hpp`](../../include/crpc/text/fmt.hpp) — `format`/`append_to` (compile-time checked via `CRPC_FMT`) and `format_runtime`/`append_to_runtime` (fail-closed), with D/X/F/E/N/P/C specifiers and width alignment.
 - [`text/utf.hpp`](../../include/crpc/text/utf.hpp)
 
 ### `crpc/ws`

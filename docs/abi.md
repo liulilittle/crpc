@@ -724,6 +724,9 @@ separately -- they surface through the parent record's serialisation.
 - `::crpc::system::process_options`
 - `::crpc::system::process_result`
 - `::crpc::text::pinyin_options`
+- `::crpc::text::detail::fmt_spec`
+- `::crpc::text::fmt_arg`
+- `::crpc::text::runtime_format`
 - `::crpc::time::date_time`
 - `::crpc::time::local_time_options`
 - `::crpc::time::local_time_result`

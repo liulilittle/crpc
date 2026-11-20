@@ -402,6 +402,7 @@ API 地图、快速开始、异步模型、错误处理与已知限制见
 - [`text/case.hpp`](../../include/crpc/text/case.hpp)
 - [`text/number.hpp`](../../include/crpc/text/number.hpp)
 - [`text/string_ops.hpp`](../../include/crpc/text/string_ops.hpp)
+- [`text/fmt.hpp`](../../include/crpc/text/fmt.hpp) — `CRPC_FMT` 编译期校验的 `format`/`append_to`，以及失败关闭的 `format_runtime`/`append_to_runtime`，支持 D/X/F/E/N/P/C 说明符与宽度对齐。
 - [`text/utf.hpp`](../../include/crpc/text/utf.hpp)
 
 ### `crpc/ws`
