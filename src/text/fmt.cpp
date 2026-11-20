@@ -73,11 +73,12 @@ status render_numeric(std::string& out, char letter, std::int32_t precision,
         char buffer[64];
         std::to_chars_result result{};
         if (letter == 'X') {
-            const std::uint64_t value = static_cast<std::uint64_t>(arg.i64_value);
+            const std::uint64_t value = arg.kind == fmt_kind::u64
+                                            ? arg.u64_value
+                                            : static_cast<std::uint64_t>(arg.i64_value);
             result = std::to_chars(buffer, buffer + sizeof(buffer), value, 16);
         } else if (arg.kind == fmt_kind::u64) {
-            const auto value = static_cast<std::uint64_t>(arg.i64_value);
-            result = std::to_chars(buffer, buffer + sizeof(buffer), value, 10);
+            result = std::to_chars(buffer, buffer + sizeof(buffer), arg.u64_value, 10);
         } else {
             result = std::to_chars(buffer, buffer + sizeof(buffer), arg.i64_value, 10);
         }
@@ -195,15 +196,26 @@ status render_spec(std::string& out, const fmt_spec& spec, const fmt_arg& arg) {
     }
 
     std::string staged;
+    if (spec.width == 0 && (spec.letter == '\0' || spec.letter == 'D') &&
+        (arg.kind == fmt_kind::i64 || arg.kind == fmt_kind::u64)) {
+        char buffer[32];
+        const std::to_chars_result converted = arg.kind == fmt_kind::u64
+            ? std::to_chars(buffer, buffer + sizeof(buffer), arg.u64_value, 10)
+            : std::to_chars(buffer, buffer + sizeof(buffer), arg.i64_value, 10);
+        if (converted.ec != std::errc()) {
+            return invalid("integer conversion failed");
+        }
+        const std::size_t count = static_cast<std::size_t>(converted.ptr - buffer);
+        if (count > out.max_size() - out.size()) {
+            return invalid("formatted output too large");
+        }
+        out.append(buffer, count);
+        return status{};
+    }
     status rendered;
-    if (spec.letter == '\0') {
-        rendered = render_default(staged, arg);
-    } else {
-        rendered = render_numeric(staged, spec.letter, spec.precision, arg);
-    }
-    if (!rendered.ok()) {
-        return rendered;
-    }
+    if (spec.letter == '\0') rendered = render_default(staged, arg);
+    else rendered = render_numeric(staged, spec.letter, spec.precision, arg);
+    if (!rendered.ok()) return rendered;
     if (staged.size() < static_cast<std::size_t>(spec.width)) {
         const std::size_t padding = static_cast<std::size_t>(spec.width) - staged.size();
         if (!can_append(staged, padding)) {

@@ -48,6 +48,7 @@
 #define CRPC_TEXT_FMT_HPP
 
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -331,6 +332,7 @@ constexpr std::array<fmt_spec, Cap> parse_literal(std::string_view text) {
     std::size_t used = 0;
     std::size_t i = 0;
     std::size_t literal_start = 0;
+    bool ended_with_placeholder = false;
     while (i < text.size()) {
         const char ch = text[i];
         if (ch == '}') {
@@ -352,6 +354,7 @@ constexpr std::array<fmt_spec, Cap> parse_literal(std::string_view text) {
             lit.literal_len = static_cast<std::uint32_t>(i - literal_start);
             specs[used++] = lit;
         }
+        ended_with_placeholder = false;
         ++i;
         std::uint32_t index = 0;
         while (i < text.size() && is_digit(text[i])) {
@@ -390,6 +393,7 @@ constexpr std::array<fmt_spec, Cap> parse_literal(std::string_view text) {
             specs[used++] = spec;
         }
         literal_start = i;
+        ended_with_placeholder = true;
     }
     if (literal_start < text.size() && used < Cap) {
         fmt_spec lit;
@@ -397,6 +401,8 @@ constexpr std::array<fmt_spec, Cap> parse_literal(std::string_view text) {
         lit.literal = text.data() + literal_start;
         lit.literal_len = static_cast<std::uint32_t>(text.size() - literal_start);
         specs[used++] = lit;
+    } else if (!text.empty() && ended_with_placeholder && used < Cap) {
+        specs[used++] = fmt_spec{};
     }
     return specs;
 }
@@ -416,6 +422,9 @@ std::string format(S, Args&&... args) {
     std::string out;
     for (const auto& entry : specs) {
         const auto& spec = entry;
+        if (spec.kind == detail::spec_kind::literal && spec.literal_len == 0) {
+            break;
+        }
         if (spec.kind == detail::spec_kind::literal) {
             for (std::uint32_t i = 0; i < spec.literal_len; ++i) {
                 const char ch = spec.literal[i];
@@ -429,8 +438,67 @@ std::string format(S, Args&&... args) {
             }
             continue;
         }
+        const fmt_arg& arg = argv[spec.arg_index];
+        if ((spec.letter == '\0' || spec.letter == 'D') && spec.width == 0 &&
+            (arg.kind == fmt_kind::i64 || arg.kind == fmt_kind::u64)) {
+            char buffer[32];
+            const std::to_chars_result converted =
+                arg.kind == fmt_kind::u64
+                    ? std::to_chars(buffer, buffer + sizeof(buffer), arg.u64_value, 10)
+                    : std::to_chars(buffer, buffer + sizeof(buffer), arg.i64_value, 10);
+            if (converted.ec != std::errc() ||
+                static_cast<std::size_t>(converted.ptr - buffer) > out.max_size() - out.size()) {
+                return std::string();
+            }
+            out.append(buffer, static_cast<std::size_t>(converted.ptr - buffer));
+            continue;
+        }
         if (!detail::render_spec(out, spec, argv[spec.arg_index]).ok()) {
             return std::string();
+        }
+    }
+    return out;
+}
+
+template <class S, class T,
+          std::enable_if_t<(std::is_integral<std::remove_cv_t<std::remove_reference_t<T>>>::value &&
+                            !std::is_same<std::remove_cv_t<std::remove_reference_t<T>>, bool>::value &&
+                            !std::is_same<std::remove_cv_t<std::remove_reference_t<T>>, char>::value), int> = 0>
+std::string format(S, T&& value) {
+    static_assert(detail::kind_of<T>() == fmt_kind::i64 || detail::kind_of<T>() == fmt_kind::u64,
+                  "integer format overload requires an integer");
+    constexpr std::string_view text = S::str();
+    constexpr std::array<fmt_kind, 1> kinds = {detail::kind_of<T>()};
+    static_assert(detail::validate(text, kinds),
+                  "format string does not match the argument list");
+    constexpr auto specs = detail::parse_literal<2 * (text.size() + 2)>(text);
+    std::string out;
+    for (const auto& entry : specs) {
+        const auto& spec = entry;
+        if (spec.kind == detail::spec_kind::literal && spec.literal_len == 0) break;
+        if (spec.kind == detail::spec_kind::literal) {
+            for (std::uint32_t i = 0; i < spec.literal_len; ++i) {
+                const char ch = spec.literal[i];
+                if ((ch == '{' || ch == '}') && i + 1 < spec.literal_len && spec.literal[i + 1] == ch) {
+                    out.push_back(ch);
+                    ++i;
+                } else out.push_back(ch);
+            }
+            continue;
+        }
+        if (spec.width == 0 && (spec.letter == '\0' || spec.letter == 'D')) {
+            char buffer[32];
+            const auto converted = [&]() {
+                if constexpr (std::is_signed<std::remove_cv_t<std::remove_reference_t<T>>>::value)
+                    return std::to_chars(buffer, buffer + sizeof(buffer), static_cast<std::int64_t>(value), 10);
+                else
+                    return std::to_chars(buffer, buffer + sizeof(buffer), static_cast<std::uint64_t>(value), 10);
+            }();
+            if (converted.ec != std::errc()) return std::string();
+            out.append(buffer, static_cast<std::size_t>(converted.ptr - buffer));
+        } else {
+            const std::array<fmt_arg, 1> argv = {detail::fmt_arg_from(value)};
+            if (!detail::render_spec(out, spec, argv[0]).ok()) return std::string();
         }
     }
     return out;
