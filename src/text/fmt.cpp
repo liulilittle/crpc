@@ -5,6 +5,21 @@
 #include <cmath>
 #include <cstring>
 #include <system_error>
+#include <array>
+#include <limits>
+
+namespace {
+
+crpc::status parse_error(std::size_t offset, const char* reason) {
+    std::string message = reason;
+    message += " at offset ";
+    message += std::to_string(offset);
+    return crpc::status{crpc::rpc_code::invalid_argument, std::move(message)};
+}
+
+bool digit(char ch) noexcept { return ch >= '0' && ch <= '9'; }
+
+} // namespace
 
 namespace crpc {
 namespace text {
@@ -194,10 +209,10 @@ status render_spec(std::string& out, const fmt_spec& spec, const fmt_arg& arg) {
         if (!can_append(staged, padding)) {
             return invalid("formatted output too large");
         }
-        if (spec.left_align) {
-            staged.append(padding, ' ');
-        } else {
-            staged.insert(0, padding, ' ');
+            if (spec.left_align) {
+                staged.append(padding, ' ');
+            } else {
+                staged.insert(0, padding, ' ');
         }
     }
     if (!append_checked(out, staged)) {
@@ -206,6 +221,199 @@ status render_spec(std::string& out, const fmt_spec& spec, const fmt_arg& arg) {
     return status{};
 }
 
+result<std::size_t> parse_runtime_size(std::string_view text, span<fmt_spec> out) {
+    std::size_t i = 0;
+    std::size_t used = 0;
+    std::size_t literal_start = 0;
+    auto emit_literal = [&](std::size_t start, std::size_t end) -> status {
+        if (start == end) {
+            return status{};
+        }
+        if (used < out.size()) {
+            fmt_spec spec;
+            spec.kind = spec_kind::literal;
+            spec.literal = text.data() + start;
+            spec.literal_len = static_cast<std::uint32_t>(end - start);
+            out[used] = spec;
+        }
+        ++used;
+        return status{};
+    };
+    while (i < text.size()) {
+        if (text[i] == '}') {
+            if (i + 1 < text.size() && text[i + 1] == '}') {
+                const status emitted = emit_literal(literal_start, i);
+                if (!emitted.ok()) return emitted.code();
+                const std::size_t escaped_start = i;
+                if (used < out.size()) {
+                    fmt_spec escaped;
+                    escaped.kind = spec_kind::literal;
+                    escaped.literal = text.data() + escaped_start;
+                    escaped.literal_len = 1;
+                    out[used] = escaped;
+                }
+                ++used;
+                i += 2;
+                literal_start = i;
+                continue;
+            }
+            return parse_error(i, "stray '}'").error();
+        }
+        if (text[i] != '{') {
+            ++i;
+            continue;
+        }
+        if (i + 1 < text.size() && text[i + 1] == '{') {
+            const status emitted = emit_literal(literal_start, i);
+            if (!emitted.ok()) return emitted.code();
+            if (used < out.size()) {
+                fmt_spec escaped;
+                escaped.kind = spec_kind::literal;
+                    escaped.literal = text.data() + i;
+                escaped.literal_len = 1;
+                out[used] = escaped;
+            }
+            ++used;
+            i += 2;
+            literal_start = i;
+            continue;
+        }
+        const std::size_t open = i;
+        const status emitted = emit_literal(literal_start, open);
+        if (!emitted.ok()) return emitted.code();
+        ++i;
+        if (i >= text.size() || !digit(text[i])) {
+            return parse_error(open, "placeholder requires an index").error();
+        }
+        std::uint32_t index = 0;
+        while (i < text.size() && digit(text[i])) {
+            const std::uint32_t value = static_cast<std::uint32_t>(text[i] - '0');
+            if (index > 6553u || (index == 6553u && value > 5u)) {
+                return parse_error(open, "argument index out of range").error();
+            }
+            index = index * 10u + value;
+            ++i;
+        }
+        fmt_spec spec;
+        spec.kind = spec_kind::placeholder;
+        spec.arg_index = static_cast<std::uint16_t>(index);
+        if (i < text.size() && text[i] == ':') {
+            ++i;
+            if (i >= text.size() || text[i] == '}') {
+                return parse_error(i, "empty format specifier").error();
+            }
+            spec.letter = text[i++];
+            if (spec.letter == 'D' || spec.letter == 'X') {
+                if (i < text.size() && digit(text[i])) {
+                    return parse_error(i, "integer specifier cannot have precision").error();
+                }
+            }
+            while (i < text.size() && digit(text[i])) {
+                spec.precision = spec.precision * 10 + (text[i] - '0');
+                if (spec.precision > k_max_precision) {
+                    return parse_error(i, "precision out of range").error();
+                }
+                ++i;
+            }
+        } else if (i < text.size() && text[i] == ',') {
+            ++i;
+            if (i < text.size() && text[i] == '-') {
+                spec.left_align = true;
+                ++i;
+            }
+            if (i >= text.size() || !digit(text[i])) {
+                return parse_error(i, "width requires digits").error();
+            }
+            while (i < text.size() && digit(text[i])) {
+                spec.width = spec.width * 10 + (text[i] - '0');
+                if (spec.width > k_max_width) {
+                    return parse_error(i, "width out of range").error();
+                }
+                ++i;
+            }
+        }
+        if (i >= text.size()) {
+            return parse_error(open, "unclosed '{'").error();
+        }
+        if (text[i] != '}') {
+            return parse_error(i, "unsupported placeholder syntax").error();
+        }
+        ++i;
+        if (used < out.size()) {
+            out[used] = spec;
+        }
+        ++used;
+        literal_start = i;
+    }
+    const status emitted = emit_literal(literal_start, text.size());
+    if (!emitted.ok()) return emitted.code();
+    return used;
+}
+
+status mark_literals(std::string_view text, span<fmt_spec> specs) {
+    std::size_t literal_index = 0;
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        if (specs[i].kind == spec_kind::literal) {
+            if (specs[i].literal == nullptr || specs[i].literal_len == 0) {
+                return parse_error(literal_index, "invalid literal segment");
+            }
+            ++literal_index;
+        }
+    }
+    (void)text;
+    return status{};
+}
+
 } // namespace detail
+
+status append_to_runtime(std::string& out, runtime_format format_string,
+                         span<const fmt_arg> args) {
+    std::array<detail::fmt_spec, 64> specs{};
+    const auto parsed = detail::parse_runtime_size(format_string.text,
+                                                   span<detail::fmt_spec>(specs.data(), specs.size()));
+    if (!parsed.ok()) {
+        return parsed.code();
+    }
+    if (parsed.value() > specs.size()) {
+        return status{rpc_code::invalid_argument, "format has too many segments"};
+    }
+    std::string staged;
+    for (std::size_t i = 0; i < parsed.value(); ++i) {
+        const auto& spec = specs[i];
+        if (spec.kind == detail::spec_kind::literal) {
+            if (spec.literal_len > staged.max_size() - staged.size()) {
+                return status{rpc_code::resource_exhausted};
+            }
+            staged.append(spec.literal, spec.literal_len);
+        } else {
+            if (spec.arg_index >= args.size()) {
+                return status{rpc_code::invalid_argument, "argument index out of range"};
+            }
+            if (!detail::letter_accepts(spec.letter, args[spec.arg_index].kind)) {
+                return status{rpc_code::invalid_argument, "specifier does not accept argument"};
+            }
+            const status rendered = detail::render_spec(staged, spec, args[spec.arg_index]);
+            if (!rendered.ok()) {
+                return rendered;
+            }
+        }
+    }
+    if (staged.size() > out.max_size() - out.size()) {
+        return status{rpc_code::resource_exhausted};
+    }
+    out.append(staged);
+    return status{};
+}
+
+result<std::string> format_runtime(runtime_format format_string,
+                                   span<const fmt_arg> args) {
+    std::string out;
+    const status result = append_to_runtime(out, format_string, args);
+    if (!result.ok()) {
+        return result.code();
+    }
+    return out;
+}
+
 } // namespace text
 } // namespace crpc

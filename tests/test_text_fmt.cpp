@@ -316,4 +316,121 @@ CRPC_TEST(render_rejects_mismatch_and_leaves_out_untouched) {
     CRPC_CHECK_EQ(std::string("sentinel"), out);
 }
 
+CRPC_TEST(runtime_renders_positional) {
+    const crpc::text::fmt_arg args[] = {crpc::text::fmt_arg::of_str("world"),
+                                        crpc::text::fmt_arg::of_f64(1.239)};
+    const auto out = crpc::text::format_runtime(
+        crpc::text::runtime_format{"hi {0}, v={1:F2}"},
+        crpc::span<const crpc::text::fmt_arg>(args, 2));
+    CRPC_CHECK(out.ok());
+    CRPC_CHECK_EQ(std::string("hi world, v=1.24"), out.value());
+}
+
+CRPC_TEST(runtime_empty_and_plain_text) {
+    const auto empty = crpc::text::format_runtime(
+        crpc::text::runtime_format{""}, crpc::span<const crpc::text::fmt_arg>());
+    CRPC_CHECK(empty.ok());
+    CRPC_CHECK_EQ(std::string(""), empty.value());
+
+    const auto plain = crpc::text::format_runtime(
+        crpc::text::runtime_format{"plain text"}, crpc::span<const crpc::text::fmt_arg>());
+    CRPC_CHECK(plain.ok());
+    CRPC_CHECK_EQ(std::string("plain text"), plain.value());
+}
+
+CRPC_TEST(runtime_braces_escapes) {
+    auto out = crpc::text::format_runtime(crpc::text::runtime_format{"{{}}"},
+                                          crpc::span<const crpc::text::fmt_arg>());
+    CRPC_CHECK(out.ok());
+    CRPC_CHECK_EQ(std::string("{}"), out.value());
+
+    const crpc::text::fmt_arg args[] = {crpc::text::fmt_arg::of_i64(7)};
+    out = crpc::text::format_runtime(
+        crpc::text::runtime_format{"{{{0}}}"},
+        crpc::span<const crpc::text::fmt_arg>(args, 1));
+    CRPC_CHECK(out.ok());
+    CRPC_CHECK_EQ(std::string("{7}"), out.value());
+
+    out = crpc::text::format_runtime(crpc::text::runtime_format{"{{0}}"},
+                                     crpc::span<const crpc::text::fmt_arg>(args, 1));
+    CRPC_CHECK(out.ok());
+    CRPC_CHECK_EQ(std::string("{0}"), out.value());
+}
+
+CRPC_TEST(runtime_width_forms) {
+    const crpc::text::fmt_arg args[] = {crpc::text::fmt_arg::of_str("ab")};
+
+    auto out = crpc::text::format_runtime(
+        crpc::text::runtime_format{"[{0,6}]"},
+        crpc::span<const crpc::text::fmt_arg>(args, 1));
+    CRPC_CHECK(out.ok());
+    CRPC_CHECK_EQ(std::string("[    ab]"), out.value());
+
+    out = crpc::text::format_runtime(
+        crpc::text::runtime_format{"[{0,-6}]"},
+        crpc::span<const crpc::text::fmt_arg>(args, 1));
+    CRPC_CHECK(out.ok());
+    CRPC_CHECK_EQ(std::string("[ab    ]"), out.value());
+
+    out = crpc::text::format_runtime(
+        crpc::text::runtime_format{"[{0,0}]"},
+        crpc::span<const crpc::text::fmt_arg>(args, 1));
+    CRPC_CHECK(out.ok());
+    CRPC_CHECK_EQ(std::string("[ab]"), out.value());
+
+    out = crpc::text::format_runtime(
+        crpc::text::runtime_format{"[{0,-0}]"},
+        crpc::span<const crpc::text::fmt_arg>(args, 1));
+    CRPC_CHECK(out.ok());
+    CRPC_CHECK_EQ(std::string("[ab]"), out.value());
+}
+
+CRPC_TEST(runtime_rejects_malformed_without_output) {
+    const crpc::text::fmt_arg args[] = {crpc::text::fmt_arg::of_i64(1),
+                                        crpc::text::fmt_arg::of_i64(2)};
+    const char* const bad[] = {
+        "ok {0} {1",        "ok {0} }",         "ok {0} {5}",
+        "ok {0} {1:Q}",     "ok {0} {1:C}",     "ok {0} {}",
+        "ok {0} {1:}",      "ok {0} {1:,-6}",   "ok {0} {1,-6:F2}",
+        "ok {0} {1:F2,6}",  "ok {0} {1:F400}",  "ok {0} {1,40000}",
+    };
+
+    {
+        std::string out = "sentinel";
+        const auto result = crpc::text::append_to_runtime(
+            out, crpc::text::runtime_format{"ok {0} {5}"},
+            crpc::span<const crpc::text::fmt_arg>(args, 2));
+        CRPC_CHECK_FALSE(result.ok());
+        CRPC_CHECK_EQ(std::string("sentinel"), out);
+    }
+
+    for (const char* text : bad) {
+        std::string out = "sentinel";
+        const auto result = crpc::text::append_to_runtime(
+            out, crpc::text::runtime_format{text},
+            crpc::span<const crpc::text::fmt_arg>(args, 2));
+        CRPC_CHECK_FALSE(result.ok());
+        CRPC_CHECK_EQ(crpc::rpc_code::invalid_argument, result.code());
+        CRPC_CHECK_EQ(std::string("sentinel"), out);
+    }
+}
+
+CRPC_TEST(runtime_with_args_but_no_placeholder_is_ok) {
+    const crpc::text::fmt_arg args[] = {crpc::text::fmt_arg::of_i64(1)};
+    const auto out = crpc::text::format_runtime(
+        crpc::text::runtime_format{"nothing"},
+        crpc::span<const crpc::text::fmt_arg>(args, 1));
+    CRPC_CHECK(out.ok());
+    CRPC_CHECK_EQ(std::string("nothing"), out.value());
+}
+
+CRPC_TEST(runtime_append_extends_existing_text) {
+    std::string out = "pre:";
+    const crpc::text::fmt_arg args[] = {crpc::text::fmt_arg::of_i64(7)};
+    CRPC_CHECK(crpc::text::append_to_runtime(
+                   out, crpc::text::runtime_format{"v={0}"},
+                   crpc::span<const crpc::text::fmt_arg>(args, 1)).ok());
+    CRPC_CHECK_EQ(std::string("pre:v=7"), out);
+}
+
 CRPC_TEST_MAIN()
