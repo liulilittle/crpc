@@ -187,7 +187,7 @@ status render_default(std::string& out, const fmt_arg& arg) {
 
 } // namespace
 
-status render_spec(std::string& out, const fmt_spec& spec, const fmt_arg& arg) {
+static status render_segment_impl(std::string& out, const fmt_spec& spec, const fmt_arg& arg) {
     if (spec.precision < 0 || spec.precision > k_max_precision) {
         return invalid("precision out of range");
     }
@@ -235,8 +235,13 @@ status render_spec(std::string& out, const fmt_spec& spec, const fmt_arg& arg) {
     }
     return status{};
 }
+#if defined(CRPC_TESTING)
+status render_spec(std::string& out, const fmt_spec& spec, const fmt_arg& arg) {
+    return render_segment_impl(out, spec, arg);
+}
+#endif
 
-result<std::size_t> parse_runtime_size(std::string_view text, span<fmt_spec> out) {
+static result<std::size_t> parse_runtime_size_impl(std::string_view text, span<fmt_spec> out) {
     std::size_t i = 0;
     std::size_t used = 0;
     std::size_t literal_start = 0;
@@ -365,7 +370,8 @@ result<std::size_t> parse_runtime_size(std::string_view text, span<fmt_spec> out
     return used;
 }
 
-status mark_literals(std::string_view text, span<fmt_spec> specs) {
+#if defined(CRPC_TESTING)
+static status mark_literals_impl(std::string_view text, span<fmt_spec> specs) {
     std::size_t literal_index = 0;
     for (std::size_t i = 0; i < specs.size(); ++i) {
         if (specs[i].kind == spec_kind::literal) {
@@ -378,13 +384,24 @@ status mark_literals(std::string_view text, span<fmt_spec> specs) {
     (void)text;
     return status{};
 }
+#endif
+
+#if defined(CRPC_TESTING)
+result<std::size_t> parse_runtime_size(std::string_view text, span<fmt_spec> out) {
+    return parse_runtime_size_impl(text, out);
+}
+
+status mark_literals(std::string_view text, span<fmt_spec> specs) {
+    return mark_literals_impl(text, specs);
+}
+#endif
 
 } // namespace detail
 
 status append_to_runtime(std::string& out, runtime_format format_string,
                          span<const fmt_arg> args) {
     std::array<detail::fmt_spec, 64> specs{};
-    const auto parsed = detail::parse_runtime_size(format_string.text,
+    const auto parsed = detail::parse_runtime_size_impl(format_string.text,
                                                    span<detail::fmt_spec>(specs.data(), specs.size()));
     if (!parsed.ok()) {
         return parsed.code();
@@ -407,7 +424,7 @@ status append_to_runtime(std::string& out, runtime_format format_string,
             if (!detail::letter_accepts(spec.letter, args[spec.arg_index].kind)) {
                 return status{rpc_code::invalid_argument, "specifier does not accept argument"};
             }
-            const status rendered = detail::render_spec(staged, spec, args[spec.arg_index]);
+            const status rendered = detail::render_segment_impl(staged, spec, args[spec.arg_index]);
             if (!rendered.ok()) {
                 return rendered;
             }

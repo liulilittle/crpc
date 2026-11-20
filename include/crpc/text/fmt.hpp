@@ -141,6 +141,9 @@ struct runtime_format {
     std::string_view text;
 };
 
+[[nodiscard]] CRPC_API result<std::string> format_runtime(runtime_format, span<const fmt_arg>);
+[[nodiscard]] CRPC_API status append_to_runtime(std::string&, runtime_format, span<const fmt_arg>);
+
 namespace detail {
 
 enum class spec_kind : std::uint8_t { literal, placeholder };
@@ -165,12 +168,14 @@ constexpr std::int32_t k_max_precision = 17;
 constexpr std::int32_t k_max_width = 1024;
 constexpr std::size_t k_max_args = 8;
 
+#if defined(CRPC_TESTING)
 [[nodiscard]] CRPC_API status render_spec(std::string& out, const fmt_spec& spec,
                                           const fmt_arg& arg);
 [[nodiscard]] CRPC_API result<std::size_t> parse_runtime_size(
-    std::string_view text, span<detail::fmt_spec> out);
+    std::string_view text, span<fmt_spec> out);
 [[nodiscard]] CRPC_API status mark_literals(std::string_view text,
                                            span<fmt_spec> specs);
+#endif
 
 template <class T>
 constexpr fmt_kind kind_of() {
@@ -422,119 +427,19 @@ std::string format(S, Args&&... args) {
     constexpr std::array<fmt_kind, sizeof...(Args)> kinds = {detail::kind_of<Args>()...};
     static_assert(detail::validate(text, kinds),
                   "format string does not match the argument list");
-    constexpr auto specs = detail::parse_literal<2 * (text.size() + 2)>(text);
-    const std::array<fmt_arg, sizeof...(Args)> argv = {detail::fmt_arg_from(args)...};
-    std::string out;
-    std::size_t used_specs = specs.size();
-    for (std::size_t i = 0; i < specs.size(); ++i) {
-        if (specs[i].kind == detail::spec_kind::literal && specs[i].literal_len == 0) {
-            used_specs = i;
-            break;
-        }
-    }
-    for (std::size_t spec_index = 0; spec_index < used_specs; ++spec_index) {
-        const auto& entry = specs[spec_index];
-        const auto& spec = entry;
-        if (spec.kind == detail::spec_kind::literal) {
-            for (std::uint32_t i = 0; i < spec.literal_len; ++i) {
-                const char ch = spec.literal[i];
-                if ((ch == '{' || ch == '}') && i + 1 < spec.literal_len &&
-                    spec.literal[i + 1] == ch) {
-                    out.push_back(ch);
-                    ++i;
-                } else {
-                    out.push_back(ch);
-                }
-            }
-            continue;
-        }
-        const fmt_arg& arg = argv[spec.arg_index];
-        if ((spec.letter == '\0' || spec.letter == 'D') && spec.width == 0 &&
-            (arg.kind == fmt_kind::i64 || arg.kind == fmt_kind::u64)) {
-            char buffer[32];
-            const std::to_chars_result converted =
-                arg.kind == fmt_kind::u64
-                    ? std::to_chars(buffer, buffer + sizeof(buffer), arg.u64_value, 10)
-                    : std::to_chars(buffer, buffer + sizeof(buffer), arg.i64_value, 10);
-            if (converted.ec != std::errc() ||
-                static_cast<std::size_t>(converted.ptr - buffer) > out.max_size() - out.size()) {
-                return std::string();
-            }
-            out.append(buffer, static_cast<std::size_t>(converted.ptr - buffer));
-            continue;
-        }
-        if (!detail::render_spec(out, spec, argv[spec.arg_index]).ok()) {
-            return std::string();
-        }
-    }
-    return out;
-}
-
-template <class S, class T,
-          std::enable_if_t<(std::is_integral<std::remove_cv_t<std::remove_reference_t<T>>>::value &&
-                            !std::is_same<std::remove_cv_t<std::remove_reference_t<T>>, bool>::value &&
-                            !std::is_same<std::remove_cv_t<std::remove_reference_t<T>>, char>::value), int> = 0>
-std::string format(S, T&& value) {
-    static_assert(detail::kind_of<T>() == fmt_kind::i64 || detail::kind_of<T>() == fmt_kind::u64,
-                  "integer format overload requires an integer");
-    constexpr std::string_view text = S::str();
-    constexpr std::array<fmt_kind, 1> kinds = {detail::kind_of<T>()};
-    static_assert(detail::validate(text, kinds),
-                  "format string does not match the argument list");
-    constexpr auto specs = detail::parse_literal<2 * (text.size() + 2)>(text);
-    std::string out;
-    std::size_t used_specs = specs.size();
-    for (std::size_t i = 0; i < specs.size(); ++i) {
-        if (specs[i].kind == detail::spec_kind::literal && specs[i].literal_len == 0) {
-            used_specs = i;
-            break;
-        }
-    }
-    for (std::size_t spec_index = 0; spec_index < used_specs; ++spec_index) {
-        const auto& spec = specs[spec_index];
-        if (spec.kind == detail::spec_kind::literal) {
-            for (std::uint32_t i = 0; i < spec.literal_len; ++i) {
-                const char ch = spec.literal[i];
-                if ((ch == '{' || ch == '}') && i + 1 < spec.literal_len && spec.literal[i + 1] == ch) {
-                    out.push_back(ch);
-                    ++i;
-                } else out.push_back(ch);
-            }
-            continue;
-        }
-        if (spec.width == 0 && (spec.letter == '\0' || spec.letter == 'D')) {
-            char buffer[32];
-            const auto converted = [&]() {
-                if constexpr (std::is_signed<std::remove_cv_t<std::remove_reference_t<T>>>::value) {
-                    return std::to_chars(buffer, buffer + sizeof(buffer), static_cast<std::int64_t>(value), 10);
-                } else {
-                    return std::to_chars(buffer, buffer + sizeof(buffer), static_cast<std::uint64_t>(value), 10);
-                }
-            }();
-            if (converted.ec != std::errc()) return std::string();
-            out.append(buffer, static_cast<std::size_t>(converted.ptr - buffer));
-        } else {
-            const std::array<fmt_arg, 1> argv = {detail::fmt_arg_from(value)};
-            if (!detail::render_spec(out, spec, argv[0]).ok()) return std::string();
-        }
-    }
-    return out;
+    const std::array<fmt_arg, sizeof...(Args)> args_array = {detail::fmt_arg_from(args)...};
+    const auto rendered = format_runtime(runtime_format{text},
+        span<const fmt_arg>(args_array.data(), args_array.size()));
+    return rendered.ok() ? rendered.value() : std::string();
 }
 
 template <class S, class... Args>
-status append_to(std::string& out, S spec_string, Args&&... args) {
-    const std::string rendered = format(spec_string, std::forward<Args>(args)...);
-    if (rendered.size() > out.max_size() - out.size()) {
-        return status{rpc_code::resource_exhausted};
-    }
+status append_to(std::string& out, S fmt, Args&&... args) {
+    const std::string rendered = format(fmt, std::forward<Args>(args)...);
+    if (rendered.size() > out.max_size() - out.size()) return status{rpc_code::resource_exhausted};
     out.append(rendered);
     return status{};
 }
-
-[[nodiscard]] CRPC_API result<std::string> format_runtime(
-    runtime_format format_string, span<const fmt_arg> args);
-[[nodiscard]] CRPC_API status append_to_runtime(
-    std::string& out, runtime_format format_string, span<const fmt_arg> args);
 
 } // namespace text
 } // namespace crpc
