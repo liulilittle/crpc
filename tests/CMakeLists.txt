@@ -135,6 +135,7 @@ set_tests_properties(crpc_test_io_connect_latency PROPERTIES
 set(CRPC_FMT_COMPILE_FAIL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/fmt_compile_fail")
 set(CRPC_FMT_MUST_FAIL
     currency_needs_symbol.cpp
+    integer_precision_rejected.cpp
     out_of_range.cpp
     runtime_string_rejected.cpp
     type_mismatch.cpp

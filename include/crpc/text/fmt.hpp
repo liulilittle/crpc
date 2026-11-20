@@ -183,10 +183,12 @@ constexpr fmt_kind kind_of() {
         return fmt_kind::currency;
     } else if (std::is_floating_point<raw>::value) {
         return fmt_kind::f64;
-    } else if (std::is_integral<raw>::value && std::is_signed<raw>::value) {
-        return fmt_kind::i64;
     } else if (std::is_integral<raw>::value) {
-        return fmt_kind::u64;
+        if constexpr (std::is_signed<raw>::value) {
+            return fmt_kind::i64;
+        } else {
+            return fmt_kind::u64;
+        }
     } else {
         return fmt_kind::str;
     }
@@ -285,6 +287,9 @@ constexpr bool validate(std::string_view text,
             }
             letter = text[i];
             ++i;
+            if ((letter == 'D' || letter == 'X') && i < text.size() && is_digit(text[i])) {
+                return false;
+            }
             while (i < text.size() && is_digit(text[i])) {
                 precision = precision * 10 + (text[i] - '0');
                 if (precision > k_max_precision) {
@@ -489,10 +494,11 @@ std::string format(S, T&& value) {
         if (spec.width == 0 && (spec.letter == '\0' || spec.letter == 'D')) {
             char buffer[32];
             const auto converted = [&]() {
-                if constexpr (std::is_signed<std::remove_cv_t<std::remove_reference_t<T>>>::value)
+                if constexpr (std::is_signed<std::remove_cv_t<std::remove_reference_t<T>>>::value) {
                     return std::to_chars(buffer, buffer + sizeof(buffer), static_cast<std::int64_t>(value), 10);
-                else
+                } else {
                     return std::to_chars(buffer, buffer + sizeof(buffer), static_cast<std::uint64_t>(value), 10);
+                }
             }();
             if (converted.ec != std::errc()) return std::string();
             out.append(buffer, static_cast<std::size_t>(converted.ptr - buffer));
