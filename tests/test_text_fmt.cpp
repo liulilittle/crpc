@@ -18,7 +18,7 @@ CRPC_TEST(fmt_arg_factories_carry_kind_and_value) {
 
     const auto u = crpc::text::fmt_arg::of_u64(std::numeric_limits<std::uint64_t>::max());
     CRPC_CHECK(crpc::text::fmt_kind::u64 == u.kind);
-    CRPC_CHECK_EQ(static_cast<std::int64_t>(-1), u.i64_value);
+    CRPC_CHECK_EQ(std::numeric_limits<std::uint64_t>::max(), u.u64_value);
 
     const auto f = crpc::text::fmt_arg::of_f64(1.5);
     CRPC_CHECK(crpc::text::fmt_kind::f64 == f.kind);
@@ -431,6 +431,68 @@ CRPC_TEST(runtime_append_extends_existing_text) {
                    out, crpc::text::runtime_format{"v={0}"},
                    crpc::span<const crpc::text::fmt_arg>(args, 1)).ok());
     CRPC_CHECK_EQ(std::string("pre:v=7"), out);
+}
+
+CRPC_TEST(static_format_all_specifiers) {
+    namespace fmt = crpc::text;
+    CRPC_CHECK_EQ(std::string("n=42"), fmt::format(CRPC_FMT("n={0}"), 42));
+    CRPC_CHECK_EQ(std::string("h=BEEF"), fmt::format(CRPC_FMT("h={0:X}"), std::uint64_t(48879)));
+    CRPC_CHECK_EQ(std::string("f=2.50"), fmt::format(CRPC_FMT("f={0:F2}"), 2.5));
+    CRPC_CHECK_EQ(std::string("e=1.5000e+00"), fmt::format(CRPC_FMT("e={0:E4}"), 1.5));
+    CRPC_CHECK_EQ(std::string("t=1,234,567.89"), fmt::format(CRPC_FMT("t={0:N2}"), 1234567.891));
+    CRPC_CHECK_EQ(std::string("p=12.3%"), fmt::format(CRPC_FMT("p={0:P1}"), 0.1234));
+    CRPC_CHECK_EQ(std::string("s=ab"), fmt::format(CRPC_FMT("s={0}"), std::string_view("ab")));
+    CRPC_CHECK_EQ(std::string("b=true"), fmt::format(CRPC_FMT("b={0}"), true));
+    CRPC_CHECK_EQ(std::string("c=z"), fmt::format(CRPC_FMT("c={0}"), 'z'));
+    CRPC_CHECK_EQ(std::string("u=18446744073709551615"),
+                  fmt::format(CRPC_FMT("u={0}"), std::numeric_limits<std::uint64_t>::max()));
+}
+
+CRPC_TEST(static_format_default_precision_is_zero) {
+    namespace fmt = crpc::text;
+    CRPC_CHECK_EQ(std::string("2"), fmt::format(CRPC_FMT("{0:F}"), 2.5));
+    CRPC_CHECK_EQ(std::string("10"), fmt::format(CRPC_FMT("{0:N}"), 10.5));
+    CRPC_CHECK_EQ(std::string("12%"), fmt::format(CRPC_FMT("{0:P}"), 0.1234));
+    CRPC_CHECK_EQ(std::string("2e+00"), fmt::format(CRPC_FMT("{0:E}"), 1.5));
+    CRPC_CHECK_EQ(std::string("$1,234"),
+                  fmt::format(CRPC_FMT("{0:C}"), crpc::text::currency_value{1234.5, "$"}));
+    CRPC_CHECK_EQ(std::string("$1,234"),
+                  fmt::format(CRPC_FMT("{0}"), crpc::text::currency_value{1234.5, "$"}));
+}
+
+CRPC_TEST(static_format_currency) {
+    CRPC_CHECK_EQ(std::string("m=$1,234.50"),
+                  crpc::text::format(CRPC_FMT("m={0:C2}"),
+                                     crpc::text::currency_value{1234.5, "$"}));
+}
+
+CRPC_TEST(static_format_width_and_escapes) {
+    namespace fmt = crpc::text;
+    CRPC_CHECK_EQ(std::string("[[ab    ]]") , fmt::format(CRPC_FMT("[[{0,-6}]]"), std::string_view("ab")));
+    CRPC_CHECK_EQ(std::string("[[    ab]]"), fmt::format(CRPC_FMT("[[{0,6}]]"), std::string_view("ab")));
+    CRPC_CHECK_EQ(std::string("{x}"), fmt::format(CRPC_FMT("{{x}}")));
+    CRPC_CHECK_EQ(std::string("{}"), fmt::format(CRPC_FMT("{{}}")));
+    CRPC_CHECK_EQ(std::string("{7}"), fmt::format(CRPC_FMT("{{{0}}}"), 7));
+    CRPC_CHECK_EQ(std::string("{0}"), fmt::format(CRPC_FMT("{{0}}")));
+    CRPC_CHECK_EQ(std::string(""), fmt::format(CRPC_FMT("")));
+}
+
+CRPC_TEST(static_format_multi_arg) {
+    CRPC_CHECK_EQ(std::string("1 2.50 255"),
+                  crpc::text::format(CRPC_FMT("{0} {1:F2} {2:D}"), 1, 2.5, 255));
+    CRPC_CHECK_EQ(std::string("255 2.5 1"),
+                  crpc::text::format(CRPC_FMT("{2:D} {1} {0}"), 1, 2.5, 255));
+}
+
+CRPC_TEST(static_append_to_matches_format) {
+    std::string out = "pre:";
+    CRPC_CHECK(crpc::text::append_to(out, CRPC_FMT("{0}-{1:F1}"), 7, 1.25).ok());
+    CRPC_CHECK_EQ(std::string("pre:7-1.2"), out);
+}
+
+CRPC_TEST(static_format_comma_inside_text) {
+    CRPC_CHECK_EQ(std::string("a,b=1"), crpc::text::format(CRPC_FMT("a,b={0}"), 1));
+    CRPC_CHECK_EQ(std::string("f(x)=x"), crpc::text::format(CRPC_FMT("f(x)={0}"), std::string_view("x")));
 }
 
 CRPC_TEST_MAIN()

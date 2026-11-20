@@ -82,7 +82,8 @@ struct currency_value {
 
 struct fmt_arg {
     fmt_kind kind = fmt_kind::none;
-    std::int64_t i64_value = 0;   // i64 and u64 (u64 bit-cast; dispatched by kind)
+    std::int64_t i64_value = 0;
+    std::uint64_t u64_value = 0;
     double f64_value = 0.0;
     std::string_view str_value{};
     bool bool_value = false;
@@ -97,7 +98,7 @@ struct fmt_arg {
     static fmt_arg of_u64(std::uint64_t value) noexcept {
         fmt_arg arg;
         arg.kind = fmt_kind::u64;
-        arg.i64_value = static_cast<std::int64_t>(value);
+        arg.u64_value = value;
         return arg;
     }
     static fmt_arg of_f64(double value) noexcept {
@@ -147,7 +148,7 @@ enum class spec_kind : std::uint8_t { literal, placeholder };
 // rejected by the parser, but a narrower field would have silently wrapped
 // them into a value that renders.
 struct fmt_spec {
-    spec_kind kind = spec_kind::placeholder;
+    spec_kind kind = spec_kind::literal;
     std::uint16_t arg_index = 0;
     char letter = '\0';
     std::int32_t precision = 0;
@@ -211,6 +212,32 @@ constexpr bool letter_accepts(char letter, fmt_kind kind) {
     }
 }
 
+template <class T>
+fmt_arg fmt_arg_from(const T& value) {
+    using raw = std::remove_cv_t<std::remove_reference_t<T>>;
+    if constexpr (std::is_same<raw, bool>::value) {
+        return fmt_arg::of_bool(value);
+    } else if constexpr (std::is_same<raw, char>::value) {
+        return fmt_arg::of_char(value);
+    } else if constexpr (std::is_same<raw, currency_value>::value) {
+        return fmt_arg::of_currency(value);
+    } else if constexpr (std::is_floating_point<raw>::value) {
+        return fmt_arg::of_f64(value);
+    } else if constexpr (std::is_integral<raw>::value && std::is_signed<raw>::value) {
+        return fmt_arg::of_i64(static_cast<std::int64_t>(value));
+    } else if constexpr (std::is_integral<raw>::value) {
+        return fmt_arg::of_u64(static_cast<std::uint64_t>(value));
+    } else if constexpr (std::is_same<raw, std::string>::value) {
+        return fmt_arg::of_str(value);
+    } else if constexpr (std::is_same<raw, std::string_view>::value) {
+        return fmt_arg::of_str(value);
+    } else if constexpr (std::is_same<raw, const char*>::value) {
+        return fmt_arg::of_str(value);
+    } else {
+        return fmt_arg::of_str(value);
+    }
+}
+
 // ONE constexpr predicate. A `for` loop of static_asserts cannot be used: the
 // loop variable is not a constant expression (MSVC C2131).
 template <std::size_t ArgCount>
@@ -250,7 +277,6 @@ constexpr bool validate(std::string_view text,
         char letter = '\0';
         std::int32_t precision = 0;
         std::int32_t width = 0;
-        bool left_align = false;
         if (i < text.size() && text[i] == ':') {
             ++i;
             if (i >= text.size()) {
@@ -268,7 +294,6 @@ constexpr bool validate(std::string_view text,
         } else if (i < text.size() && text[i] == ',') {
             ++i;
             if (i < text.size() && text[i] == '-') {
-                left_align = true;
                 ++i;
             }
             if (i >= text.size() || !is_digit(text[i])) {
@@ -307,22 +332,9 @@ constexpr std::array<fmt_spec, Cap> parse_literal(std::string_view text) {
     std::size_t i = 0;
     std::size_t literal_start = 0;
     while (i < text.size()) {
-        if (literal_start < i) {
-            if (used < Cap) {
-                fmt_spec lit;
-                lit.kind = spec_kind::literal;
-                lit.literal = text.data() + literal_start;
-                lit.literal_len = static_cast<std::uint32_t>(i - literal_start);
-                specs[used++] = lit;
-            }
-        }
         const char ch = text[i];
         if (ch == '}') {
-            ++i;
-            if (i < text.size() && text[i] == '}') {
-                ++i;
-            }
-            literal_start = i;
+            i += (i + 1 < text.size() && text[i + 1] == '}') ? 2 : 1;
             continue;
         }
         if (ch != '{') {
@@ -331,8 +343,14 @@ constexpr std::array<fmt_spec, Cap> parse_literal(std::string_view text) {
         }
         if (i + 1 < text.size() && text[i + 1] == '{') {
             i += 2;
-            literal_start = i;
             continue;
+        }
+        if (literal_start < i && used < Cap) {
+            fmt_spec lit;
+            lit.kind = spec_kind::literal;
+            lit.literal = text.data() + literal_start;
+            lit.literal_len = static_cast<std::uint32_t>(i - literal_start);
+            specs[used++] = lit;
         }
         ++i;
         std::uint32_t index = 0;
@@ -384,6 +402,49 @@ constexpr std::array<fmt_spec, Cap> parse_literal(std::string_view text) {
 }
 
 } // namespace detail
+
+template <class S, class... Args>
+std::string format(S, Args&&... args) {
+    static_assert(sizeof...(Args) <= detail::k_max_args,
+                  "too many arguments: use format_runtime for this call");
+    constexpr std::string_view text = S::str();
+    constexpr std::array<fmt_kind, sizeof...(Args)> kinds = {detail::kind_of<Args>()...};
+    static_assert(detail::validate(text, kinds),
+                  "format string does not match the argument list");
+    constexpr auto specs = detail::parse_literal<2 * (text.size() + 2)>(text);
+    const std::array<fmt_arg, sizeof...(Args)> argv = {detail::fmt_arg_from(args)...};
+    std::string out;
+    for (const auto& entry : specs) {
+        const auto& spec = entry;
+        if (spec.kind == detail::spec_kind::literal) {
+            for (std::uint32_t i = 0; i < spec.literal_len; ++i) {
+                const char ch = spec.literal[i];
+                if ((ch == '{' || ch == '}') && i + 1 < spec.literal_len &&
+                    spec.literal[i + 1] == ch) {
+                    out.push_back(ch);
+                    ++i;
+                } else {
+                    out.push_back(ch);
+                }
+            }
+            continue;
+        }
+        if (!detail::render_spec(out, spec, argv[spec.arg_index]).ok()) {
+            return std::string();
+        }
+    }
+    return out;
+}
+
+template <class S, class... Args>
+status append_to(std::string& out, S spec_string, Args&&... args) {
+    const std::string rendered = format(spec_string, std::forward<Args>(args)...);
+    if (rendered.size() > out.max_size() - out.size()) {
+        return status{rpc_code::resource_exhausted};
+    }
+    out.append(rendered);
+    return status{};
+}
 
 [[nodiscard]] CRPC_API result<std::string> format_runtime(
     runtime_format format_string, span<const fmt_arg> args);
