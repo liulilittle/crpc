@@ -445,6 +445,10 @@ x64 上**断言该文件中列出的记录的绝对 `sizeof` 与关键 `offsetof
 - `::crpc::text::detail::fmt_spec`
 - `::crpc::text::fmt_arg`
 - `::crpc::text::runtime_format`
+
+`crpc::text::detail::render_spec`、`parse_runtime_size` 与 `mark_literals`
+是受 `CRPC_TESTING` 保护的测试入口，仅在测试构建中可见，不属于消费者 API，
+ship 构建中不会导出。
 - `::crpc::time::date_time`
 - `::crpc::time::local_time_options`
 - `::crpc::time::local_time_result`

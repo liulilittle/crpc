@@ -727,6 +727,10 @@ separately -- they surface through the parent record's serialisation.
 - `::crpc::text::detail::fmt_spec`
 - `::crpc::text::fmt_arg`
 - `::crpc::text::runtime_format`
+
+The `crpc::text::detail::render_spec`, `parse_runtime_size` and `mark_literals`
+entry points are `CRPC_TESTING`-guarded test seams. They are visible only in a
+test build, are not consumer-facing, and are absent from ship builds.
 - `::crpc::time::date_time`
 - `::crpc::time::local_time_options`
 - `::crpc::time::local_time_result`

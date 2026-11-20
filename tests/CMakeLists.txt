@@ -138,6 +138,8 @@ set(CRPC_FMT_MUST_FAIL
     integer_precision_rejected.cpp
     out_of_range.cpp
     runtime_string_rejected.cpp
+    runtime_char_array_rejected.cpp
+    runtime_const_char_pointer_rejected.cpp
     type_mismatch.cpp
     unknown_specifier.cpp)
 set(CRPC_FMT_MUST_PASS valid_control.cpp)

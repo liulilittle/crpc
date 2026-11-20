@@ -425,11 +425,16 @@ std::string format(S, Args&&... args) {
     constexpr auto specs = detail::parse_literal<2 * (text.size() + 2)>(text);
     const std::array<fmt_arg, sizeof...(Args)> argv = {detail::fmt_arg_from(args)...};
     std::string out;
-    for (const auto& entry : specs) {
-        const auto& spec = entry;
-        if (spec.kind == detail::spec_kind::literal && spec.literal_len == 0) {
+    std::size_t used_specs = specs.size();
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        if (specs[i].kind == detail::spec_kind::literal && specs[i].literal_len == 0) {
+            used_specs = i;
             break;
         }
+    }
+    for (std::size_t spec_index = 0; spec_index < used_specs; ++spec_index) {
+        const auto& entry = specs[spec_index];
+        const auto& spec = entry;
         if (spec.kind == detail::spec_kind::literal) {
             for (std::uint32_t i = 0; i < spec.literal_len; ++i) {
                 const char ch = spec.literal[i];
@@ -478,9 +483,15 @@ std::string format(S, T&& value) {
                   "format string does not match the argument list");
     constexpr auto specs = detail::parse_literal<2 * (text.size() + 2)>(text);
     std::string out;
-    for (const auto& entry : specs) {
-        const auto& spec = entry;
-        if (spec.kind == detail::spec_kind::literal && spec.literal_len == 0) break;
+    std::size_t used_specs = specs.size();
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        if (specs[i].kind == detail::spec_kind::literal && specs[i].literal_len == 0) {
+            used_specs = i;
+            break;
+        }
+    }
+    for (std::size_t spec_index = 0; spec_index < used_specs; ++spec_index) {
+        const auto& spec = specs[spec_index];
         if (spec.kind == detail::spec_kind::literal) {
             for (std::uint32_t i = 0; i < spec.literal_len; ++i) {
                 const char ch = spec.literal[i];

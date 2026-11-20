@@ -67,6 +67,9 @@ status render_numeric(std::string& out, char letter, std::int32_t precision,
         return invalid("C requires a currency value");
     }
     if (letter == 'D' || letter == 'X') {
+        if (precision != 0) {
+            return invalid("integer specifier cannot have precision");
+        }
         if (arg.kind != fmt_kind::i64 && arg.kind != fmt_kind::u64) {
             return invalid("integer specifier requires an integer value");
         }

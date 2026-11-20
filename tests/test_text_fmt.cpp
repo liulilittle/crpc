@@ -390,7 +390,8 @@ CRPC_TEST(runtime_rejects_malformed_without_output) {
                                         crpc::text::fmt_arg::of_i64(2)};
     const char* const bad[] = {
         "ok {0} {1",        "ok {0} }",         "ok {0} {5}",
-        "ok {0} {1:Q}",     "ok {0} {1:C}",     "ok {0} {}",
+        "ok {0} {1:Q}",     "ok {0} {1:C}",     "ok {0} {1:D2}",
+        "ok {0} {1:X2}",   "ok {0} {}",
         "ok {0} {1:}",      "ok {0} {1:,-6}",   "ok {0} {1,-6:F2}",
         "ok {0} {1:F2,6}",  "ok {0} {1:F400}",  "ok {0} {1,40000}",
     };
