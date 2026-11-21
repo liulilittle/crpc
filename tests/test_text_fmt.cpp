@@ -519,6 +519,30 @@ CRPC_TEST(static_format_width_and_escapes) {
     CRPC_CHECK_EQ(std::string(""), fmt::format(CRPC_FMT("")));
 }
 
+// Padding is written at the placeholder's own position. This pins the output
+// byte-for-byte so a "render into a temporary then splice" rewrite cannot
+// silently move the padding to the end of the segment.
+CRPC_TEST(static_padding_stays_at_placeholder_position) {
+    namespace fmt = crpc::text;
+    CRPC_CHECK_EQ(std::string("[[ab    ]]"), fmt::format(CRPC_FMT("[[{0,-6}]]"), std::string_view("ab")));
+    CRPC_CHECK_EQ(std::string("[[    ab]]"), fmt::format(CRPC_FMT("[[{0,6}]]"), std::string_view("ab")));
+    CRPC_CHECK_EQ(std::string("[[ab]]"), fmt::format(CRPC_FMT("[[{0,0}]]"), std::string_view("ab")));
+    CRPC_CHECK_EQ(std::string("[[12345]]"), fmt::format(CRPC_FMT("[[{0,3}]]"), std::string_view("12345")));
+}
+
+// `{{`/`}}` are folded per literal segment, not across a placeholder. A
+// whole-segment append that ignores the boundary would turn the leading `{`
+// and the trailing `{` of `a{{{0}}}` into a single `{`.
+CRPC_TEST(static_brace_folding_is_per_literal_segment) {
+    namespace fmt = crpc::text;
+    CRPC_CHECK_EQ(std::string("a{7}"), fmt::format(CRPC_FMT("a{{{0}}}"), 7));
+    CRPC_CHECK_EQ(std::string("{7}b"), fmt::format(CRPC_FMT("{{{0}}}b"), 7));
+    CRPC_CHECK_EQ(std::string("{{7}}"), fmt::format(CRPC_FMT("{{{{{0}}}}}"), 7));
+    CRPC_CHECK_EQ(std::string("a{b7c}d"), fmt::format(CRPC_FMT("a{{b{0}c}}d"), 7));
+    CRPC_CHECK_EQ(std::string("a{7}b"), fmt::format(CRPC_FMT("a{{{0}}}b"), 7));
+    CRPC_CHECK_EQ(std::string("a{{7}}b"), fmt::format(CRPC_FMT("a{{{{{0}}}}}b"), 7));
+}
+
 CRPC_TEST(static_format_multi_arg) {
     CRPC_CHECK_EQ(std::string("1 2.50 255"),
                   crpc::text::format(CRPC_FMT("{0} {1:F2} {2:D}"), 1, 2.5, 255));

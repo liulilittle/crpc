@@ -607,51 +607,57 @@ inline bool render_static_segment(std::string& out, const fmt_spec& spec,
         return false;
     }
 
-    std::string staged;
+    // Render straight into `out`: a validated literal never hits the bounds
+    // checks above, so the value is written in one pass. Routing it through a
+    // temporary string would allocate a second buffer and copy it, which the
+    // `fmt_i64` benchmark measures as the dominant cost.
+    const std::size_t begin = out.size();
     switch (letter) {
     case 'D':
-        if (!append_decimal(staged, arg)) return false;
+        if (!append_decimal(out, arg)) return false;
         break;
     case 'X':
-        if (!append_hex(staged, arg)) return false;
+        if (!append_hex(out, arg)) return false;
         break;
     case 'F':
-        if (!append_fixed(staged, arg.f64_value, spec.precision)) return false;
+        if (!append_fixed(out, arg.f64_value, spec.precision)) return false;
         break;
     case 'E':
-        if (!append_scientific(staged, arg.f64_value, spec.precision)) return false;
+        if (!append_scientific(out, arg.f64_value, spec.precision)) return false;
         break;
     case 'N':
-        if (!append_grouped(staged, arg.f64_value, spec.precision)) return false;
+        if (!append_grouped(out, arg.f64_value, spec.precision)) return false;
         break;
     case 'P': {
         const double scaled = arg.f64_value * 100.0;
-        if (!append_fixed(staged, scaled, spec.precision)) return false;
-        staged.push_back('%');
+        if (!append_fixed(out, scaled, spec.precision)) return false;
+        out.push_back('%');
         break;
     }
     case 'C':
-        staged.append(arg.str_value.data(), arg.str_value.size());
-        if (!append_grouped(staged, arg.f64_value, spec.precision)) return false;
+        out.append(arg.str_value.data(), arg.str_value.size());
+        if (!append_grouped(out, arg.f64_value, spec.precision)) return false;
         break;
     case '\0':
     default:
-        if (!append_default(staged, arg)) return false;
+        if (!append_default(out, arg)) return false;
         break;
     }
 
-    if (staged.size() < static_cast<std::size_t>(spec.width)) {
-        const std::size_t padding = static_cast<std::size_t>(spec.width) - staged.size();
+    const std::size_t end = out.size();
+    const std::size_t width = static_cast<std::size_t>(spec.width);
+    if (end - begin < width) {
+        const std::size_t padding = width - (end - begin);
+        if (out.max_size() - end < padding) {
+            return false;
+        }
         if (spec.left_align) {
-            staged.append(padding, ' ');
+            out.append(padding, ' ');
         } else {
-            staged.insert(0, padding, ' ');
+            out.insert(out.begin() + static_cast<std::ptrdiff_t>(begin),
+                       padding, ' ');
         }
     }
-    if (staged.size() > out.max_size() - out.size()) {
-        return false;
-    }
-    out.append(staged);
     return true;
 }
 
@@ -681,15 +687,30 @@ std::string format(S, Args&&... args) {
             if (spec.literal_len == 0) {
                 break;
             }
-            for (std::uint32_t j = 0; j < spec.literal_len; ++j) {
-                const char ch = spec.literal[j];
-                if ((ch == '{' || ch == '}') && j + 1 < spec.literal_len &&
-                    spec.literal[j + 1] == ch) {
+            // `{{`/`}}` fold per literal segment, never across a placeholder:
+            // in `a{{{0}}}` the leading literal is `a{{` and the trailing one
+            // is `{`, so each yields its own `{`. Runs between the pairs are
+            // appended whole; only the pairs themselves are written one byte
+            // at a time.
+            std::uint32_t run = 0;
+            while (run < spec.literal_len) {
+                const char ch = spec.literal[run];
+                if ((ch == '{' || ch == '}') && run + 1 < spec.literal_len &&
+                    spec.literal[run + 1] == ch) {
                     out.push_back(ch);
-                    ++j;
-                } else {
-                    out.push_back(ch);
+                    run += 2;
+                    continue;
                 }
+                std::uint32_t start = run;
+                while (run < spec.literal_len) {
+                    const char c = spec.literal[run];
+                    if ((c == '{' || c == '}') && run + 1 < spec.literal_len &&
+                        spec.literal[run + 1] == c) {
+                        break;
+                    }
+                    ++run;
+                }
+                out.append(spec.literal + start, run - start);
             }
             continue;
         }
@@ -723,15 +744,26 @@ status append_to(std::string& out, S, Args&&... args) {
             if (spec.literal_len > out.max_size() - out.size()) {
                 return status{rpc_code::resource_exhausted};
             }
-            for (std::uint32_t j = 0; j < spec.literal_len; ++j) {
-                const char ch = spec.literal[j];
-                if ((ch == '{' || ch == '}') && j + 1 < spec.literal_len &&
-                    spec.literal[j + 1] == ch) {
+            // Same per-segment fold as `format()`; see the note there.
+            std::uint32_t run = 0;
+            while (run < spec.literal_len) {
+                const char ch = spec.literal[run];
+                if ((ch == '{' || ch == '}') && run + 1 < spec.literal_len &&
+                    spec.literal[run + 1] == ch) {
                     out.push_back(ch);
-                    ++j;
-                } else {
-                    out.push_back(ch);
+                    run += 2;
+                    continue;
                 }
+                std::uint32_t start = run;
+                while (run < spec.literal_len) {
+                    const char c = spec.literal[run];
+                    if ((c == '{' || c == '}') && run + 1 < spec.literal_len &&
+                        spec.literal[run + 1] == c) {
+                        break;
+                    }
+                    ++run;
+                }
+                out.append(spec.literal + start, run - start);
             }
             continue;
         }
