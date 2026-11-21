@@ -561,4 +561,22 @@ CRPC_TEST(static_format_comma_inside_text) {
     CRPC_CHECK_EQ(std::string("f(x)=x"), crpc::text::format(CRPC_FMT("f(x)={0}"), std::string_view("x")));
 }
 
+// A single placeholder surrounded by literals is the common shape. This pins
+// that the rendered text is identical whether the literal runs are folded at
+// compile time or copied at run time.
+CRPC_TEST(static_single_placeholder_with_literals) {
+    namespace fmt = crpc::text;
+    CRPC_CHECK_EQ(std::string("n=12345"), fmt::format(CRPC_FMT("n={0}"), 12345));
+    CRPC_CHECK_EQ(std::string("n=12345,tail"), fmt::format(CRPC_FMT("n={0},tail"), 12345));
+    CRPC_CHECK_EQ(std::string("head;n=12345"), fmt::format(CRPC_FMT("head;n={0}"), 12345));
+    CRPC_CHECK_EQ(std::string("=12345="), fmt::format(CRPC_FMT("={0}="), 12345));
+    CRPC_CHECK_EQ(std::string("12345"), fmt::format(CRPC_FMT("{0}"), 12345));
+    CRPC_CHECK_EQ(std::string("n=1234.50"), fmt::format(CRPC_FMT("n={0:F2}"), 1234.5));
+    CRPC_CHECK_EQ(std::string("n=12345"), fmt::format(CRPC_FMT("n={0}"), 12345u));
+    CRPC_CHECK_EQ(std::string("n=true"), fmt::format(CRPC_FMT("n={0}"), true));
+    CRPC_CHECK_EQ(std::string("n=ab"), fmt::format(CRPC_FMT("n={0}"), std::string_view("ab")));
+    CRPC_CHECK_EQ(std::string("n=$1,234.50"),
+                  fmt::format(CRPC_FMT("n={0:C2}"), crpc::text::currency_value{1234.5, "$"}));
+}
+
 CRPC_TEST_MAIN()
