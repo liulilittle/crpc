@@ -173,13 +173,16 @@ foreach(file ${CRPC_FMT_MUST_FAIL})
     endif()
     # A runtime string reaching the wrapper is rejected by the `S::str()`
     # lookup, not by a static_assert: `std::string`, `char[]` and `const char*`
-    # have no `str` member, so every compiler stops there. The message differs
-    # per compiler -- clang: "no member named 'str'", gcc: "'str' is not a
-    # member of", MSVC: "is not a member of"/C2825/C2510 -- so the gate accepts
-    # each shape instead of forcing one compiler's wording on all three.
+    # have no `str` member, so every compiler stops there. The diagnostics
+    # differ per compiler and per argument shape -- clang: "no member named
+    # 'str'", gcc: "'str' is not a member of", MSVC on std::string: "is not a
+    # member of" (C2039), but MSVC on `char[]`/`const char*`: C2825/C2510
+    # ("left of '::' must be a class/struct/union") plus C3861 ('str': identifier
+    # not found). The gate therefore keys on the error codes as well as the
+    # message text, so it holds under any console code page.
     if(file MATCHES "^runtime_.*_rejected\\.cpp$")
         if(NOT CRPC_FMT_NEGATIVE_OUT MATCHES
-            "no matching function|cannot convert|no viable|not a member|no member named|has no members|is not a member|does not have a member")
+            "no matching function|cannot convert|no viable|not a member|no member named|has no members|is not a member|does not have a member|C2039|C2510|C2825|C3861")
             message(FATAL_ERROR
                 "tests/fmt_compile_fail/${file} failed without a format-wrapper diagnostic:\n${CRPC_FMT_NEGATIVE_OUT}")
         endif()
