@@ -26,9 +26,17 @@ void run_all_cases() {
         }
     });
     i = 0;
-    crpc_bench::measure("text_number_i64", iterations, runs, [&i](std::size_t n) {
+    // Same-shape manual path: reserve + append prefix + append rendered value.
+    // Chosen over std::string("n=") + format(...) (J path, ~27ns) because the
+    // former forces a reallocation+copy of the literal, which format() does not
+    // do; the reserve+append form (K path, ~31ns) is the closest hand-written
+    // equivalent of what format() returns.
+    crpc_bench::measure("fmt_i64_baseline", iterations, runs, [&i](std::size_t n) {
         for (std::size_t k = 0; k < n; ++k) {
-            const auto text = std::string("n=") + crpc::text::format(i++);
+            std::string text;
+            text.reserve(24);
+            text += "n=";
+            text += crpc::text::format(i++);
             sink += static_cast<std::uint64_t>(text.size());
         }
     });
