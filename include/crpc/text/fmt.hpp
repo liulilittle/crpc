@@ -16,7 +16,7 @@
 //     printed half-way: the result is built off to the side and appended only
 //     when every segment succeeded.
 //
-// Specifiers (one meaning in both paths; both end in detail::render_spec):
+// Specifiers (one meaning in both paths; both end in the same render core):
 //   {n}        default rendering for the argument's type
 //   {n:D}      decimal integer          (i64, u64)
 //   {n:X}      uppercase hex            (i64 two's complement, u64)
@@ -49,10 +49,12 @@
 
 #include <array>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 
@@ -200,6 +202,144 @@ constexpr fmt_kind kind_of() {
 }
 
 constexpr bool is_digit(char ch) { return ch >= '0' && ch <= '9'; }
+
+// --- static-path rendering helpers -----------------------------------------
+//
+// The static entry points need a renderer that is compiled into the consumer, so
+// it cannot be a `CRPC_API` symbol from the library: a release consumer links a
+// `crpc` built with CRPC_BUILD_TESTS=OFF, where such a symbol would not exist.
+// These helpers are `inline` and live in the header, so the static path adds
+// nothing to the library's export table in any configuration.
+
+constexpr char default_letter(fmt_kind kind) {
+    switch (kind) {
+    case fmt_kind::i64:
+    case fmt_kind::u64:
+        return 'D';
+    case fmt_kind::f64:
+        return '\0';   // shortest round-trip, not C0
+    case fmt_kind::currency:
+        return 'C';
+    default:
+        return '\0';
+    }
+}
+
+inline bool append_decimal(std::string& out, const fmt_arg& arg) {
+    char buffer[32];
+    std::to_chars_result converted{};
+    if (arg.kind == fmt_kind::u64) {
+        converted = std::to_chars(buffer, buffer + sizeof(buffer), arg.u64_value, 10);
+    } else {
+        converted = std::to_chars(buffer, buffer + sizeof(buffer), arg.i64_value, 10);
+    }
+    if (converted.ec != std::errc()) {
+        return false;
+    }
+    out.append(buffer, static_cast<std::size_t>(converted.ptr - buffer));
+    return true;
+}
+
+inline bool append_hex(std::string& out, const fmt_arg& arg) {
+    char buffer[64];
+    const std::uint64_t value = arg.kind == fmt_kind::u64
+                                    ? arg.u64_value
+                                    : static_cast<std::uint64_t>(arg.i64_value);
+    const std::to_chars_result converted =
+        std::to_chars(buffer, buffer + sizeof(buffer), value, 16);
+    if (converted.ec != std::errc()) {
+        return false;
+    }
+    for (char* p = buffer; p != converted.ptr; ++p) {
+        if (*p >= 'a' && *p <= 'f') {
+            *p = static_cast<char>(*p - 'a' + 'A');
+        }
+    }
+    out.append(buffer, static_cast<std::size_t>(converted.ptr - buffer));
+    return true;
+}
+
+inline bool append_default(std::string& out, const fmt_arg& arg) {
+    switch (arg.kind) {
+    case fmt_kind::i64:
+    case fmt_kind::u64:
+        return append_decimal(out, arg);
+    case fmt_kind::f64: {
+        char buffer[64];
+        const std::to_chars_result converted =
+            std::to_chars(buffer, buffer + sizeof(buffer), arg.f64_value);
+        if (converted.ec != std::errc()) {
+            return false;
+        }
+        out.append(buffer, static_cast<std::size_t>(converted.ptr - buffer));
+        return true;
+    }
+    case fmt_kind::str:
+    case fmt_kind::currency:
+        out.append(arg.str_value.data(), arg.str_value.size());
+        return true;
+    case fmt_kind::boolean:
+        out.append(arg.bool_value ? "true" : "false");
+        return true;
+    case fmt_kind::chr:
+        out.push_back(arg.char_value);
+        return true;
+    default:
+        return false;
+    }
+}
+
+inline bool append_to_chars(std::string& out, double value, std::chars_format format,
+                            std::int32_t precision) {
+    char buffer[512];
+    const std::to_chars_result converted =
+        std::to_chars(buffer, buffer + sizeof(buffer), value, format, precision);
+    if (converted.ec != std::errc()) {
+        return false;
+    }
+    out.append(buffer, static_cast<std::size_t>(converted.ptr - buffer));
+    return true;
+}
+
+inline bool append_fixed(std::string& out, double value, std::int32_t precision) {
+    return append_to_chars(out, value, std::chars_format::fixed, precision);
+}
+
+inline bool append_scientific(std::string& out, double value, std::int32_t precision) {
+    return append_to_chars(out, value, std::chars_format::scientific, precision);
+}
+
+// `N`: fixed digits with ',' every three, sign excluded. A value with no '.'
+// (inf/nan) is copied verbatim -- there are no integer digits to group.
+inline bool append_grouped(std::string& out, double value, std::int32_t precision) {
+    std::string fixed;
+    if (!append_fixed(fixed, value, precision)) {
+        return false;
+    }
+    std::size_t decimal = fixed.find('.');
+    if (decimal == std::string::npos) {
+        if (!std::isfinite(value)) {
+            out.append(fixed);
+            return true;
+        }
+        decimal = fixed.size();
+    }
+    std::size_t integer_start = 0;
+    if (!fixed.empty() && (fixed[0] == '-' || fixed[0] == '+')) {
+        integer_start = 1;
+    }
+    out.append(fixed.data(), integer_start);
+    for (std::size_t i = integer_start; i < decimal; ++i) {
+        if (i != integer_start && ((decimal - i) % 3) == 0) {
+            out.push_back(',');
+        }
+        out.push_back(fixed[i]);
+    }
+    if (decimal < fixed.size()) {
+        out.append(fixed.data() + decimal, fixed.size() - decimal);
+    }
+    return true;
+}
 
 constexpr bool letter_accepts(char letter, fmt_kind kind) {
     switch (letter) {
@@ -417,8 +557,112 @@ constexpr std::array<fmt_spec, Cap> parse_literal(std::string_view text) {
     return specs;
 }
 
+// The number of meaningful entries in a `parse_literal` result. The array is
+// zero-padded, and a literal spec with `literal_len == 0` is only ever produced
+// as the terminator of the parse, so it is a reliable end marker.
+template <std::size_t Cap>
+constexpr std::size_t used_specs_of(const std::array<fmt_spec, Cap>& specs) {
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        if (specs[i].kind == spec_kind::literal && specs[i].literal_len == 0) {
+            return i;
+        }
+    }
+    return specs.size();
+}
+
 } // namespace detail
 
+namespace detail {
+
+// The renderer for the static entry points below. It is inline in the header on
+// purpose: the static templates are compiled into every consumer, including a
+// release consumer that links a `crpc` built with CRPC_BUILD_TESTS=OFF. A
+// `CRPC_API` declaration here would force a new symbol into the ship library --
+// exactly the export-surface widening the `CRPC_TESTING` seam exists to prevent.
+// An inline definition keeps the static path self-contained and out of the
+// export table in every configuration.
+//
+// It renders exactly one segment with the same rules as the runtime renderer,
+// so a literal that passes `validate()` cannot make it fail: `validate()` has
+// already rejected an out-of-range index, a specifier that does not accept the
+// argument's kind, and a width or precision past the bounds. The failure
+// branches are unreachable for a validated literal and exist only so that a
+// hand-built spec cannot read out of bounds.
+inline bool render_static_segment(std::string& out, const fmt_spec& spec,
+                                  const fmt_arg& arg) {
+    if (spec.precision < 0 || spec.precision > k_max_precision) {
+        return false;
+    }
+    if (spec.width < 0 || spec.width > k_max_width) {
+        return false;
+    }
+    if (spec.kind != spec_kind::placeholder) {
+        return false;
+    }
+    const char letter = spec.letter == '\0' ? default_letter(arg.kind) : spec.letter;
+    if (!letter_accepts(spec.letter, arg.kind)) {
+        return false;
+    }
+    if (spec.precision != 0 && (letter == 'D' || letter == 'X')) {
+        return false;
+    }
+
+    std::string staged;
+    switch (letter) {
+    case 'D':
+        if (!append_decimal(staged, arg)) return false;
+        break;
+    case 'X':
+        if (!append_hex(staged, arg)) return false;
+        break;
+    case 'F':
+        if (!append_fixed(staged, arg.f64_value, spec.precision)) return false;
+        break;
+    case 'E':
+        if (!append_scientific(staged, arg.f64_value, spec.precision)) return false;
+        break;
+    case 'N':
+        if (!append_grouped(staged, arg.f64_value, spec.precision)) return false;
+        break;
+    case 'P': {
+        const double scaled = arg.f64_value * 100.0;
+        if (!append_fixed(staged, scaled, spec.precision)) return false;
+        staged.push_back('%');
+        break;
+    }
+    case 'C':
+        staged.append(arg.str_value.data(), arg.str_value.size());
+        if (!append_grouped(staged, arg.f64_value, spec.precision)) return false;
+        break;
+    case '\0':
+    default:
+        if (!append_default(staged, arg)) return false;
+        break;
+    }
+
+    if (staged.size() < static_cast<std::size_t>(spec.width)) {
+        const std::size_t padding = static_cast<std::size_t>(spec.width) - staged.size();
+        if (spec.left_align) {
+            staged.append(padding, ' ');
+        } else {
+            staged.insert(0, padding, ' ');
+        }
+    }
+    if (staged.size() > out.max_size() - out.size()) {
+        return false;
+    }
+    out.append(staged);
+    return true;
+}
+
+} // namespace detail
+
+// The static entry point renders the compile-time spec list itself. It must not
+// delegate to `format_runtime`: that path allocates a fixed 64-entry spec array
+// and answers a longer literal with a silent empty string (the wrapper returns
+// `std::string()` on any runtime failure), so a legal 65-segment literal would
+// be truncated with no diagnostic. `Cap` covers `2 * (text.size() + 2)`, the
+// same bound the compile-time parser has always used.
 template <class S, class... Args>
 std::string format(S, Args&&... args) {
     static_assert(sizeof...(Args) <= detail::k_max_args,
@@ -427,17 +671,74 @@ std::string format(S, Args&&... args) {
     constexpr std::array<fmt_kind, sizeof...(Args)> kinds = {detail::kind_of<Args>()...};
     static_assert(detail::validate(text, kinds),
                   "format string does not match the argument list");
-    const std::array<fmt_arg, sizeof...(Args)> args_array = {detail::fmt_arg_from(args)...};
-    const auto rendered = format_runtime(runtime_format{text},
-        span<const fmt_arg>(args_array.data(), args_array.size()));
-    return rendered.ok() ? rendered.value() : std::string();
+    constexpr auto specs = detail::parse_literal<2 * (text.size() + 2)>(text);
+    const std::array<fmt_arg, sizeof...(Args)> argv = {detail::fmt_arg_from(args)...};
+    std::string out;
+    const std::size_t used = detail::used_specs_of(specs);
+    for (std::size_t i = 0; i < used; ++i) {
+        const auto& spec = specs[i];
+        if (spec.kind == detail::spec_kind::literal) {
+            if (spec.literal_len == 0) {
+                break;
+            }
+            for (std::uint32_t j = 0; j < spec.literal_len; ++j) {
+                const char ch = spec.literal[j];
+                if ((ch == '{' || ch == '}') && j + 1 < spec.literal_len &&
+                    spec.literal[j + 1] == ch) {
+                    out.push_back(ch);
+                    ++j;
+                } else {
+                    out.push_back(ch);
+                }
+            }
+            continue;
+        }
+        if (!detail::render_static_segment(out, spec, argv[spec.arg_index])) {
+            return std::string();
+        }
+    }
+    return out;
 }
 
+// `append_to` renders straight into `out`; it does not round-trip through
+// `format()` (an extra allocation and copy for every call) and it keeps the
+// resource-exhausted check on the caller's own buffer.
 template <class S, class... Args>
-status append_to(std::string& out, S fmt, Args&&... args) {
-    const std::string rendered = format(fmt, std::forward<Args>(args)...);
-    if (rendered.size() > out.max_size() - out.size()) return status{rpc_code::resource_exhausted};
-    out.append(rendered);
+status append_to(std::string& out, S, Args&&... args) {
+    static_assert(sizeof...(Args) <= detail::k_max_args,
+                  "too many arguments: use format_runtime for this call");
+    constexpr std::string_view text = S::str();
+    constexpr std::array<fmt_kind, sizeof...(Args)> kinds = {detail::kind_of<Args>()...};
+    static_assert(detail::validate(text, kinds),
+                  "format string does not match the argument list");
+    constexpr auto specs = detail::parse_literal<2 * (text.size() + 2)>(text);
+    const std::array<fmt_arg, sizeof...(Args)> argv = {detail::fmt_arg_from(args)...};
+    const std::size_t used = detail::used_specs_of(specs);
+    for (std::size_t i = 0; i < used; ++i) {
+        const auto& spec = specs[i];
+        if (spec.kind == detail::spec_kind::literal) {
+            if (spec.literal_len == 0) {
+                break;
+            }
+            if (spec.literal_len > out.max_size() - out.size()) {
+                return status{rpc_code::resource_exhausted};
+            }
+            for (std::uint32_t j = 0; j < spec.literal_len; ++j) {
+                const char ch = spec.literal[j];
+                if ((ch == '{' || ch == '}') && j + 1 < spec.literal_len &&
+                    spec.literal[j + 1] == ch) {
+                    out.push_back(ch);
+                    ++j;
+                } else {
+                    out.push_back(ch);
+                }
+            }
+            continue;
+        }
+        if (!detail::render_static_segment(out, spec, argv[spec.arg_index])) {
+            return status{rpc_code::internal, "fmt static render failed"};
+        }
+    }
     return status{};
 }
 

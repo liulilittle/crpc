@@ -318,6 +318,78 @@ CRPC_TEST(runtime_width_forms) {
     CRPC_CHECK_EQ(std::string("[ab]"), out.value());
 }
 
+CRPC_TEST(runtime_index_boundary_is_rejected_with_message) {
+    // `{65536}` is the first index that no uint16 arg_index can hold: without
+    // the parser's range check it would narrow to 0 and render args[0] as if it
+    // were a legal index. `{6553}`/`{65535}` are legal indices that are still
+    // out of range for a one-argument call, so the check must also fire there.
+    const crpc::text::fmt_arg args[] = {crpc::text::fmt_arg::of_i64(11)};
+    const char* const specs[] = {"{65536}", "{65535}", "{6553}"};
+    for (const char* spec : specs) {
+        std::string out = "sentinel";
+        const auto result = crpc::text::append_to_runtime(
+            out, crpc::text::runtime_format{spec},
+            crpc::span<const crpc::text::fmt_arg>(args, 1));
+        CRPC_CHECK_FALSE(result.ok());
+        CRPC_CHECK_EQ(crpc::rpc_code::invalid_argument, result.code());
+        CRPC_CHECK_FALSE(result.message().empty());
+        CRPC_CHECK_EQ(std::string("sentinel"), out);
+    }
+
+    // `format_runtime` reports the same failure on the error object, not just
+    // as a bare code.
+    const auto rendered = crpc::text::format_runtime(
+        crpc::text::runtime_format{"{65536}"},
+        crpc::span<const crpc::text::fmt_arg>(args, 1));
+    CRPC_CHECK_FALSE(rendered.ok());
+    CRPC_CHECK_EQ(crpc::rpc_code::invalid_argument, rendered.code());
+    CRPC_CHECK_FALSE(rendered.error().message.empty());
+}
+
+CRPC_TEST(runtime_currency_accepts_numeric_letters) {
+    // `letter_accepts` deliberately lets a currency value through F/E/N/P, so
+    // the rendered text must match the same specifier applied to a bare double.
+    const crpc::text::fmt_arg money[] = {
+        crpc::text::fmt_arg::of_currency(crpc::text::currency_value{1234.5, "$"})};
+    const crpc::text::fmt_arg plain[] = {crpc::text::fmt_arg::of_f64(1234.5)};
+    const char* const specs[] = {"{0:F2}", "{0:E2}", "{0:N1}", "{0:P}"};
+    for (const char* spec : specs) {
+        std::string from_currency;
+        CRPC_CHECK(crpc::text::append_to_runtime(
+                       from_currency, crpc::text::runtime_format{spec},
+                       crpc::span<const crpc::text::fmt_arg>(money, 1)).ok());
+        std::string from_double;
+        CRPC_CHECK(crpc::text::append_to_runtime(
+                       from_double, crpc::text::runtime_format{spec},
+                       crpc::span<const crpc::text::fmt_arg>(plain, 1)).ok());
+        CRPC_CHECK_EQ(from_double, from_currency);
+    }
+
+    std::string out;
+    CRPC_CHECK(crpc::text::append_to_runtime(
+                   out, crpc::text::runtime_format{"{0:F2}"},
+                   crpc::span<const crpc::text::fmt_arg>(money, 1)).ok());
+    CRPC_CHECK_EQ(std::string("1234.50"), out);
+
+    out.clear();
+    CRPC_CHECK(crpc::text::append_to_runtime(
+                   out, crpc::text::runtime_format{"{0:E2}"},
+                   crpc::span<const crpc::text::fmt_arg>(money, 1)).ok());
+    CRPC_CHECK_EQ(std::string("1.23e+03"), out);
+
+    out.clear();
+    CRPC_CHECK(crpc::text::append_to_runtime(
+                   out, crpc::text::runtime_format{"{0:N1}"},
+                   crpc::span<const crpc::text::fmt_arg>(money, 1)).ok());
+    CRPC_CHECK_EQ(std::string("1,234.5"), out);
+
+    out.clear();
+    CRPC_CHECK(crpc::text::append_to_runtime(
+                   out, crpc::text::runtime_format{"{0:P}"},
+                   crpc::span<const crpc::text::fmt_arg>(money, 1)).ok());
+    CRPC_CHECK_EQ(std::string("123450%"), out);
+}
+
 CRPC_TEST(runtime_rejects_malformed_without_output) {
     const crpc::text::fmt_arg args[] = {crpc::text::fmt_arg::of_i64(1),
                                         crpc::text::fmt_arg::of_i64(2)};
@@ -398,6 +470,42 @@ CRPC_TEST(static_format_currency) {
     CRPC_CHECK_EQ(std::string("m=$1,234.50"),
                   crpc::text::format(CRPC_FMT("m={0:C2}"),
                                      crpc::text::currency_value{1234.5, "$"}));
+}
+
+CRPC_TEST(static_currency_accepts_numeric_letters) {
+    // Same four combinations as the runtime case: a currency value is a plain
+    // number for F/E/N/P, so the static path must render the identical text.
+    const crpc::text::currency_value money{1234.5, "$"};
+    CRPC_CHECK_EQ(std::string("1234.50"), crpc::text::format(CRPC_FMT("{0:F2}"), money));
+    CRPC_CHECK_EQ(std::string("1.23e+03"), crpc::text::format(CRPC_FMT("{0:E2}"), money));
+    CRPC_CHECK_EQ(std::string("1,234.5"), crpc::text::format(CRPC_FMT("{0:N1}"), money));
+    CRPC_CHECK_EQ(std::string("123450%"), crpc::text::format(CRPC_FMT("{0:P}"), money));
+}
+
+CRPC_TEST(static_long_literal_is_not_silently_truncated) {
+    // The runtime path has a fixed 64-segment capacity; the static path must not
+    // inherit it. 10 pairs are the ordinary case, 63 pairs (126 characters) are
+    // past that limit, and 65 pairs are the case the runtime path answers with
+    // an empty string. Every literal below has exactly twice as many '{' as
+    // the pair count in the label.
+    {
+        // Ten `{{` pairs (20 characters) collapse to ten `{` characters.
+        const std::string rendered = crpc::text::format(CRPC_FMT("{{{{{{{{{{{{{{{{{{{{"), 0);
+        CRPC_CHECK_EQ(std::string(10, '{'), rendered);
+    }
+    CRPC_CHECK_EQ(63u, crpc::text::format(CRPC_FMT(
+        "{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{"), 0).size());
+    CRPC_CHECK_EQ(65u, crpc::text::format(CRPC_FMT(
+        "{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{"), 0).size());
+    CRPC_CHECK_EQ(66u, crpc::text::format(CRPC_FMT(
+        "{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{"), 0).size());
+}
+
+CRPC_TEST(static_append_to_long_literal_is_not_silently_truncated) {
+    std::string out = "sentinel:";
+    CRPC_CHECK(crpc::text::append_to(out, CRPC_FMT(
+        "{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{"), 0).ok());
+    CRPC_CHECK_EQ(std::string("sentinel:") + std::string(65, '{'), out);
 }
 
 CRPC_TEST(static_format_width_and_escapes) {

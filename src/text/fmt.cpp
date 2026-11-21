@@ -404,7 +404,10 @@ status append_to_runtime(std::string& out, runtime_format format_string,
     const auto parsed = detail::parse_runtime_size_impl(format_string.text,
                                                    span<detail::fmt_spec>(specs.data(), specs.size()));
     if (!parsed.ok()) {
-        return parsed.code();
+        // `code()` alone would drop the offset the parser attached to the
+        // failure ("argument index out of range at offset 5"), leaving the caller
+        // with a bare code and nothing to act on.
+        return parsed.error();
     }
     if (parsed.value() > specs.size()) {
         return status{rpc_code::invalid_argument, "format has too many segments"};
@@ -442,7 +445,7 @@ result<std::string> format_runtime(runtime_format format_string,
     std::string out;
     const status result = append_to_runtime(out, format_string, args);
     if (!result.ok()) {
-        return result.code();
+        return result.error();
     }
     return out;
 }
