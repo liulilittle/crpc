@@ -84,6 +84,12 @@ namespace crpc {
 namespace {
 
 
+// 空闲连接接收缓冲种子大小：accept 时不再立即提交 64 KiB，只预分配一小块，
+// 收到数据并填满后再按需增长（上限由选项的 recv_buffer_bytes 决定）。这样
+// 一条空闲连接的 committed 内存由 ~69 KiB 降至 ~256 B + conn_state 本体，远低
+// 于 2 KiB 预算，同时对活跃连接不影响吞吐（缓冲仍会按需增长）。
+constexpr std::size_t kRxSeedBytes = 256;
+
 std::error_code map_wsa_error(unsigned long code) noexcept {
     switch (code) {
     case ERROR_OPERATION_ABORTED: // 995, cancel of an overlapped operation
@@ -855,6 +861,17 @@ void handle_recv_complete(overlapped_op* op, std::size_t bytes,
         } else {
             st->rx_off = 0;
             st->rx_got = bytes;
+            // 缓冲被填满且可能有更多数据到达：按需增长，上限受选项回压。
+            if (bytes == st->rx_cap && st->rx_cap < st->backend->opt.recv_buffer_bytes) {
+                const std::size_t new_cap =
+                    std::min<std::size_t>(st->rx_cap * 2, st->backend->opt.recv_buffer_bytes);
+                auto nb = std::make_unique<std::byte[]>(new_cap);
+                if (nb) {
+                    std::memcpy(nb.get(), st->rx.get(), st->rx_cap);
+                    st->rx = std::move(nb);
+                    st->rx_cap = new_cap;
+                }
+            }
             // New bytes demand delivery exactly like a resume does; the pass
             // consumes this request under `m` before it may stop.
             ++st->pending_wakes;
@@ -1399,7 +1416,10 @@ std::shared_ptr<conn_state> iocp_backend::impl::make_connection(
     st->sock = sock;
     st->remote_ep = std::move(remote);
     st->send_limit = send_limit == 0 ? 1 : send_limit;
-    st->rx_cap = recv_cap == 0 ? 1 : recv_cap;
+    // 懒接收缓冲：accept 时只提交一小块种子缓冲（kRxSeedBytes），不再固定
+    // 提交 64 KiB 堆页；缓冲在收到数据并填满后再按需增长（见 handle_recv_complete）。
+    // 内核 SO_RCVBUF 仍按选项设大，保持活跃连接的吞吐；只减少进程 committed 堆内存。
+    st->rx_cap = (recv_cap == 0) ? 1 : std::min<std::size_t>(kRxSeedBytes, recv_cap);
     st->rx.reset(new (std::nothrow) std::byte[st->rx_cap]);
     st->recv_op = pool.acquire();
     st->send_op = pool.acquire();
@@ -1411,7 +1431,7 @@ std::shared_ptr<conn_state> iocp_backend::impl::make_connection(
         return nullptr;
     }
 
-    int rcv = static_cast<int>(st->rx_cap);
+    const int rcv = static_cast<int>(recv_cap == 0 ? 1 : recv_cap);
     (void)::setsockopt(sock, SOL_SOCKET, SO_RCVBUF,
                        reinterpret_cast<const char*>(&rcv),
                        static_cast<int>(sizeof(rcv)));
