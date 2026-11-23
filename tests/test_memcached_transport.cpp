@@ -276,6 +276,80 @@ CRPC_TEST(transport_reports_eof_mid_reply) {
     }
 }
 
+CRPC_TEST(transport_inproc_ephemeral_span_no_uaf) {
+    // Regression for D-CI-ASAN-INPROC-UAF: push a span larger than the channel
+    // capacity so the tail is deferred, keep delivery paused so the tail stays
+    // undelivered, then let the caller reuse its buffer while the tail is still
+    // pending. Flushing the pause promotes the deferred tail: inproc must own
+    // it (pending_owned) and never read through a dangling pointer into the
+    // caller's span.
+    crpc::inproc_options opt;
+    opt.max_queued_bytes = 4;
+    auto pair = crpc::inproc_pair::make_typed(opt);
+
+    // A pausing source: consumes exactly one byte per call, short-consumes
+    // otherwise, which keeps the channel paused between slices so the deferred
+    // tail survives across the caller touching its buffer.
+    struct pauser final : crpc::io::source {
+        std::size_t on_data(crpc::span<const std::byte> data) noexcept override {
+            calls.fetch_add(1);
+            received.insert(received.end(), data.begin(),
+                            data.begin() + (data.empty() ? 0 : 1));
+            return data.empty() ? 0 : 1;
+        }
+        void on_eof() noexcept override {}
+        void on_error(std::error_code) noexcept override {}
+        [[nodiscard]] std::string text() const {
+            std::lock_guard<std::mutex> lk(m);
+            return std::string(reinterpret_cast<const char*>(received.data()),
+                               received.size());
+        }
+        [[nodiscard]] std::size_t size() const {
+            std::lock_guard<std::mutex> lk(m);
+            return received.size();
+        }
+        [[nodiscard]] bool wait_for(std::size_t count, int timeout_ms) {
+            std::unique_lock<std::mutex> lk(m);
+            return cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                               [&] { return received.size() >= count; });
+        }
+        std::atomic<int> calls{0};
+        std::vector<std::byte> received;
+        mutable std::mutex m;
+        std::condition_variable cv;
+    } server;
+    pair.second->bind_source(&server);
+
+    const std::size_t total = 20;
+    std::vector<std::byte> buffer(total);
+    for (std::size_t i = 0; i < total; ++i) {
+        buffer[i] = static_cast<std::byte>('a' + static_cast<char>(i % 26));
+    }
+    noop_completion done;
+    pair.first->sink().push(crpc::span<const std::byte>(buffer.data(), buffer.size()), &done);
+
+    // The caller releases / reuses its buffer while the tail is still deferred
+    // and undelivered. Overwriting with poison makes any dangling pending_data
+    // read deterministic: the pre-fix bug delivered 0xAA bytes instead of the
+    // real tail.
+    std::fill(buffer.begin(), buffer.end(), std::byte{0xAA});
+
+    // Drain: promote the deferred tail. capacity=4 delivers one byte per slice;
+    // loop until everything has arrived. With the fix the tail lives in
+    // pending_owned and is delivered intact.
+    for (int i = 0; i < 64 && server.size() < total; ++i) {
+        pair.second->resume_read();
+    }
+
+    CRPC_CHECK(server.wait_for(total, 5000));
+    std::string expected;
+    expected.reserve(total);
+    for (std::size_t i = 0; i < total; ++i) {
+        expected.push_back(static_cast<char>('a' + static_cast<char>(i % 26)));
+    }
+    CRPC_CHECK_EQ(expected, server.text());
+}
+
 CRPC_TEST(transport_rejects_unsolicited_bytes) {
     auto pair = crpc::inproc_pair::make_typed();
     recording_source server;
