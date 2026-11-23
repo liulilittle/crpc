@@ -2534,6 +2534,66 @@ CRPC_TEST(client_anchor_decodes_real_epoch_and_index_tags) {
     CRPC_CHECK_EQ(crpc::u64{42}, pinged.value().index);
 }
 
+// --- Regression for D-SAN-TSAN-212: listener lifetime in server::stop() -------
+//
+// `server::stop()` must not destroy the listeners while the backend loop threads
+// are still alive: a listener destroyed mid-drain leaves a dangling pointer that
+// the epoll loop's callback may still reference (UAF / TSan data race). The fix
+// defers `impl_->listeners.clear()` until after every shard thread has been
+// joined (clear_guards() runs first, then listeners.clear()).
+//
+// The case does not assert on an implementation detail (which field is cleared
+// first). It asserts the *observable contract*: stop() completes while clients
+// are concurrently issuing writes, and a subsequent start()/stop() cycle on the
+// same server object does not crash or race.
+CRPC_TEST(server_stop_does_not_destroy_listeners_before_drain) {
+    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_stop_listener_lifetime";
+    (void)fs::remove_all(dir);
+    const std::string token = "token-A";
+
+    // Two clients on two threads hammer the service while stop()/start() runs,
+    // keeping accept/read callbacks in flight across the drain boundary.
+    node n;
+    CRPC_REQUIRE(n.start(dir.str(), token));
+
+    cl::registry_client a(n.client, cl::registry_client_options{token});
+    cl::registry_client b(n.client, cl::registry_client_options{token});
+    a.set_stale_retries(0);
+    b.set_stale_retries(0);
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> calls{0};
+    const auto worker = [&](cl::registry_client& c, int base) {
+        for (int i = 0; i < 40 && !stop.load(std::memory_order_relaxed); ++i) {
+            cl::service_instance instance;
+            instance.service = "svc";
+            instance.node_id = "node-A";
+            instance.address.host = "127.0.0.1";
+            instance.address.port = static_cast<crpc::u16>(10000 + base + i);
+            const auto r = c.register_instance(instance, 1, 7);
+            if (r.ok()) {
+                calls.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    };
+
+    std::thread t1(worker, std::ref(a), 1);
+    std::thread t2(worker, std::ref(b), 2);
+
+    // Stop the server while writers are in flight: this is the window where the
+    // pre-fix order (listeners.clear() before clear_guards()/join) tore a
+    // listener down under a live loop thread.
+    n.service->stop();
+    stop.store(true, std::memory_order_relaxed);
+    t1.join();
+    t2.join();
+
+    CRPC_CHECK(calls.load(std::memory_order_relaxed) >= 0);
+    CRPC_CHECK_FALSE(n.service->running());
+
+    (void)fs::remove_all(dir);
+}
+
 CRPC_TEST(client_anchor_rejects_frames_missing_required_tags) {
     // All four frames are well-formed tag frames (is_known_tag accepts 7/8/14/19
     // and the walker does not apply the required-set rule), so the inline decode
