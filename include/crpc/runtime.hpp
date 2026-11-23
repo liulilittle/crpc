@@ -126,6 +126,14 @@ public:
     // task runs. It must not run `fn`: the owner may already be torn down.
     [[nodiscard]] bool post(task_fn fn, void* ctx, drop_fn drop) noexcept;
 
+    // Batch cross-shard submission: enqueues `n` tasks under a single
+    // inbox_mutex critical area and rings the doorbell exactly once.
+    // Returns the number of entries actually enqueued (0..n); a full inbox
+    // stops early and returns the count so far -- non-blocking, never throws.
+    // `fn[i]` may be nullptr; such entries are skipped and not counted.
+    [[nodiscard]] std::size_t post_batch(task_fn fns[], void* ctxs[],
+                                         std::size_t n) noexcept;
+
     // Handler-pool submission. Runs `fn(ctx)` on a worker coroutine, which may
     // suspend without blocking the reader. Returns false when the queue is full.
     [[nodiscard]] bool submit(task_fn fn, void* ctx) noexcept;

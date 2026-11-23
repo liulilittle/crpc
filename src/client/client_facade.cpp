@@ -932,12 +932,14 @@ bool client::begin_attempt(
     // well as in reset_for_attempt()) means a second get() cannot inherit the
     // previous attempt's flag.
     core.clear_degraded();
-    const auto now = steady_now();
-    if (core.has_deadline && now >= core.deadline) {
-        core.origin = client_detail::failure_origin::local_lifecycle;
-        failure = rpc_error(resilience::reject_code(resilience::stage_kind::deadline),
-                            "deadline already passed");
-        return false;
+    if (core.has_deadline) {
+        const auto now = steady_now();
+        if (now >= core.deadline) {
+            core.origin = client_detail::failure_origin::local_lifecycle;
+            failure = rpc_error(resilience::reject_code(resilience::stage_kind::deadline),
+                                "deadline already passed");
+            return false;
+        }
     }
     if (core.canceled.load(std::memory_order_acquire)) {
         core.origin = client_detail::failure_origin::cancel;
@@ -1562,7 +1564,10 @@ void client::finish_attempt(client_detail::call_core& core, rpc_code code,
     }
     {
         // The admitting thread may still be assigning the attempt's permit.
-        // Serialize on the same lock begin_attempt/issue use.
+        // Serialize on the same lock begin_attempt/issue use. Releasing the
+        // bulkhead, recording the breaker outcome and releasing the slot all
+        // happen under one attempt_mutex acquisition so a single lock/unlock
+        // pair covers every attempt resource instead of two.
         std::lock_guard<std::mutex> lk(core.attempt_mutex);
         if (core.bulkhead.has_value()) {
             core.bulkhead->leave();
@@ -1588,9 +1593,6 @@ void client::finish_attempt(client_detail::call_core& core, rpc_code code,
             }
         }
         core.permit = resilience::breaker_permit{};
-    }
-    {
-        std::lock_guard<std::mutex> lk(core.attempt_mutex);
         if (core.slot) {
             release_slot(core.slot, code);
             core.slot.reset();

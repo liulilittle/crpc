@@ -1,6 +1,7 @@
 // CRPC -- shard runtime implementation.
 #include <crpc/runtime.hpp>
 
+#include <algorithm>
 #include <deque>
 #include <map>
 #include <string>
@@ -507,6 +508,40 @@ bool runtime::post(task_fn fn, void* ctx, drop_fn drop) noexcept {
     entry.ctx = ctx;
     entry.drop = drop;
     return impl_->push_inbox(entry);
+}
+
+std::size_t runtime::post_batch(task_fn fns[], void* ctxs[],
+                                std::size_t n) noexcept {
+    if (fns == nullptr || ctxs == nullptr || n == 0) {
+        return 0;
+    }
+    std::size_t enqueued = 0;
+    {
+        std::lock_guard<std::mutex> lk(impl_->inbox_mutex);
+        if (impl_->stop_requested.load(std::memory_order_acquire)) {
+            return 0;
+        }
+        const std::size_t room =
+            impl_->opt.inbox_capacity > impl_->inbox.size()
+                ? impl_->opt.inbox_capacity - impl_->inbox.size()
+                : 0;
+        const std::size_t limit = std::min(n, room);
+        for (; enqueued < limit; ++enqueued) {
+            if (fns[enqueued] == nullptr) {
+                continue;
+            }
+            inbox_entry entry;
+            entry.k = inbox_entry::kind::task;
+            entry.task = fns[enqueued];
+            entry.ctx = ctxs[enqueued];
+            entry.drop = nullptr;
+            impl_->inbox.push_back(entry);
+        }
+    }
+    if (enqueued != 0) {
+        impl_->wake();
+    }
+    return enqueued;
 }
 
 bool runtime::submit(task_fn fn, void* ctx) noexcept {

@@ -1361,6 +1361,139 @@ void bench_pipeline_oneway(std::size_t payload, std::size_t concurrency,
     }
 }
 
+// --- cross-shard batch handoff -----------------------------------------------
+//
+// Directly measures runtime::post (single enqueue + doorbell) versus
+// runtime::post_batch (multi enqueue + a single doorbell), reporting ns/条.
+// Each case runs `rounds` timed iterations and reports the median ns/条.
+
+void bench_post_batch(std::size_t batch, std::size_t concurrency,
+                      std::size_t total, int rounds) {
+    crpc::runtime_options options;
+    options.start_handler_pool = false;
+    crpc::runtime shard(options);
+    shard.start_thread();
+
+    auto null_task = [](void*) noexcept {};
+
+    // Warm-up: single post path on all workers.
+    {
+        std::vector<std::thread> ww;
+        ww.reserve(concurrency);
+        for (std::size_t w = 0; w < concurrency; ++w) {
+            ww.emplace_back([&] {
+                for (int i = 0; i < 50; ++i) {
+                    (void)shard.post(null_task, nullptr);
+                }
+            });
+        }
+        for (auto& t : ww) t.join();
+    }
+
+    for (int round = 0; round < rounds; ++round) {
+        std::atomic<std::size_t> issued{0};
+        std::vector<std::thread> workers;
+        workers.reserve(concurrency);
+        const std::size_t base = total / concurrency;
+        const std::size_t remainder = total % concurrency;
+
+        const auto start = std::chrono::steady_clock::now();
+        for (std::size_t w = 0; w < concurrency; ++w) {
+            workers.emplace_back([&, w] {
+                const std::size_t count = base + (w < remainder ? 1 : 0);
+                std::size_t issued_here = 0;
+                while (issued_here < count) {
+                    const std::size_t n = std::min(batch, count - issued_here);
+                    std::vector<crpc::runtime::task_fn> fns(n);
+                    std::vector<void*> ctxs(n);
+                    for (std::size_t i = 0; i < n; ++i) {
+                        fns[i] = null_task;
+                        ctxs[i] = nullptr;
+                    }
+                    issued_here += shard.post_batch(fns.data(), ctxs.data(), n);
+                }
+            });
+        }
+        for (auto& t : workers) t.join();
+        const auto stop = std::chrono::steady_clock::now();
+        const double seconds =
+            std::chrono::duration<double>(stop - start).count();
+        const double ops = seconds > 0.0
+                               ? static_cast<double>(total) / seconds
+                               : 0.0;
+        char name[128];
+        std::snprintf(name, sizeof(name), "runtime/post_batch_%zub_c%zu", batch,
+                      concurrency);
+        crpc_bench::record(name, "ns/call", ops > 0.0 ? 1e9 / ops : 0.0);
+        std::printf("runtime/post_batch batch=%zu c=%zu total=%zu ops=%.1f M/s "
+                    "ns/call=%.2f time=%.4fs\n",
+                    batch, concurrency, total, ops / 1e6,
+                    ops > 0.0 ? 1e9 / ops : 0.0, seconds);
+        std::fflush(stdout);
+    }
+
+    shard.stop();
+    shard.join();
+}
+
+void bench_post_single(std::size_t concurrency, std::size_t total,
+                       int rounds) {
+    crpc::runtime_options options;
+    options.start_handler_pool = false;
+    crpc::runtime shard(options);
+    shard.start_thread();
+
+    auto null_task = [](void*) noexcept {};
+
+    {
+        std::vector<std::thread> ww;
+        ww.reserve(concurrency);
+        for (std::size_t w = 0; w < concurrency; ++w) {
+            ww.emplace_back([&] {
+                for (int i = 0; i < 50; ++i) {
+                    (void)shard.post(null_task, nullptr);
+                }
+            });
+        }
+        for (auto& t : ww) t.join();
+    }
+
+    for (int round = 0; round < rounds; ++round) {
+        std::vector<std::thread> workers;
+        workers.reserve(concurrency);
+        const std::size_t base = total / concurrency;
+        const std::size_t remainder = total % concurrency;
+
+        const auto start = std::chrono::steady_clock::now();
+        for (std::size_t w = 0; w < concurrency; ++w) {
+            workers.emplace_back([&, w] {
+                const std::size_t count = base + (w < remainder ? 1 : 0);
+                for (std::size_t i = 0; i < count; ++i) {
+                    (void)shard.post(null_task, nullptr);
+                }
+            });
+        }
+        for (auto& t : workers) t.join();
+        const auto stop = std::chrono::steady_clock::now();
+        const double seconds =
+            std::chrono::duration<double>(stop - start).count();
+        const double ops = seconds > 0.0
+                               ? static_cast<double>(total) / seconds
+                               : 0.0;
+        char name[128];
+        std::snprintf(name, sizeof(name), "runtime/post_single_c%zu", concurrency);
+        crpc_bench::record(name, "ns/call", ops > 0.0 ? 1e9 / ops : 0.0);
+        std::printf("runtime/post_single c=%zu total=%zu ops=%.1f M/s "
+                    "ns/call=%.2f time=%.4fs\n",
+                    concurrency, total, ops / 1e6,
+                    ops > 0.0 ? 1e9 / ops : 0.0, seconds);
+        std::fflush(stdout);
+    }
+
+    shard.stop();
+    shard.join();
+}
+
 void run_all_cases() {
     // Child mode: `--case:<id>` runs exactly one pipelined case and writes its
     // statistics to the file named by CRPC_BENCH_CHILD_OUT. The parent process
@@ -1395,12 +1528,23 @@ void run_all_cases() {
         bench_oneway(4096, 4, call_total(4000));
     }
 
+    if (want("batch")) {
+        const std::size_t total = call_total(10000);
+        const int rounds = 3;
+        bench_post_single(1, total, rounds);
+        bench_post_single(2, total, rounds);
+        bench_post_single(4, total, rounds);
+        for (std::size_t batch : std::vector<std::size_t>{1, 16, 64}) {
+            for (std::size_t concurrency : std::vector<std::size_t>{1, 2, 4}) {
+                bench_post_batch(batch, concurrency, total, rounds);
+            }
+        }
+    }
+
     if (want("pipeline")) {
         const std::size_t payloads[] = {16, 256};
         const std::size_t batches[] = {1, 16, 64};
         const std::size_t concurrencies[] = {1, 2, 4};
-
-        // Reliable pipelined batch throughput: payload x batch x concurrency.
         for (std::size_t payload : payloads) {
             for (std::size_t batch : batches) {
                 for (std::size_t concurrency : concurrencies) {

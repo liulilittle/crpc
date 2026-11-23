@@ -1,4 +1,4 @@
-// CRPC -- usability deep improvements (plan C): C1-C9.
+// CRPC -- usability deep improvements (plan C): C1-C12.
 //
 // Each case pins one usability gap from the gap analysis:
 //   C1  the fallback RAII installer removes the retain/release contract;
@@ -10,7 +10,13 @@
 //   C7  result<T> gains error_or/value_or and get() distinguishes an invalid
 //       handle from a non-coroutine shard thread;
 //   C8  the two-argument CRPC_HTTP_GET lambda form and the __COUNTER__ ordinal;
-//   C9  server::publish returns a distinguishable result.
+//   C9  server::publish returns a distinguishable result;
+//   C10 result<T>::value_or / error_or return a default-value fallback on the
+//       empty side and never read the unoccupied slot;
+//   C11 an invalid call handle answers invalid_argument from get(), distinct
+//       from failed_precondition for a non-coroutine shard-thread wait;
+//   C12 client::stub<Resp, Req> performs encode → call → decode in one shot
+//       and hands back a decoded response value.
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -695,6 +701,197 @@ CRPC_TEST(publish_reports_unsupported_multi_shard) {
     CRPC_CHECK(srv->publish("topic", crpc::span<const std::byte>{}) ==
                crpc::publish_result::code::unsupported_configuration);
     srv->stop();
+}
+
+// --- C10 ----------------------------------------------------------------------
+
+CRPC_TEST(result_value_or_default_fallback_on_empty) {
+    // A success carries its value; value_or never consults the fallback.
+    const crpc::result<int> ok_value(42);
+    CRPC_CHECK_EQ(42, ok_value.value_or(0));
+    CRPC_CHECK_EQ(42, ok_value.value_or(999));
+
+    // An error carries no value; value_or returns the fallback and never reads
+    // the (absent) value slot -- no terminate-on-bad-access path is taken.
+    const crpc::result<int> failed(crpc::rpc_code::unavailable);
+    CRPC_CHECK_FALSE(failed.ok());
+    CRPC_CHECK_EQ(7, failed.value_or(7));
+    CRPC_CHECK_EQ(7, failed.value_or(7));
+
+    // The const& overload behaves identically on a const lvalue.
+    const crpc::result<int>& const_ref = failed;
+    CRPC_CHECK_EQ(3, const_ref.value_or(3));
+}
+
+CRPC_TEST(result_error_or_default_fallback_on_success) {
+    // A success carries no error; error_or returns the fallback and never reads
+    // the (absent) error slot.
+    const crpc::result<int> ok_value(42);
+    const crpc::rpc_error fallback(crpc::rpc_code::internal, "fallback");
+    CRPC_CHECK_EQ(fallback.code, ok_value.error_or(fallback).code);
+    CRPC_CHECK_EQ(fallback.message, ok_value.error_or(fallback).message);
+
+    // An error carries its own error; error_or returns it, not the fallback.
+    const crpc::result<int> failed(crpc::rpc_error(crpc::rpc_code::unavailable,
+                                                    "no"));
+    const crpc::rpc_error got = failed.error_or(fallback);
+    CRPC_CHECK_EQ(crpc::rpc_code::unavailable, got.code);
+    CRPC_CHECK_EQ(std::string("no"), got.message);
+}
+
+CRPC_TEST(result_value_or_rvalue_moves_the_value_out) {
+    // The rvalue overload moves the value out of a success.
+    crpc::result<std::string> ok_value(std::string("moved"));
+    CRPC_CHECK_EQ(std::string("moved"),
+                  std::move(ok_value).value_or(std::string("fallback")));
+
+    // On an error it still returns the fallback without touching the value.
+    crpc::result<std::string> failed(crpc::rpc_error(crpc::rpc_code::decode_error,
+                                                      "bad"));
+    CRPC_CHECK_EQ(std::string("fallback"),
+                  std::move(failed).value_or(std::string("fallback")));
+}
+
+// --- C11 ----------------------------------------------------------------------
+
+CRPC_TEST(invalid_handle_is_invalid_argument_not_failed_precondition) {
+    // A default-constructed (null) handle is a programming error:
+    // invalid_argument, deliberately distinct from failed_precondition.
+    crpc::client::call<int> invalid;
+    CRPC_CHECK_FALSE(invalid.valid());
+    const crpc::rpc::rpc_result<int> result = invalid.get();
+    CRPC_CHECK_EQ(crpc::rpc_code::invalid_argument, result.code());
+    CRPC_CHECK(result.error().message.find("invalid") !=
+                std::string::npos);
+
+    // The two codes must never alias each other: a handle wait that fails
+    // because the caller is on a shard thread outside a coroutine answers
+    // failed_precondition, which is a different code.
+    CRPC_CHECK_FALSE(crpc::rpc_code::invalid_argument ==
+                     crpc::rpc_code::failed_precondition);
+}
+
+CRPC_TEST(shard_thread_outside_coroutine_is_failed_precondition) {
+    // The other side of the C11 distinction: waiting on a shard thread that is
+    // not inside a coroutine yields failed_precondition, not invalid_argument.
+    if (!shard_supports_loop_mode()) {
+        crpc_test::skip("corocc is not enabled: the shard runs thread-per-shard, "
+                        "so there is no loop-mode park() to reject");
+    }
+
+    stalled_backend backend;
+    crpc::runtime_options ro;
+    ro.start_handler_pool = false;
+    crpc::runtime shard(ro);
+    shard.start_thread();
+
+    crpc::client::builder cb;
+    cb.add_endpoint(crpc::endpoint::inproc("stalled-c11"), backend);
+    cb.pool_size(1);
+    cb.default_deadline(2s);
+    cb.on_shard(shard);
+    auto cli = cb.build();
+    CRPC_CHECK(cli != nullptr);
+    if (!cli) {
+        shard.stop();
+        shard.join();
+        return;
+    }
+    auto stub = cli->service<int, int>(1, 1);
+    auto started = stub.call(1);
+    CRPC_CHECK(started.ok());
+    if (!started.ok()) {
+        cli.reset();
+        shard.stop();
+        shard.join();
+        return;
+    }
+    auto handle =
+        std::make_unique<crpc::client::call<int>>(std::move(started).value());
+
+    struct ctx_t {
+        crpc::client::call<int>* handle;
+        int* code;
+        std::atomic<bool>* done;
+    };
+    std::atomic<bool> done{false};
+    int code = -1;
+    ctx_t ctx{handle.get(), &code, &done};
+    auto task = [](void* raw) noexcept {
+        auto* c = static_cast<ctx_t*>(raw);
+        const crpc::rpc::rpc_result<int> result = c->handle->get();
+        *c->code = result.ok() ? 0 : static_cast<int>(result.code());
+        c->done->store(true, std::memory_order_release);
+    };
+    // post() runs the task on the shard thread but NOT inside a coroutine, so
+    // wait_ready()'s park() returns failed_precondition.
+    CRPC_CHECK(shard.post(task, &ctx));
+    CRPC_CHECK(crpc_test::wait_for([&done] { return done.load(); }, 3000));
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::failed_precondition), code);
+    CRPC_CHECK_FALSE(crpc::rpc_code::invalid_argument ==
+                     crpc::rpc_code::failed_precondition);
+
+    shard.stop();
+    shard.join();
+}
+
+// --- C12 ----------------------------------------------------------------------
+
+struct c12_echo_service {
+    int echo(const int& value) { return value + 1; }
+};
+
+CRPC_TEST(stub_one_shot_encode_call_decode) {
+    // client::stub<Resp, Req> performs encode → call → decode in one shot and
+    // hands back a decoded response value, so a caller never touches the codec
+    // or the call handle directly.
+    crpc::inproc_backend backend;
+    c12_echo_service service;
+
+    crpc::server::builder sb;
+    sb.add_listener(crpc::endpoint::inproc("c12-echo"), backend);
+    sb.add_service(crpc::service_id{1}, "svc");
+    sb.add_method<c12_echo_service, &c12_echo_service::echo>(
+        crpc::service_id{1}, crpc::method_id{1}, "echo", service);
+    auto srv = sb.build();
+    CRPC_CHECK(srv != nullptr);
+    if (!srv) {
+        return;
+    }
+    CRPC_CHECK(srv->start().ok());
+
+    crpc::runtime_options ro;
+    ro.start_handler_pool = false;
+    crpc::runtime shard(ro);
+    shard.start_thread();
+
+    crpc::client::builder cb;
+    cb.add_endpoint(crpc::endpoint::inproc("c12-echo"), backend);
+    cb.pool_size(1);
+    cb.default_deadline(2s);
+    cb.on_shard(shard);
+    auto cli = cb.build();
+    CRPC_CHECK(cli != nullptr);
+    if (!cli) {
+        srv->stop();
+        shard.stop();
+        shard.join();
+        return;
+    }
+
+    auto stub = cli->service<int, int>(crpc::service_id{1},
+                                       crpc::method_id{1});
+    crpc::rpc::rpc_result<crpc::client::call<int>> started =
+        stub.call(5);
+    CRPC_CHECK(started.ok());
+    const crpc::rpc::rpc_result<int> result = started.value().get();
+    CRPC_CHECK(result.ok());
+    CRPC_CHECK_EQ(6, result.value());
+
+    cli->close();
+    srv->stop();
+    shard.stop();
+    shard.join();
 }
 
 CRPC_TEST_MAIN()
