@@ -1784,6 +1784,26 @@ CRPC_TEST(t2s_variants_surrogate_is_invalid_argument) {
     CRPC_CHECK_EQ(crpc::rpc_code::invalid_argument, variants.code());
 }
 
+// 前缀碰撞：同一前缀存在多长度词条，断言词级最长优先，
+// 用于区分"首个命中即胜"/"取最短"等错误策略。
+CRPC_TEST(t2s_prefix_collision_longest_wins) {
+    // `一发` 与 `一发之?` 都是 STPhrases 词条；必须选长词 `一髮？`，
+    // 而非“首个命中即胜”导致的 `一發之?`。
+    const auto r1 = crpc::text::to_traditional("\xE4\xB8\x80\xE5\x8F\x91\xE4\xB9\x8B\xE5\x9B\xAE");
+    CRPC_CHECK(r1.ok());
+    if (r1.ok()) {
+        CRPC_CHECK_EQ(std::string("\xE4\xB8\x80\xE7\x99\xBC\xE4\xB9\x8B\xE5\x9B\xAE"), r1.value());
+    }
+
+    // `一坛` 与 `一坛坛` 都是 STPhrases 词条；必须选长词 `一罈罈`，
+    // 而非“取最短/首个命中即胜”导致的 `一罈壇`。
+    const auto r2 = crpc::text::to_traditional("\xE4\xB8\x80\xE5\x9D\x9B\xE5\x9D\x9B");
+    CRPC_CHECK(r2.ok());
+    if (r2.ok()) {
+        CRPC_CHECK_EQ(std::string("\xE4\xB8\x80\xE7\xBD\x88\xE7\xBD\x88"), r2.value());
+    }
+}
+
 } // namespace
 
 CRPC_TEST_MAIN()
