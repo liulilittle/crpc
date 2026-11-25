@@ -20,6 +20,7 @@
 #include <crpc/span.hpp>
 #include <crpc/text/charset.hpp>
 #include <crpc/text/encoding.hpp>
+#include <crpc/text/t2s.hpp>
 
 #include "test_framework.hpp"
 
@@ -1506,6 +1507,101 @@ CRPC_TEST(charset_949_open_returns_failed_precondition) {
     const auto by_name = crpc::text::open("windows-949");
     CRPC_CHECK(!by_name.ok());
     CRPC_CHECK_EQ(crpc::rpc_code::failed_precondition, by_name.code());
+}
+
+CRPC_TEST(t2s_traditional_single_character) {
+    // 万 -> 萬 (Simplified -> Traditional).
+    const auto r = crpc::text::to_traditional("万");
+    CRPC_CHECK(r.ok());
+    if (r.ok()) {
+        CRPC_CHECK_EQ(std::string("萬"), r.value());
+    }
+    // 万 -> 万 (Traditional direction has no rule -> passthrough).
+    const auto s = crpc::text::to_simplified("万");
+    CRPC_CHECK(s.ok());
+    if (s.ok()) {
+        CRPC_CHECK_EQ(std::string("万"), s.value());
+    }
+}
+
+CRPC_TEST(t2s_simplified_single_character) {
+    // 萬 -> 万 (Traditional -> Simplified).
+    const auto r = crpc::text::to_simplified("萬");
+    CRPC_CHECK(r.ok());
+    if (r.ok()) {
+        CRPC_CHECK_EQ(std::string("万"), r.value());
+    }
+    // 萬 -> 萬 (Simplified direction has no rule -> passthrough).
+    const auto s = crpc::text::to_traditional("萬");
+    CRPC_CHECK(s.ok());
+    if (s.ok()) {
+        CRPC_CHECK_EQ(std::string("萬"), s.value());
+    }
+}
+
+CRPC_TEST(t2s_phrase_aware_wins_over_character) {
+    // 头发 -> 頭髮 (phrase), not 頭发 (character-by-character with 忽略).
+    const auto r = crpc::text::to_traditional("头发");
+    CRPC_CHECK(r.ok());
+    if (r.ok()) {
+        CRPC_CHECK_EQ(std::string("頭髮"), r.value());
+    }
+}
+
+CRPC_TEST(t2s_phrase_aware_disabled_is_character_by_character) {
+    crpc::text::t2s_options opts{};
+    opts.phrase_aware = false;
+    const auto r = crpc::text::to_traditional("头发", opts);
+    CRPC_CHECK(r.ok());
+    if (r.ok()) {
+        CRPC_CHECK_EQ(std::string("頭發"), r.value());
+    }
+}
+
+CRPC_TEST(t2s_non_chinese_passthrough) {
+    const auto r = crpc::text::to_traditional("abc123 中文");
+    CRPC_CHECK(r.ok());
+    if (r.ok()) {
+        CRPC_CHECK_EQ(std::string("abc123 中文"), r.value());
+    }
+}
+
+CRPC_TEST(t2s_malformed_utf8_is_decode_error) {
+    // Truncated two-byte sequence: lone lead byte.
+    const auto r = crpc::text::to_traditional("\xC3");
+    CRPC_CHECK(!r.ok());
+    CRPC_CHECK_EQ(crpc::rpc_code::decode_error, r.code());
+}
+
+CRPC_TEST(t2s_traditional_variants_expose_all_forms) {
+    const auto variants =
+        crpc::text::traditional_variants(static_cast<char32_t>(0x4E07U)); // 万
+    CRPC_CHECK(variants.ok());
+    if (variants.ok()) {
+        CRPC_CHECK(variants.value().size() >= 2);
+        bool found_wan = false, found_yi = false;
+        for (const auto& v : variants.value()) {
+            if (v == "萬") found_wan = true;
+            if (v == "万") found_yi = true;
+        }
+        CRPC_CHECK(found_wan);
+        CRPC_CHECK(found_yi);
+    }
+}
+
+CRPC_TEST(t2s_variants_unknown_code_point_is_empty) {
+    const auto variants =
+        crpc::text::traditional_variants(static_cast<char32_t>('A'));
+    CRPC_CHECK(variants.ok());
+    if (variants.ok()) {
+        CRPC_CHECK(variants.value().empty());
+    }
+}
+
+CRPC_TEST(t2s_variants_surrogate_is_invalid_argument) {
+    const auto variants = crpc::text::traditional_variants(0xD800U);
+    CRPC_CHECK(!variants.ok());
+    CRPC_CHECK_EQ(crpc::rpc_code::invalid_argument, variants.code());
 }
 
 } // namespace
