@@ -85,15 +85,17 @@
   clock synchronisation (NTP); an unsynchronised client is denied. Both are
   documented in `docs/migration.md` §8.
 
-### MAJOR: `cluster::write_context` gains a trailing `writer_epoch`
+### MAJOR: `cluster::write_context` gains trailing `writer_epoch` and `raft_index`
 
 - **MAJOR (consumer-visible layout).** `cluster::write_context` grows from 96 to
-  104 bytes on x64 Debug (80 to 88 on Release): one trailing `u64 writer_epoch`.
-  Every consumer must be rebuilt from the matching headers. This is the second
-  MAJOR break in the same unreleased G19 slice, accepted deliberately because the
-  field cannot be added any other way.
+  112 bytes on x64 Debug (80 to 96 on Release): a trailing `u64 writer_epoch`
+  followed by a trailing `u64 raft_index`. Every consumer must be rebuilt from the
+  matching headers. This was the second MAJOR break in the same unreleased G19
+  slice, accepted deliberately: both fields are needed and neither can be added
+  any other way. `raft_index` is the last member of `write_context` and is frozen
+  there -- no further trailing field may be added.
 
-  The field answers a question the fence token cannot: whether the caller may
+  The epoch answers a question the fence token cannot: whether the caller may
   write at all, or has been deposed. A fence token proves the authority issued a
   number; it does not prove the holder is still the owner, because a replacement
   writer can always obtain a larger token. `writer_epoch` is the per-key
@@ -101,6 +103,11 @@
   that high-water is rejected with `registry.reason=stale_writer`, which the
   health bridge treats as "you have been deposed, stop writing" (unlike
   `stale_fence`, which means "ask for a fresh token and retry").
+
+  `raft_index` carries the Raft commit index of the mutation (zero means "not
+  raft-replicated"), so the catalog's `ModifyIndex` agrees with
+  `anchor()`/`commit_index()` for a replicated mutation instead of being recomputed
+  locally.
 
   Three values are distinct. `UINT64_MAX` is the default and means "not set": it
   is rejected with `registry.reason=epoch_required`, so a forgotten assignment

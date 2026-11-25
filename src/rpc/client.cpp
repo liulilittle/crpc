@@ -622,16 +622,14 @@ void client::handle_push(const frame& value) {
     {
         std::lock_guard<std::mutex> map(map_mutex_);
         if (envelope.mode == push::delivery_mode::reliable) {
-            const auto known = push_ack_upto_.find(value.header.stream_id);
-            if (known != push_ack_upto_.end() && envelope.seq <= known->second) {
+            const u64 known = push_ack_upto_.lookup(value.header.stream_id);
+            if (known != 0 && envelope.seq <= known) {
                 // A replayed or stale reliable message: at-least-once delivery
                 // is made at-most-once here by the monotonic per-stream
                 // sequence.
                 return;
             }
-            try {
-                push_ack_upto_[value.header.stream_id] = envelope.seq;
-            } catch (...) {
+            if (!push_ack_upto_.store(value.header.stream_id, envelope.seq)) {
                 alloc_failed = true;
             }
         }
@@ -868,6 +866,15 @@ void client::on_write_complete(io::io_result result) noexcept {
 }
 
 void client::flush_write() {
+    // The batch guard lives here, not in `flush_pending`, so every entry point
+    // is covered: `flush_pending` and `end_flush_batch` reach this function
+    // directly (outside the write lock) while `start_call<Resp>(..., flush=true)`
+    // calls `flush_pending` from inside `start_request`'s `write_lock` on the
+    // same recursive mutex. A guard placed before `flush_pending`'s own lock
+    // would leave that recursive call unguarded.
+    if (flush_batch_depth_ != 0) {
+        return;
+    }
     if (write_in_flight_ || closed_.load(std::memory_order_acquire) || conn_ == nullptr) {
         return;
     }
@@ -915,8 +922,46 @@ void client::flush_pending() {
     // the synchronous in-process drain triggered by `flush_write` reaches
     // `on_data` (which no longer takes `completion_mutex_` under the reader lock)
     // without any facade or client lock held on this stack.
+    //
+    // Inside an open flush batch `flush_write` returns early (see there), so
+    // this call becomes a no-op: the batch owns the flush and the outermost
+    // `end_flush_batch` sends the whole staged range in one push.
     write_lock w(*this);
     flush_write();
+}
+
+client::flush_batch_scope::flush_batch_scope(client& owner) noexcept : owner_(&owner) {
+    owner_->begin_flush_batch();
+}
+
+client::flush_batch_scope::~flush_batch_scope() { close(); }
+
+void client::flush_batch_scope::close() noexcept {
+    if (owner_ == nullptr) {
+        return;
+    }
+    owner_->end_flush_batch();
+    owner_ = nullptr;
+}
+
+void client::begin_flush_batch() noexcept { ++flush_batch_depth_; }
+
+void client::end_flush_batch() noexcept {
+    if (flush_batch_depth_ == 0) {
+        return;
+    }
+    if (--flush_batch_depth_ != 0) {
+        // A nested scope closed; the outer batch still owns the flush.
+        return;
+    }
+    // One push carries the whole staged byte range. `flush_write` takes the
+    // write lock itself, and this function is documented to be called with no
+    // lock held (the same precondition as `flush_pending`).
+    flush_pending();
+}
+
+std::size_t client::pending_write_bytes() const noexcept {
+    return out_.size() - out_sent_;
 }
 
 bool client::enqueue_raw(span<const std::byte> bytes) {

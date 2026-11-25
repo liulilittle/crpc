@@ -19,16 +19,24 @@ compile and run.
 
 ### Build
 
+`<build-root>` below is the CMake build directory you pass to `-B` (here shown
+as `build`). Every example executable lands directly in that root through
+`RUNTIME_OUTPUT_DIRECTORY` (`CMakeLists.txt:440`), so run them by that path.
+The two dependencies ship as `third_party/` submodules; set `CRPC_RTTI_DIR` /
+`CRPC_COROCC_DIR` only when pointing at an external checkout.
+
 ```powershell
+# remove the two env lines when using the bundled submodules
 $env:CRPC_RTTI_DIR   = 'F:\RTTI'
 $env:CRPC_COROCC_DIR = 'F:\corocc'
-cmake -S . -B .opencode/tmp/p20b -G Ninja `
+cmake -S . -B build -G Ninja `
       -DCMAKE_BUILD_TYPE=Debug `
       -DCRPC_BUILD_EXAMPLES=ON -DCRPC_BUILD_TESTS=OFF
-cmake --build .opencode/tmp/p20b
+cmake --build build
 ```
 
 ```sh
+# remove the two export lines when using the bundled submodules
 export CRPC_RTTI_DIR=/path/to/RTTI
 export CRPC_COROCC_DIR=/path/to/corocc
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug \
@@ -39,7 +47,7 @@ cmake --build build
 ### Run
 
 ```powershell
-.\.opencode\tmp\p20b\crpc_example_quickstart.exe
+.\build\crpc_example_quickstart.exe
 ```
 
 Expected output:
@@ -77,8 +85,8 @@ Build and run (same build tree as the quickstart; the existing
 `quickstart*.cpp` glob creates one `crpc_example_<file-stem>` target per file):
 
 ```powershell
-cmake --build .opencode/tmp/p20b
-.\.opencode\tmp\p20b\crpc_example_quickstart_microservice.exe
+cmake --build build
+.\build\crpc_example_quickstart_microservice.exe
 ```
 
 Expected output:
@@ -112,7 +120,7 @@ Key API: `mvc::default_router`, `mvc::dispatch`, `mvc::with_status`,
 Run:
 
 ```powershell
-.\.opencode\tmp\p20b\crpc_example_quickstart_mvc.exe
+.\build\crpc_example_quickstart_mvc.exe
 ```
 
 Expected output:
@@ -146,7 +154,7 @@ Key API: `server::builder::add_method`, `rpc::client::start_call`,
 Run:
 
 ```powershell
-.\.opencode\tmp\p20b\crpc_example_quickstart_game.exe
+.\build\crpc_example_quickstart_game.exe
 ```
 
 Expected output:
@@ -185,7 +193,7 @@ if the mapping were quietly private, so `CreateProcessA` (Windows) / `fork`
 Run (the existing `quickstart*.cpp` glob already built it):
 
 ```powershell
-.\.opencode\tmp\p20b\crpc_example_quickstart_ipc.exe
+.\build\crpc_example_quickstart_ipc.exe
 ```
 
 Expected output (the peer line can be printed before or after the parent's
@@ -214,7 +222,7 @@ build in production. It spawns *itself* as a child process, so the server and
 the client are two operating-system processes talking over loopback TCP:
 
 ```powershell
-.\.opencode\tmp\p20b\crpc_example_deploy_check.exe
+.\build\crpc_example_deploy_check.exe
 ```
 
 Expected output:
@@ -242,7 +250,7 @@ meaningful:
 
 ```powershell
 # terminal 1
-.\crpc_example_deploy_check.exe serve 19555
+.\build\crpc_example_deploy_check.exe serve 19555
 # terminal 2 -- an unrelated HTTP client, proving the wire is ordinary HTTP/1.1
 curl -sS -D - http://127.0.0.1:19555/health
 curl -sS http://127.0.0.1:19555/echo/curl-real
@@ -262,7 +270,7 @@ stopped, so it is not registered as a CTest case (a no-argument run prints usage
 and exits 2); its behaviour is covered by `tests/test_registryd_composition.cpp`:
 
 ```powershell
-.\crpc_example_registryd.exe --state-dir <dir> --token <bearer-token> [--port <n>] [--http-port <n>]
+.\build\crpc_example_registryd.exe --state-dir <dir> --token <bearer-token> [--port <n>] [--http-port <n>]
 ```
 
 Two channels serve the same service. `--port` is the native CRPC binary channel;
@@ -289,9 +297,14 @@ one client backend, `count` connect/send/receive/close cycles, and a handle
 count before and after.
 
 ```powershell
-.\crpc_example_deploy_check.exe serve 19555 600   # in one terminal
-.\crpc_example_deploy_check.exe soak  19555 2000  # in another
+.\build\crpc_example_deploy_check.exe serve 19555 600   # in one terminal
+.\build\crpc_example_deploy_check.exe soak  19555 2000  # in another
 ```
+
+Environment for the transcript below: build directory `<build-root>`
+(`.\build` here, MSVC Ninja Debug as configured in Build), toolchain MSVC x64
+Release `/O2 /DNDEBUG /MD`, recorded 2026-11-24. **Sample output, not a
+benchmark result**: the timings are machine-dependent, treat it as a shape check.
 
 ```text
 soak: handle counter verified (96 -> 110 for 16 deliberate leaks)

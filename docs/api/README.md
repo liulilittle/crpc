@@ -148,6 +148,51 @@ in [Redis client](../redis-client.md).
 |---|---|---|
 | [`c_api.h`](../../include/crpc/c_api.h) | `crpc_*` functions | The stable C entry points. See [abi.md](../abi.md). |
 
+## Module groups at a glance
+
+The sections above describe the framework core in detail; the directories below
+have only bare links in the complete index. Each line is one group: what it is
+for and the headers to start from.
+
+| Group | Purpose | Start with |
+|---|---|---|
+| WebSockets | RFC 6455 client/server, frame codec, handshake, stream | `ws/client.hpp`, `ws/frame.hpp`, `ws/handshake.hpp` |
+| FTP/FTPS | RFC 959 client/server, PASV/EPSV, resume, explicit/implicit TLS | `ftp/client.hpp`, `ftp/server.hpp` |
+| ORM | metadata-driven session, SQL building, typed values | `orm/session.hpp`, `orm/metadata.hpp`, `orm/sql.hpp` |
+| Message queues | AMQP 0-9-1 protocol/types/connection, MSMQ queue/transaction | `mq/amqp/protocol.hpp`, `mq/msmq/queue.hpp` |
+| Filesystem | file/directory/path/temp wrappers, mmap, shared memory | `fs/file.hpp`, `fs/path.hpp`, `fs/mmap.hpp` |
+| Game toolkit | AI (adaboost/behaviour/decision tree), AOI, 2D/3D geometry | `game/ai/*.hpp`, `game/aoi/*.hpp`, `game/geom/*.hpp` |
+| Numeric | fixed-width big integers (`uint_big<Bits>`, up to 512) | `numeric/bigint.hpp` |
+| Text | case/number/string ops, compile-time-checked format, encodings, regex, pinyin, zhuyin, unicode | `text/fmt.hpp`, `text/encoding.hpp`, `text/regex.hpp` |
+| i18n | message catalogs, plural rules, locale-aware numbers | `i18n/catalog.hpp`, `i18n/format.hpp` |
+| System | CPU affinity/priority, process spawn/list, sysinfo | `system/cpu.hpp`, `system/process.hpp`, `system/sysinfo.hpp` |
+| Time | timestamp/duration, Gregorian calendar, timezone, clocks | `time/clock.hpp`, `time/timezone.hpp`, `time/datetime.hpp` |
+| Domain | DDD/CQRS: entity, aggregate, repository, unit of work | `domain/entity.hpp`, `domain/repository.hpp`, `domain/unit_of_work.hpp` |
+| Patterns | constraint checking, memento, versioned values | `pattern/constraint.hpp`, `pattern/memento.hpp` |
+| Proactor/reactor | completion-driven (`proactor`) and readiness-driven (`reactor`) I/O over the `io::` contract | `proactor/proactor.hpp`, `reactor/reactor.hpp` |
+| Memory | arena, object pool, pool allocator | `memory/arena.hpp`, `memory/object_pool.hpp` |
+| Locking | local lock guard helpers | `lock/local_lock.hpp` |
+| Aspect | before/after/around advice chain | `aspect/aspect.hpp` |
+| Actor | typed actor lifecycle and bounded mailbox | `actor/actor.hpp`, `actor/mailbox.hpp` |
+| Async | task executor | `async/executor.hpp` |
+
+## Vendored containers
+
+Two header-only concurrent containers are consumed from `third_party/` through one
+combined INTERFACE target rather than edited in place:
+
+| Header | From | What it provides |
+|---|---|---|
+| [`mpmc_map.hpp`](../../third_party/mpmc_map/include/mpmc/mpmc_map.hpp) | `third_party/mpmc_map` | Concurrent hash map. |
+| [`mpmc_queue.hpp`](../../third_party/mpmc_queue/include/mpmc/mpmc_queue.hpp) | `third_party/mpmc_queue` | Concurrent queue; its blocking operations need corocc. |
+
+The target is `crpc_mpmc` (`add_library(crpc_mpmc INTERFACE)`, `CMakeLists.txt:182`)
+and `crpc` links it publicly (`target_link_libraries(crpc PUBLIC crpc_mpmc)`,
+`:357`), so linking `crpc::crpc` already brings both include directories. The
+consumer sees `CRPC_HAVE_MPMC=1` (`:358`) when the headers were found at configure
+time; guard use of either container with it. The upstream checkouts are treated as
+read-only — do not patch them here.
+
 ## Complete header index
 
 The sections above pick out key types by purpose. This one lists **every**
@@ -415,7 +460,10 @@ without registering it here fails the suite.
 - [`text/case.hpp`](../../include/crpc/text/case.hpp)
 - [`text/number.hpp`](../../include/crpc/text/number.hpp)
 - [`text/string_ops.hpp`](../../include/crpc/text/string_ops.hpp)
+- [`text/charset.hpp`](../../include/crpc/text/charset.hpp) — code page registry: `codepage_id`, `find_charset` by number/name, .NET and Java aliases, `open`/`codec_view`. Lookup only in this revision; byte conversion is not wired yet.
 - [`text/fmt.hpp`](../../include/crpc/text/fmt.hpp) — `format`/`append_to` (compile-time checked via `CRPC_FMT`) and `format_runtime`/`append_to_runtime` (fail-closed), with D/X/F/E/N/P/C specifiers and width alignment.
+- [`text/t2s.hpp`](../../include/crpc/text/t2s.hpp) — `to_traditional`/`to_simplified`, `traditional_variants`/`simplified_variants`: OpenCC-derived Simplified↔Traditional conversion, word-level first, no `?` fallback.
+- [`text/zhuyin.hpp`](../../include/crpc/text/zhuyin.hpp) — `to_zhuyin`, `zhuyin_variants`, `has_zhuyin`: Bopomofo transcription. Every stored reading carries its own tone mark, so `plain` is the table's exact projection; the two toned styles take a whole-text tone class from `options.tone`. A code point with no reading is preserved verbatim.
 - [`text/utf.hpp`](../../include/crpc/text/utf.hpp)
 
 ### `crpc/ws`

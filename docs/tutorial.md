@@ -250,6 +250,22 @@ cmake --build build
 .\build\crpc_example_quickstart.exe
 ```
 
+## Using CRPC as a dependency
+
+The same tree builds your own program when it is added as a subdirectory; the
+library target is `crpc` with the alias `crpc::crpc` (and `crpc_core`), and every
+executable lands in your build root through `RUNTIME_OUTPUT_DIRECTORY`. This
+repository has **no `install()` / export target**, so neither `cmake --install`
+nor `find_package(crpc)` is a supported path — link the built target directly.
+
+```cmake
+add_subdirectory(/path/to/crpc crpc-build)
+target_link_libraries(my_app PRIVATE crpc::crpc)
+```
+
+Leave `CRPC_RTTI_DIR` / `CRPC_COROCC_DIR` unset: the dependencies are bundled
+under `third_party/` and CMake picks them up automatically.
+
 ## Notes
 
 - **Errors are values.** Nothing above throws across a call; `status`,

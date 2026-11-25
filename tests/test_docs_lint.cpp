@@ -30,9 +30,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -1871,6 +1873,374 @@ CRPC_TEST(tests_owning_connections_destroy_before_their_sources) {
     // bundles, the UAF server and the nested-push server). Fewer means the scan
     // stopped matching and the assertions above became vacuous.
     CRPC_CHECK(checked >= 4);
+    CRPC_CHECK_FALSE(bad);
+}
+
+// --- 18. The documented header and TU counts must match the tree ----------
+//
+// docs/building.md is the normative build guide, and it stated "all 52 public
+// headers compile" and "13 of the 46 `src/` TUs contain a try/catch". Both
+// numbers were written when the tree was much smaller (public headers: 248,
+// src TUs: 202 at the time of writing), and nothing failed when they went stale:
+// no check compared a count in the prose with the directory it describes.
+//
+// The check reads the *only* two spellings that state a count as a fact about
+// the tree ("N public headers", "the N `src/` TUs"). A dated historical record
+// (docs/CHANGELOG*, exempt from the stale-phrase scan for the same reason) is
+// deliberately excluded: its counts describe a past moment on purpose.
+namespace {
+
+std::size_t count_decimal(const std::string& digits) {
+    return static_cast<std::size_t>(std::strtoull(digits.c_str(), nullptr, 10));
+}
+
+std::size_t count_tree_headers(const fs::path& root) {
+    std::error_code ec;
+    const fs::path dir = root / "include" / "crpc";
+    fs::recursive_directory_iterator it(
+        dir, fs::directory_options::skip_permission_denied, ec);
+    if (ec) {
+        return 0;
+    }
+    std::size_t total = 0;
+    for (const fs::directory_entry& entry : it) {
+        std::error_code type_ec;
+        if (!entry.is_regular_file(type_ec)) {
+            continue;
+        }
+        const auto ext = entry.path().extension();
+        if (ext == ".hpp" || ext == ".h") {
+            ++total;
+        }
+    }
+    return total;
+}
+
+std::size_t count_tree_translation_units(const fs::path& root) {
+    std::error_code ec;
+    const fs::path dir = root / "src";
+    fs::recursive_directory_iterator it(
+        dir, fs::directory_options::skip_permission_denied, ec);
+    if (ec) {
+        return 0;
+    }
+    std::size_t total = 0;
+    for (const fs::directory_entry& entry : it) {
+        std::error_code type_ec;
+        if (!entry.is_regular_file(type_ec)) {
+            continue;
+        }
+        const auto ext = entry.path().extension();
+        if (ext == ".cpp" || ext == ".cc" || ext == ".cxx") {
+            ++total;
+        }
+    }
+    return total;
+}
+
+} // namespace
+
+CRPC_TEST(docs_lint_documented_header_and_tu_counts_match_the_tree) {
+    const fs::path root = repo_root();
+    CRPC_CHECK(!root.empty());
+    if (root.empty()) {
+        return;
+    }
+    const std::vector<DocFile> docs = collect_docs(root);
+    CRPC_CHECK(!docs.empty());
+
+    const std::size_t tree_headers = count_tree_headers(root);
+    const std::size_t tree_tus = count_tree_translation_units(root);
+    // Meta-assertions: a scan that found nothing would make every comparison
+    // below vacuous, exactly like the emptied-tree case the older checks guard.
+    CRPC_CHECK(tree_headers > 100);
+    CRPC_CHECK(tree_tus > 100);
+
+    std::smatch m;
+    std::size_t header_claims = 0;
+    std::size_t tu_claims = 0;
+    bool bad = false;
+    for (const DocFile& doc : docs) {
+        if (is_historical(doc.rel)) {
+            continue;
+        }
+        const std::string text = read_text(doc.path);
+
+        // "all 52 public headers compile" / "52 个公共头都可用". The Chinese
+        // plural is optional, so the numeral is required to stand next to the
+        // noun in every spelling.
+        static const std::regex header_re(
+            R"((?:(\d+)\s+public\s+headers?\b)|(?:(\d+)\s*个公共头))");
+        for (std::string body = text; std::regex_search(body, m, header_re);
+             body = m.suffix()) {
+            ++header_claims;
+            const std::string digits =
+                m[1].matched ? m[1].str() : m[2].str();
+            const std::size_t claimed = count_decimal(digits);
+            if (claimed != tree_headers) {
+                std::printf("  %s claims %zu public headers; the tree has %zu\n",
+                            doc.rel.c_str(), claimed, tree_headers);
+                bad = true;
+            }
+        }
+
+        // "13 of the 46 `src/` TUs" / "`src/` 的 46 个 TU 中有 13 个". Both
+        // spellings put the numeral immediately before `src/`'s TU noun, which
+        // is what makes them a claim about the tree rather than about a subset.
+        static const std::regex tu_re(
+            R"(((?:of\s+|the\s+)?(\d+)\s+`?src/`?\s+TUs?\b)|(?:`?src/`?\s*的\s*(\d+)\s*个\s*TU))");
+        for (std::string body = text; std::regex_search(body, m, tu_re);
+             body = m.suffix()) {
+            ++tu_claims;
+            const std::string digits =
+                m[2].matched ? m[2].str() : m[3].str();
+            const std::size_t claimed = count_decimal(digits);
+            if (claimed != tree_tus) {
+                std::printf("  %s claims %zu src/ TUs; the tree has %zu\n",
+                            doc.rel.c_str(), claimed, tree_tus);
+                bad = true;
+            }
+        }
+    }
+    // Both spellings occur in both language versions today: each prose sentence
+    // states the header count once, and the two command-fence comments repeat it;
+    // the TU count appears in the prose and in one fence comment. Fewer than this
+    // means a scan stopped matching and the assertions above became vacuous.
+    CRPC_CHECK(header_claims >= 4);
+    CRPC_CHECK(tu_claims >= 2);
+    CRPC_CHECK_FALSE(bad);
+}
+
+// --- 19. Relative Markdown links must resolve -------------------------------
+//
+// Every other docs/ check asks "is what is written true". None asked whether a
+// link goes anywhere. A relative target was invisible even when it pointed at
+// nothing: docs/building.md and docs/building.zh-CN.md both carried
+// `[CMakeLists.txt](CMakeLists.txt)`, which from docs/ resolves to a file that
+// does not exist (the real one is ../CMakeLists.txt). That survived every round
+// of review because no check opened the target.
+//
+// The rule is deliberately narrow and textual, like the rest of this file:
+//   * scope is the living Markdown surface -- docs/**/*.md, examples/**/*.md,
+//     README.md and README.zh-CN.md;
+//   * a link target is exempt when it is empty, starts with '#', is an
+//     http/https/mailto/ftp URL, or is a Windows absolute path (X:...);
+//   * everything else must resolve, against the directory of the document that
+//     wrote it, after dropping a trailing #fragment; fs::exists decides.
+//
+// Targets are percent-encoded exactly as written, so a target containing %20
+// looks for a file literally named "a%20b" rather than "a b"; no document in
+// this tree uses that form, and silently decoding it would hide a link whose
+// spelling the reader cannot reproduce either. Escaped targets therefore fail
+// loudly if one ever appears, instead of being quietly reinterpreted.
+namespace {
+
+struct MarkdownDoc {
+    std::string rel;
+    fs::path path;
+};
+
+// docs/, examples/ and the two root READMEs; the same surface as collect_docs()
+// plus the two roots the existing inventory never held.
+std::vector<MarkdownDoc> collect_markdown(const fs::path& root) {
+    std::vector<MarkdownDoc> out;
+    const char* const dirs[] = {"docs", "examples"};
+    for (const char* name : dirs) {
+        const fs::path dir = root / name;
+        std::error_code ec;
+        fs::recursive_directory_iterator it(
+            dir, fs::directory_options::skip_permission_denied, ec);
+        if (ec) {
+            continue;
+        }
+        for (const fs::directory_entry& entry : it) {
+            std::error_code type_ec;
+            if (!entry.is_regular_file(type_ec) ||
+                entry.path().extension() != ".md") {
+                continue;
+            }
+            MarkdownDoc doc;
+            doc.rel = std::string(name) + "/" +
+                      fs::relative(entry.path(), dir).generic_string();
+            doc.path = entry.path();
+            out.push_back(std::move(doc));
+        }
+    }
+    for (const char* name : {"README.md", "README.zh-CN.md"}) {
+        const fs::path path = root / name;
+        std::error_code type_ec;
+        if (!fs::is_regular_file(path, type_ec)) {
+            continue;
+        }
+        MarkdownDoc doc;
+        doc.rel = name;
+        doc.path = path;
+        out.push_back(std::move(doc));
+    }
+    std::sort(out.begin(), out.end(),
+              [](const MarkdownDoc& a, const MarkdownDoc& b) {
+                  return a.rel < b.rel;
+              });
+    return out;
+}
+
+bool markdown_link_exempt(const std::string& target) {
+    if (target.empty() || target[0] == '#') {
+        return true;
+    }
+    static const char* const prefixes[] = {"http://", "https://", "mailto:",
+                                           "ftp://"};
+    for (const char* prefix : prefixes) {
+        if (target.compare(0, std::strlen(prefix), prefix) == 0) {
+            return true;
+        }
+    }
+    // `C:\...` / `C:/...`: a drive-absolute path has no meaning relative to a
+    // document, so it is out of scope rather than resolved.
+    return target.size() >= 2 && target[1] == ':' &&
+           ((target[0] >= 'A' && target[0] <= 'Z') ||
+            (target[0] >= 'a' && target[0] <= 'z'));
+}
+
+// A line that opens or closes a fenced code block. `marker_len` is the run of
+// backticks (>= 3); CommonMark requires the closing fence to be at least as
+// long as the opening one, so a shorter fence inside a block is content.
+bool markdown_fence(const std::string& line, std::size_t* marker_len) {
+    const std::size_t pos = line.find_first_not_of(" \t");
+    if (pos == std::string::npos || line.compare(pos, 3, "```") != 0) {
+        return false;
+    }
+    std::size_t len = 3;
+    while (pos + len < line.size() && line[pos + len] == '`') {
+        ++len;
+    }
+    *marker_len = len;
+    return true;
+}
+
+// Every inline-link target in one Markdown document, outside fenced blocks.
+// `<...>` wrapping is unwrapped and a trailing `#fragment` is kept in the raw
+// form (the caller strips it for resolution); a `"title"` after whitespace is
+// dropped, since only the destination is a filesystem claim.
+std::vector<std::string> markdown_link_targets(const std::string& text) {
+    std::vector<std::string> out;
+    std::istringstream stream(text);
+    std::string line;
+    bool in_fence = false;
+    std::size_t fence_len = 0;
+    while (std::getline(stream, line)) {
+        std::size_t marker = 0;
+        if (markdown_fence(line, &marker)) {
+            if (!in_fence) {
+                in_fence = true;
+                fence_len = marker;
+            } else if (marker >= fence_len) {
+                in_fence = false;
+            }
+            continue;
+        }
+        if (in_fence) {
+            continue;
+        }
+        std::size_t pos = 0;
+        for (;;) {
+            const std::size_t open = line.find("](", pos);
+            if (open == std::string::npos) {
+                break;
+            }
+            const std::size_t close = line.find(')', open + 2);
+            if (close == std::string::npos) {
+                break;
+            }
+            std::string raw = line.substr(open + 2, close - open - 2);
+            pos = close + 1;
+            const std::size_t begin = raw.find_first_not_of(" \t");
+            const std::size_t end = raw.find_last_not_of(" \t");
+            if (begin != std::string::npos && end != std::string::npos &&
+                end >= begin) {
+                raw = raw.substr(begin, end - begin + 1);
+            }
+            if (!raw.empty() && raw.front() == '<') {
+                const std::size_t gt = raw.find('>', 1);
+                if (gt != std::string::npos) {
+                    raw = raw.substr(1, gt - 1);
+                }
+            }
+            const std::size_t space = raw.find(' ');
+            const std::size_t quote = raw.find('"');
+            if (space != std::string::npos && quote != std::string::npos &&
+                quote > space) {
+                raw = raw.substr(0, space);
+            }
+            out.push_back(raw);
+        }
+    }
+    return out;
+}
+
+// True when one non-exempt target resolves to an existing path. Exposed for the
+// self-test so the gate can prove it discriminates rather than only record.
+bool markdown_target_resolves(const fs::path& root, const std::string& rel,
+                              const std::string& raw) {
+    if (markdown_link_exempt(raw)) {
+        return true;
+    }
+    const std::size_t hash = raw.find('#');
+    const std::string rel_target =
+        hash == std::string::npos ? raw : raw.substr(0, hash);
+    const fs::path base =
+        rel.find('/') == std::string::npos ? root
+                                            : root / fs::path(rel).parent_path();
+    std::error_code ec;
+    const fs::path candidate = fs::weakly_canonical(base / rel_target, ec);
+    return !ec && fs::exists(candidate);
+}
+
+} // namespace
+
+CRPC_TEST(docs_lint_markdown_relative_links_resolve) {
+    const fs::path root = repo_root();
+    CRPC_CHECK(!root.empty());
+    if (root.empty()) {
+        return;
+    }
+    const std::vector<MarkdownDoc> docs = collect_markdown(root);
+    CRPC_CHECK_FALSE(docs.empty());
+
+    std::size_t occurrences = 0;
+    std::size_t exempted = 0;
+    std::size_t resolved = 0;
+    bool bad = false;
+    for (const MarkdownDoc& doc : docs) {
+        for (const std::string& raw :
+             markdown_link_targets(read_text(doc.path))) {
+            ++occurrences;
+            if (markdown_link_exempt(raw)) {
+                ++exempted;
+                continue;
+            }
+            if (markdown_target_resolves(root, doc.rel, raw)) {
+                ++resolved;
+                continue;
+            }
+            std::printf("  %s -> %s\n", doc.rel.c_str(), raw.c_str());
+            bad = true;
+        }
+    }
+
+    // Meta-assertions. Without these the gate is silent on its own failure:
+    //   * the resolver must call a known-absent target "bad" and a known-present
+    //     one "good", so a core that returns a constant cannot pass by accident;
+    //   * the corpus must contribute links, so an emptied docs/ tree (or a
+    //     broken extractor that yields zero targets) cannot make the loop above
+    //     vacuous -- the exact false green the "index lists every document" case
+    //     already guards against.
+    const fs::path probe_dir = root / "docs";
+    CRPC_CHECK(!markdown_target_resolves(probe_dir, "probe.md",
+                                         "bad_link_probe"));
+    CRPC_CHECK(markdown_target_resolves(probe_dir, "probe.md", "README.md"));
+    CRPC_CHECK(occurrences > 0);
+    CRPC_CHECK(resolved > 0);
     CRPC_CHECK_FALSE(bad);
 }
 

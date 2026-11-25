@@ -715,6 +715,82 @@ bool client::closed() const noexcept {
     return closed_.load(std::memory_order_acquire);
 }
 
+// --- request-side flush batching ---------------------------------------------
+//
+// The facade keeps a batch depth of its own so a scope can outlive the
+// connections it was opened against: a connection may be created, die and be
+// replaced while a batch is open. Opening therefore forwards to every healthy
+// connection present at that moment; closing only flushes when the outermost
+// scope ends, walking the same snapshot `stats()` uses (pool mutex held) so no
+// connection is missed and none is flushed twice.
+
+client::flush_batch_scope::flush_batch_scope(client& owner) noexcept : owner_(&owner) {
+    // `(void)`: the scope is still constructed when the client was already
+    // closed; the open is simply a no-op and the close is too. Discarding the
+    // bool keeps /WX quiet (C4834).
+    (void)owner_->begin_flush_batch();
+}
+
+client::flush_batch_scope::~flush_batch_scope() { close(); }
+
+void client::flush_batch_scope::close() noexcept {
+    if (owner_ == nullptr) {
+        return;
+    }
+    owner_->end_flush_batch();
+    owner_ = nullptr;
+}
+
+bool client::begin_flush_batch() noexcept {
+    if (closed_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    ++flush_batch_depth_;
+    for (const std::unique_ptr<impl::endpoint_pool>& pool : impl_->pools) {
+        std::lock_guard<std::mutex> lk(pool->mutex);
+        for (const std::shared_ptr<client_detail::connection_slot>& slot : pool->slots) {
+            // An unhealthy or already-closed connection has nothing to batch:
+            // the call path refuses it before staging, so opening a batch there
+            // would only leave an unbalanced depth.
+            if (!slot->healthy.load(std::memory_order_acquire) || !slot->conn ||
+                !slot->conn->is_open()) {
+                continue;
+            }
+            // `(void)`: this is `rpc::client::begin_flush_batch()`, which returns
+            // void; the cast documents that no status is expected here.
+            (void)slot->conn->begin_flush_batch();
+        }
+    }
+    return true;
+}
+
+void client::end_flush_batch() noexcept {
+    if (flush_batch_depth_ == 0) {
+        return;
+    }
+    if (--flush_batch_depth_ != 0) {
+        // A nested scope closed; the outer batch still owns the flush.
+        return;
+    }
+    // Close the per-connection batches in the same pass that opened them. A
+    // connection added after `begin_flush_batch` was not batched, so it is
+    // untouched; one removed since then is gone with its pool entry.
+    for (const std::unique_ptr<impl::endpoint_pool>& pool : impl_->pools) {
+        std::vector<std::shared_ptr<client_detail::connection_slot>> snapshot;
+        {
+            std::lock_guard<std::mutex> lk(pool->mutex);
+            snapshot = pool->slots;
+        }
+        for (const std::shared_ptr<client_detail::connection_slot>& slot : snapshot) {
+            if (!slot->healthy.load(std::memory_order_acquire) || !slot->conn ||
+                !slot->conn->is_open()) {
+                continue;
+            }
+            slot->conn->end_flush_batch();
+        }
+    }
+}
+
 client::statistics client::stats() const noexcept {
     statistics out;
     for (const std::unique_ptr<impl::endpoint_pool>& pool : impl_->pools) {

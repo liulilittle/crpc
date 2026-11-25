@@ -23,11 +23,13 @@
 - **已知限制。** `rpc_code::permission_denied`（22）无法往返：响应编码器对高于 `application`（21）的码 fail-closed 为 `internal`，原始码在 `crpc.raw_code`。token 时间窗依赖客户端与服务端时钟同步（NTP），未同步会被拒。两者均见 `docs/migration.md` §8。
 
 
-### MAJOR：`cluster::write_context` 尾部新增 `writer_epoch`
+### MAJOR：`cluster::write_context` 尾部新增 `writer_epoch` 与 `raft_index`
 
-- **MAJOR（消费者可见布局）。** `cluster::write_context` 在 x64 Debug 从 96 字节增至 104 字节（Release 从 80 增至 88）：尾部新增一个 `u64 writer_epoch`。所有消费者必须用匹配的头文件重编。这是同一未发布 G19 切片内的第二次 MAJOR 破坏，属于有意接受：该字段没有别的加法。
+- **MAJOR（消费者可见布局）。** `cluster::write_context` 在 x64 Debug 从 96 字节增至 112 字节（Release 从 80 增至 96）：尾部新增一个 `u64 writer_epoch`，其后是尾部 `u64 raft_index`。所有消费者必须用匹配的头文件重编。这是同一未发布 G19 切片内的第二次 MAJOR 破坏，属于有意接受：两个字段都必需且都没有别的加法。`raft_index` 是 `write_context` 的最后一个成员并冻结于此——不得在其后再追加字段。
 
-  这个字段回答 fence 令牌回答不了的问题：调用方到底还有没有写入资格，还是已经被废黜。fence 令牌只证明权威签发过一个号，不证明持有者仍是所有者，因为接替者总能拿到更大的令牌。`writer_epoch` 是「已真正提交过的纪元」的按键高水位。写入者纪元低于该高水位时以 `registry.reason=stale_writer` 拒绝；health bridge 把它当作「你已被废黜，停止写入」，而 `stale_fence` 意味着「重新取一个令牌再试」。
+  纪元回答 fence 令牌回答不了的问题：调用方到底还有没有写入资格，还是已经被废黜。fence 令牌只证明权威签发过一个号，不证明持有者仍是所有者，因为接替者总能拿到更大的令牌。`writer_epoch` 是「已真正提交过的纪元」的按键高水位。写入者纪元低于该高水位时以 `registry.reason=stale_writer` 拒绝；health bridge 把它当作「你已被废黜，停止写入」，而 `stale_fence` 意味着「重新取一个令牌再试」。
+
+  `raft_index` 携带该变更的 Raft 提交索引（零表示「非 Raft 复制」），使目录的 `ModifyIndex` 与 `anchor()`/`commit_index()` 对同一次复制变更保持一致，而不是在本地重算。
 
   三个取值互不重叠。`UINT64_MAX` 是默认值，表示「未设置」：以 `registry.reason=epoch_required` 拒绝，因此忘记赋值会 fail-closed，而不会静默变成一个豁免的外部写入者。`0` 是豁免的外部写入者：被接受，且不更新已记录的高水位。其他任何值都是纪元跟踪写入者，大于或等于已记录高水位时接受，低于时以 `stale_writer` 拒绝。新增的 `cluster::registry::next_writer_epoch()` 从 fence 分配器的计数器返回严格递增的值，因此从日志恢复的目录不会发出一个不高于幸存写入者已用值的纪元；`restore_from_log` 用日志记录的 fence 作为已记录纪元的种子。`next_writer_epoch()` 是单调数字而非能力凭据：它不校验身份也不校验存活，所以 `health_bridge` 把 `stale_writer` 拒绝当作该实例的永久让位，只有新建的 bridge 才能把键取回。新增用例：`write_context_unset_epoch_is_rejected`、`zero_epoch_is_accepted_and_not_recorded`、`stale_writer_cannot_overwrite_newer_epoch`、`epoch_is_checked_before_fence`、`same_epoch_may_write_again`、`epoch_grant_is_unconditional`、`epoch_floor_survives_restore`，以及 bridge 侧的 `health_bridge_yielded_stops_writing_after_takeover`、`health_bridge_recovers_after_takeover_dies`。
 

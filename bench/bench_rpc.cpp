@@ -775,6 +775,113 @@ bool preflight(crpc::inproc_backend& backend, environment& env) {
     return ok;
 }
 
+// --- request-side flush batching case ----------------------------------------
+//
+// The plain and batched depth-64 loops are identical except that the batched one
+// opens a `client::flush_batch_scope` around each depth-N issue group, so the
+// per-call flush is deferred to one push per group. This is the throughput case
+// for the batching API: it reports ns/call for both forms side by side.
+void bench_flush_merge(environment& env, std::size_t payload_bytes,
+                       std::size_t depth, std::size_t total, bool batched) {
+    // `depth` and `total` are parameterised for the robustness re-check; both
+    // default to the original values so the baseline campaign is unchanged.
+    if (const std::string d = env_var("CRPC_FLUSHMERGE_DEPTH"); !d.empty()) {
+        const long v = std::strtol(d.c_str(), nullptr, 10);
+        if (v > 0) {
+            depth = static_cast<std::size_t>(v);
+        }
+    }
+    if (const std::string n = env_var("CRPC_FLUSHMERGE_CALLS"); !n.empty()) {
+        const long v = std::strtol(n.c_str(), nullptr, 10);
+        if (v > 0) {
+            total = static_cast<std::size_t>(v);
+        }
+    }
+    const std::string request(payload_bytes, 'x');
+    auto stub = env.cli->service<std::string, std::string>(k_service, k_echo);
+    for (int i = 0; i < 2000; ++i) {
+        auto r = stub.call(request);
+        if (r.ok()) {
+            (void)r.value().get();
+        }
+    }
+
+    std::vector<crpc::client::call<std::string>> all;
+    all.reserve(total);
+    std::size_t issued = 0;
+    std::size_t completed = 0;
+    std::size_t errors = 0;
+    std::size_t ready_at_issue = 0;
+    const auto start = std::chrono::steady_clock::now();
+    while (issued < total) {
+        const std::size_t batch_n = std::min(depth, total - issued);
+        const std::size_t base = all.size();
+        if (batched) {
+            crpc::client::flush_batch_scope scope(*env.cli);
+            for (std::size_t i = 0; i < batch_n; ++i) {
+                auto started = stub.call(request);
+                if (!started.ok()) {
+                    ++errors;
+                    continue;
+                }
+                const bool ready_now = started.value().ready();
+                all.push_back(std::move(started).value());
+                ++issued;
+                if (ready_now) {
+                    ++ready_at_issue;
+                }
+            }
+        } else {
+            for (std::size_t i = 0; i < batch_n; ++i) {
+                auto started = stub.call(request);
+                if (!started.ok()) {
+                    ++errors;
+                    continue;
+                }
+                const bool ready_now = started.value().ready();
+                all.push_back(std::move(started).value());
+                ++issued;
+                if (ready_now) {
+                    ++ready_at_issue;
+                }
+            }
+        }
+        // The wait is deliberately OUTSIDE the batch: waiting for an unfinished
+        // call inside the batch would park until its deadline (the response is
+        // produced by the deferred flush).
+        for (std::size_t i = base; i < all.size(); ++i) {
+            auto result = all[i].get();
+            if (!result.ok()) {
+                ++errors;
+            } else {
+                ++completed;
+            }
+        }
+    }
+    const auto stop = std::chrono::steady_clock::now();
+    const double seconds = std::chrono::duration<double>(stop - start).count();
+    const double ops = seconds > 0.0 ? static_cast<double>(completed) / seconds : 0.0;
+
+    // `ready_at_issue` is the deferral signal: an unbatched pipeline completes
+    // most calls inside their own issue (the synchronous in-process drain), a
+    // batched one issues into an empty queue, so it must be ~0.
+    std::printf("rpc/inproc_flushmerge_%s_%zuB depth=%zu issued=%zu completed=%zu "
+                "errors=%zu ready_at_issue=%zu\n",
+                batched ? "batched" : "plain", payload_bytes, depth, issued,
+                completed, errors, ready_at_issue);
+    std::printf("rpc/inproc_flushmerge_%s_%zuB depth=%zu payload=%zuB "
+                "method=bench.echo calls=%zu errors=%zu time=%.4fs\n",
+                batched ? "batched" : "plain", payload_bytes, depth, payload_bytes,
+                completed, errors, seconds);
+    std::printf("    %.3f M RPC/s  (%.1f ns/call)\n", ops / 1e6,
+                ops > 0.0 ? 1e9 / ops : 0.0);
+    char name[96];
+    std::snprintf(name, sizeof(name), "rpc/inproc_flushmerge_%s_%zuB_depth%zu",
+                  batched ? "batched" : "plain", payload_bytes, depth);
+    crpc_bench::record(name, "M RPC/s", ops / 1e6);
+    std::this_thread::sleep_for(100ms);
+}
+
 void run_all() {
     g_only = env_var("CRPC_BENCH_ONLY");
     print_environment_extended();
@@ -801,6 +908,23 @@ void run_all() {
         bench_multishard(backend, payload, 1, 16, throughput_total);
         bench_multishard(backend, payload, 2, 16, throughput_total);
         bench_multishard(backend, payload, 4, 16, throughput_total);
+    }
+    if (want("flushmerge_plain")) {
+        bench_flush_merge(env, payload, 64, throughput_total, false);
+    }
+    if (want("flushmerge_batched")) {
+        bench_flush_merge(env, payload, 64, throughput_total, true);
+    }
+    // Robustness re-check: one depth at a time, selected by CRPC_BENCH_ONLY
+    // (e.g. `flushrobust_depth1`), so the driver can alternate A/B in short
+    // bursts without restarting the process.
+    for (std::size_t d : {std::size_t(1), std::size_t(16), std::size_t(64)}) {
+        const std::string key = "flushrobust_depth" + std::to_string(d);
+        if (want(key.c_str())) {
+            std::printf("rpc/flushrobust_depth%zu payload=%zuB\n", d, payload);
+            bench_flush_merge(env, payload, d, throughput_total, false);
+            bench_flush_merge(env, payload, d, throughput_total, true);
+        }
     }
     if (want("diag")) {
         bench_diag_alloc();

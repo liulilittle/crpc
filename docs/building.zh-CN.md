@@ -41,7 +41,9 @@
 - **RTTI** —— 反射与序列化（`include/rtti/reflect.hpp`）。
 - **corocc** —— 有栈协程（`include/corocc/coro.h`）。
 
-用缓存变量或环境变量指向它们的仓库根：
+两个依赖以 git submodule 形式随仓库自带（`third_party/rtti`、`third_party/corocc`），普通 clone 后配置期会自动选用树内副本，**默认无需设置 `CRPC_RTTI_DIR`/`CRPC_COROCC_DIR`**；仅当要指向别处的 checkout 时才需要。若目录为空，先执行一次 `git submodule update --init --recursive`。
+
+仅在需要指向外部仓库时，用缓存变量或环境变量指向其仓库根：
 
 ```powershell
 $env:CRPC_RTTI_DIR   = 'F:\RTTI'
@@ -55,7 +57,7 @@ export CRPC_COROCC_DIR=/path/to/corocc
 ./scripts/build.sh --config Debug --arch x64
 ```
 
-变量只在缓存值为空时于配置期读取。脚本还会把已存在的环境值显式转成 `-DCRPC_RTTI_DIR=...` / `-DCRPC_COROCC_DIR=...`；当 `CRPC_RTTI_DIR` 缺失时，脚本打印警告并在配置前停止，因为本仓库总是构建测试套件，而使用反射宏的测试在没有它时无法编译。每个根都会校验（`include/rtti/reflect.hpp`、`include/corocc/coro.h`），并以 `add_subdirectory(... EXCLUDE_FROM_ALL)` 加入构建树的 `_deps` 目录。RTTI 自带的测试条目在 `EXCLUDE_FROM_ALL` 下不会构建，因此按名称从 CTest 排除。`COROCC_BUILD_TESTS` 被强制关闭。
+变量只在缓存值为空时于配置期读取，显式缓存变量或环境变量始终优先于树内 submodule（[CMakeLists.txt](../CMakeLists.txt):37-51）。脚本还会把已存在的环境值显式转成 `-DCRPC_RTTI_DIR=...` / `-DCRPC_COROCC_DIR=...`。当变量与 `third_party/<dep>` 都不存在时，脚本打印同时给出两种补救方式的错误并在配置前停止；仅变量缺失时脚本记录「using the third_party submodule」并继续——本仓库总是构建测试套件，而使用反射宏的测试在没有它时无法编译。每个根都会校验（`include/rtti/reflect.hpp`、`include/corocc/coro.h`），并以 `add_subdirectory(... EXCLUDE_FROM_ALL)` 加入构建树的 `_deps` 目录。RTTI 自带的测试条目在 `EXCLUDE_FROM_ALL` 下不会构建，因此按名称从 CTest 排除。`COROCC_BUILD_TESTS` 被强制关闭。
 
 严格的告警策略（GCC/Clang 的 `-Wall -Wextra -Wpedantic -Werror`，MSVC 的 `/W4 /WX`）通过 `target_compile_options` 挂在 crpc 自身的目标上，而不是目录上，因此不会传到这些 vendored 仓库：依赖的告警不会让 crpc 构建失败，crpc 的 `-Wpedantic` 也不会强加到第三方代码。
 
@@ -84,8 +86,8 @@ export CRPC_COROCC_DIR=/path/to/corocc
 
 **异常。** 公共头可在无异常下构建；库本身不行。
 
-- *使用预编译库、`CRPC_HAVE_RTTI=0`：* 52 个公共头都可用 `-fno-exceptions` 与 MSVC `/EHs-c-` 编译。库本身必须是默认的启用异常构建；只有消费方关闭异常。
-- *在无异常下重建库不受支持：* `src/` 的 46 个 TU 中有 13 个含 `try`/`catch` 语句（例如 `src/observability/log.cpp` catch `:270` / try `:268`、`src/rpc/dispatcher.cpp` catch `:368` / try `:366`、`src/c_api.cpp` catch `:291` / try `:248`；MSVC 报的是 `try` 所在行）。失败数按目标不同：Linux GCC 46 个中 11 个、MinGW GCC 12 个、MSVC 13 个。算式：`src/io/iocp_backend.cpp` 只在**非 Windows** GCC 上是空 TU；MinGW GCC 会编译它，并在 `:1257` 的 `try`/`catch` 处失败，因此 MinGW GCC 在 46 个中失败 12 个。相对 Linux GCC，MSVC 多出 `src/http2/connection.cpp`——它自身没有 `try`/`catch`，但会触发 MSVC `<vector>(1224)` 里的 C4530，在 `/WX` 下失败；同时少了 `src/io/tls_openssl.cpp`——没有 OpenSSL 时其 `catch` 被预处理掉：11 + 1 + 1 = 13。CMake 没有移除异常处理的开关。
+- *使用预编译库、`CRPC_HAVE_RTTI=0`：* 所有公共头（写作时为 251 个）都可用 `-fno-exceptions` 与 MSVC `/EHs-c-` 编译。库本身必须是默认的启用异常构建；只有消费方关闭异常。
+- *在无异常下重建库不受支持：* `src/` 的 205 个 TU 中有 13 个含 `try`/`catch` 语句（例如 `src/observability/log.cpp` catch `:270` / try `:268`、`src/rpc/dispatcher.cpp` catch `:368` / try `:366`、`src/c_api.cpp` catch `:291` / try `:248`；MSVC 报的是 `try` 所在行）。失败数按目标不同：Linux GCC 203 个中 11 个、MinGW GCC 12 个、MSVC 13 个。算式：`src/io/iocp_backend.cpp` 只在**非 Windows** GCC 上是空 TU；MinGW GCC 会编译它，并在 `:1257` 的 `try`/`catch` 处失败，因此 MinGW GCC 在 203 个中失败 12 个。相对 Linux GCC，MSVC 多出 `src/http2/connection.cpp`——它自身没有 `try`/`catch`，但会触发 MSVC `<vector>(1224)` 里的 C4530，在 `/WX` 下失败；同时少了 `src/io/tls_openssl.cpp`——没有 OpenSSL 时其 `catch` 被预处理掉：11 + 1 + 1 = 13。CMake 没有移除异常处理的开关。
 - *`CRPC_RTTI_DIR` + `-fno-exceptions`：* 在**头阶段**失败（早于任何 `src/` 文件）：MSVC 在 `rtti/convert.hpp:2597` 的 `try` 报 C4530（`/WX` 下为 C2220），GCC 在 `:2599` 的 `catch` 报 "exception handling disabled"。
 
 各边界上抛出的语义见[架构 §15](architecture.zh-CN.md#s15)；这些开关只决定什么能编译，不决定异常如何被恢复。
@@ -105,17 +107,17 @@ export CRPC_COROCC_DIR=/path/to/corocc
 `CRPC_HAVE_RTTI` 的含义是「rtti 反射库可用」，不是编译器 RTTI；两者正交。没有反射仓库时它为 `0`：文本/模式编解码器不注册，MVC 字段 attribute 宏不定义，MVC 绑定返回 `failed_precondition`（HTTP 409）"binding requires the RTTI dependency"（`mvc/binding.hpp:533`）。
 
 ```bat
-rem MSVC：52 个头、无异常、无编译器 RTTI、告警即错误。
+rem MSVC：251 个公共头、无异常、无编译器 RTTI、告警即错误。
 for /r include %f in (*.hpp *.h) do @cl /nologo /std:c++17 /EHs-c- /GR- /W4 /WX /TP /Zs /I include %f
 ```
 
 ```sh
-# GCC：52 个头、无异常、告警即错误。
+# GCC：251 个公共头、无异常、告警即错误。
 find include -name '*.hpp' -o -name '*.h' | while read -r f; do
   g++ -std=c++17 -fsyntax-only -Wall -Wextra -Wpedantic -Werror \
       -fno-exceptions -I include "$f" || echo "FAIL $f"
 done
-# 重建库在无异常下必须失败（GCC 上 46 个 TU 中 11 个）：
+# 重建库在无异常下必须失败（GCC 上 203 个 TU 中 11 个）：
 g++ -std=c++17 -I include -fno-exceptions -c src/observability/log.cpp -o /tmp/log.o
 ```
 
@@ -226,7 +228,7 @@ Linux/macOS：
 
 GCC/Clang 上构建会加入 `-fno-omit-frame-pointer`，并把消毒器加入链接选项。消毒器构建禁用 LTO。`test.ps1`/`test.sh` 检测 `AddressSanitizer`、`LeakSanitizer`、`UndefinedBehaviorSanitizer`、`ThreadSanitizer` 报告以及 `runtime error:`，即使进程以零退出也计为失败。
 
-目标合并矩阵是 ASan+LSan（帧解析、缓冲区、槽回收、关闭竞争）、UBSan（Linux 上 `-fno-sanitize-recover=all`）与 TSan（多分片并发、Linux Clang `-O1 -g`）。当前代码没有分片，因此 TSan 覆盖仅限已实现的线程安全原语；这是覆盖缺口，不是通过声明。该矩阵是 Linux/GCC/Clang 流程。MSVC 仅实现 `address`，`ubsan`/`tsan` 属于未来版本计划。Windows 脚本统一拒绝消毒器构建，因此 Windows 没有消毒器覆盖，该覆盖由 Linux CI 三门任务承担。消毒器门禁请使用 POSIX 脚本（`test.sh --sanitizer all`）。
+目标合并矩阵是 ASan+LSan（帧解析、缓冲区、槽回收、关闭竞争）、UBSan（Linux 上 `-fno-sanitize-recover=all`）与 TSan（多分片并发、Linux Clang `-O1 -g`）。分片本身已实现：一个分片是一个拥有独立线程的 `crpc::runtime` 实例（`include/crpc/runtime.hpp`），自动分片数策略为 `server::builder::shards_auto()` / `rpc::default_shard_count()`，把 `n` 个物理核映射为 `clamp(n - 1, 1, 32)` 个分片；它是 opt-in，默认仍为 1。因此 TSan 的覆盖边界由各后端自有线程的持有方式决定，而不是由「没有分片」决定：这只是覆盖缺口——设计仍把每分片 I/O 所有权描述为未实现——而不是缺失功能。该矩阵是 Linux/GCC/Clang 流程。MSVC 仅实现 `address`，`ubsan`/`tsan` 属于未来版本计划。Windows 脚本统一拒绝消毒器构建，因此 Windows 没有消毒器覆盖，该覆盖由 Linux CI 三门任务承担。消毒器门禁请使用 POSIX 脚本（`test.sh --sanitizer all`）。
 
 常用调用：
 
@@ -239,6 +241,20 @@ GCC/Clang 上构建会加入 `-fno-omit-frame-pointer`，并把消毒器加入�
 ./scripts/build.sh --config Debug --arch x64 --sanitizer ubsan
 ./scripts/test.sh  --config Debug --arch x64 --sanitizer all --compiler clang
 ```
+
+### 7.1 全量 ASan+LSan 实测记录（2026-11-24） <a id="s7-1"></a>
+
+全部测试套件（非抽样）在 `CRPC_SANITIZER=address`、开启泄露检测下构建并运行：
+
+| 项 | 结果 |
+|---|---|
+| 工具链 | GCC 13.3，`-O1 -g -fno-omit-frame-pointer`，Ubuntu 24.04（WSL2） |
+| 构建 | 416 个目标，0 失败 |
+| 运行 | `ASAN_OPTIONS=detect_leaks=1`，每套件一进程，共 255 套件 |
+| AddressSanitizer 报告 | 0 |
+| LeakSanitizer 报告 | 0 |
+
+判定标准：进程非零退出**或**输出含 `ERROR: AddressSanitizer`/`LeakSanitizer` 即计为坏。流程脚本化为 `.opencode/tmp/asan-build-all2.sh`（构建）与 `.opencode/tmp/asan-ctest-all.sh`（运行），机器摘要写入 `.opencode/tmp/asan_ctest_summary.txt`。这是当前代码树「无内存泄露」论断的证据；它对应上述工具链的时点结果，涉及所有权或拆改路径的改动后必须重跑。
 
 ## 8. Windows 无人值守测试 <a id="s8"></a>
 

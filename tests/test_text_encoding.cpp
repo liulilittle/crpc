@@ -18,6 +18,7 @@
 
 #include <crpc/error.hpp>
 #include <crpc/span.hpp>
+#include <crpc/text/charset.hpp>
 #include <crpc/text/encoding.hpp>
 
 #include "test_framework.hpp"
@@ -1409,6 +1410,102 @@ CRPC_TEST(gbk_decode_euro_dense_stream_grows_exactly) {
         expected += "\xE2\x82\xAC";
     }
     CRPC_CHECK_EQ(expected, r.value());
+}
+
+// --- T3 stateful code pages (registration surface) --------------------------
+
+CRPC_TEST(charset_t3_pages_registered_by_id) {
+    // T3 code page numbers per Windows/.NET (see MS Learn "Code Page
+    // Identifiers"): ISO-2022-JP 50220, ISO-2022-CN 50227, ISO-2022-KR 50225,
+    // HZ-GB-2312 52936, UTF-7 65000.
+    static constexpr std::uint32_t kT3[] = {50220u, 50225u, 50227u, 52936u,
+                                            65000u};
+    for (const std::uint32_t cp : kT3) {
+        const auto cs = crpc::text::find_charset(cp);
+        CRPC_CHECK(cs != nullptr);
+        if (cs != nullptr) {
+            CRPC_CHECK_EQ(
+                static_cast<std::uint8_t>(crpc::text::codepage_kind::stateful),
+                static_cast<std::uint8_t>(cs->kind));
+        }
+    }
+    // A page that is intentionally not registered must not be found.
+    CRPC_CHECK(crpc::text::find_charset(99999u) == nullptr);
+}
+
+CRPC_TEST(charset_t3_pages_registered_by_name) {
+    static constexpr struct {
+        std::uint32_t code_page;
+        const char* name;
+    } kNames[] = {
+        {50220u, "ISO-2022-JP"},
+        {50225u, "ISO-2022-KR"},
+        {50227u, "ISO-2022-CN"},
+        {52936u, "HZ-GB-2312"},
+        {65000u, "UTF-7"},
+    };
+    for (const auto& p : kNames) {
+        const auto cs = crpc::text::find_charset(p.name);
+        CRPC_CHECK(cs != nullptr);
+        if (cs != nullptr) {
+            CRPC_CHECK_EQ(p.code_page, static_cast<std::uint32_t>(cs->id));
+        }
+    }
+    CRPC_CHECK(crpc::text::find_charset("no-such-charset") == nullptr);
+}
+
+CRPC_TEST(charset_t3_open_returns_codec_view_not_failed_precondition) {
+    // T3 pages must not fall through to the later-stage stub; they already own
+    // a codec view. Non-T3 pages keep failed_precondition until the conversion
+    // stage lands (pre-existing contract).
+    static constexpr std::uint32_t kT3[] = {50220u, 50225u, 50227u, 52936u,
+                                            65000u};
+    for (const std::uint32_t cp : kT3) {
+        const auto view = crpc::text::open(cp);
+        CRPC_CHECK(view.ok());
+        if (view.ok()) {
+            CRPC_CHECK(view.value().cs != nullptr);
+        }
+    }
+    const auto utf8 = crpc::text::open(28591u); // ISO-8859-1, not T3
+    CRPC_CHECK(!utf8.ok());
+    CRPC_CHECK_EQ(crpc::rpc_code::failed_precondition, utf8.code());
+    const auto not_found = crpc::text::open(99999u);
+    CRPC_CHECK(!not_found.ok());
+    CRPC_CHECK_EQ(crpc::rpc_code::not_found, not_found.code());
+}
+
+CRPC_TEST(charset_949_page_registered) {
+    // windows-949 / cp949 / uhc = Windows code page 949, a double-byte CJK page
+    // (kind == double_byte), distinct from EUC-KR 51949. Registered via the
+    // ICU java-Cp949-1.3_P ucm (mb_cur_max == 2).
+    const auto cs = crpc::text::find_charset(949u);
+    CRPC_CHECK(cs != nullptr);
+    if (cs != nullptr) {
+        CRPC_CHECK_EQ(
+            static_cast<std::uint8_t>(crpc::text::codepage_kind::double_byte),
+            static_cast<std::uint8_t>(cs->kind));
+        CRPC_CHECK_EQ(std::string_view("windows-949"), cs->canonical_name);
+    }
+    const auto by_name = crpc::text::find_charset("windows-949");
+    CRPC_CHECK(by_name != nullptr);
+    if (by_name != nullptr) {
+        CRPC_CHECK_EQ(949u, static_cast<std::uint32_t>(by_name->id));
+    }
+    // 949 must not be aliased onto EUC-KR: distinct code page numbers.
+    CRPC_CHECK(crpc::text::find_charset(51949u) != cs);
+}
+
+CRPC_TEST(charset_949_open_returns_failed_precondition) {
+    // 949 is a double-byte T2 page: registration exists, but the double-byte
+    // conversion implementation lands in a later stage, so open() keeps
+    // failed_precondition (same contract as every non-T3 page).
+    const auto view = crpc::text::open(949u);
+    CRPC_CHECK(!view.ok());
+    CRPC_CHECK_EQ(crpc::rpc_code::failed_precondition, view.code());
+    const auto by_name = crpc::text::open("windows-949");
+    CRPC_CHECK(!by_name.ok());
+    CRPC_CHECK_EQ(crpc::rpc_code::failed_precondition, by_name.code());
 }
 
 } // namespace

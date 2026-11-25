@@ -48,15 +48,17 @@ MAJOR.MINOR.PATCH
 - `cluster::registry` 从 368 字节增至 432 字节：私有 tombstone incarnation 高水位与已 fencing 键表。消费者自行分配 registry，因此其宽度属于契约。
 - `cluster::watch_hub` 从 144 字节增至 192 字节（有界 replay ring 及其容量），并新增第二个构造函数。
 - `cluster::watch_stream` 从 312 字节增至 320 字节（取消屏障状态：正在派发的线程 id 与回调中标志）。
-- `cluster::write_context` 从 96 字节增至 104 字节（x64 Debug；Release 从 80 增至 88）：尾部新增一个 `u64 writer_epoch`。这是同一未发布切片内的**第二次 MAJOR 破坏**，属于有意接受：该字段没有别的加法，它是写入者证明自己"仍是该 key 的当前所有者"、而不仅仅是"持有一个新签发的 fence 令牌"的唯一手段。语义与那个防止守卫 fail-open 的默认值见下文「写入者纪元」段。
+- `cluster::write_context` 从 96 字节增至 112 字节（x64 Debug；Release 从 80 增至 96）：尾部新增一个 `u64 writer_epoch`，其后是尾部 `u64 raft_index`。这是同一未发布切片内的**第二次 MAJOR 破坏**，属于有意接受：两个字段都必需且都没有别的加法。纪元让写入者证明自己"仍是该 key 的当前所有者"、而不仅仅是"持有一个新签发的 fence 令牌"；Raft 提交索引让目录的 anchor/query `ModifyIndex` 与 `anchor()`/`commit_index()` 对同一次复制变更保持一致，因此必须随写入传递而不是在本地重算。语义与那个防止守卫 fail-open 的默认值见下文「写入者纪元」段。两个尾部字段均已冻结：`raft_index` 是最后一个成员，不得在其后再追加字段。
 
-`cluster::lease_manager`（200 字节）、`cluster::lease`（120）、`cluster::lease_config`（32）、`cluster::health_monitor`（64）、`cluster::registry_snapshot`（40）、`cluster::service_instance`（192）、`cluster::write_result`（24）、`cluster::watch_event`（72）布局不变；`cluster::write_context`（104）不再不变：它接受了上文所述的尾部纪元字段。新增符号为 MINOR 追加：`cluster::registry::fence_barrier(const std::string&, const std::string&, u64, const write_context&)`、`cluster::watch_stream::park()`、`cluster::watch_stream::cancel()`、`cluster::watch_hub::watch_hub(registry&, std::size_t, std::size_t)`。没有枚举值、wire 字段或协议字节变化；语义修复（grace 为零立即 purge、tombstone 高水位、调用方 fence 有界、过期 lease 拒绝续租、purge 推进 index 并发 remove 事件、TTL 边界包含等号、watch 取消屏障/park/replay）只是行为变化。`registry_config` 的四个开关**默认开启**：`separate_state_writers=true`、`strict_fencing=true`、`strict_incarnation=true`、`require_issued_fence=true`。依赖历史覆盖语义的既有进程内用法必须显式把它们设为 `false`；该 legacy 配置在任何多写入方部署中都不安全：注册会覆盖 health/lease 裁决，已接受外部 fencing 的键在更新时会静默丢失 fence，同 incarnation 换 payload 会直接覆盖而不是报冲突。
+`cluster::lease_manager`（200 字节）、`cluster::lease`（120）、`cluster::lease_config`（32）、`cluster::health_monitor`（64）、`cluster::registry_snapshot`（40）、`cluster::service_instance`（192）、`cluster::write_result`（24）、`cluster::watch_event`（72）布局不变；`cluster::write_context`（Debug 112 / Release 96）不再不变：它接受了上文所述的尾部纪元与 raft index 字段。新增符号为 MINOR 追加：`cluster::registry::fence_barrier(const std::string&, const std::string&, u64, const write_context&)`、`cluster::watch_stream::park()`、`cluster::watch_stream::cancel()`、`cluster::watch_hub::watch_hub(registry&, std::size_t, std::size_t)`。没有枚举值、wire 字段或协议字节变化；语义修复（grace 为零立即 purge、tombstone 高水位、调用方 fence 有界、过期 lease 拒绝续租、purge 推进 index 并发 remove 事件、TTL 边界包含等号、watch 取消屏障/park/replay）只是行为变化。`registry_config` 的四个开关**默认开启**：`separate_state_writers=true`、`strict_fencing=true`、`strict_incarnation=true`、`require_issued_fence=true`。依赖历史覆盖语义的既有进程内用法必须显式把它们设为 `false`；该 legacy 配置在任何多写入方部署中都不安全：注册会覆盖 health/lease 裁决，已接受外部 fencing 的键在更新时会静默丢失 fence，同 incarnation 换 payload 会直接覆盖而不是报冲突。
 
 `registry_config::require_issued_fence` 的默认值在本片由 `false` 改为 `true`。历史的 `false` 默认并不是一套可用配置：关闭时 L-b（签发归属）与 Z2（零 fence 永远不是 token）都不生效，任何从拒绝中得知键高水位的 peer 都能用 `high_water+1` 写入，未 fencing 的创建也能占据一个键。把开关关掉现在是得到历史数值契约的唯一途径，意味着同时接受这两个洞。构造 registry 后不调用 `next_fence()`/`fence_barrier()` 就直接写入的进程内调用方，必须先签发 token（受支持的形态），或者把开关设为 `false` 并承认该部署没有签发归属。这是行为变更而非 ABI 变更：字段、偏移与 `sizeof(registry_config)` 均不变（x64 Debug 104、Release 96；`sizeof(registry)` 432 / 384）。
 
 另有两条纯行为语义属于本节。成功写入在 `write_result::fence` 中返回该键的生效 fence 高水位（不会低于 lease `fence_barrier`，可直接用于同一键的下一次写入）；`stale_fence` 拒绝会在追加的 `registry.fence` 错误元数据键中携带该高水位，`health_bridge` 据此重锚。默认的 `require_issued_fence` 下，零 fence 在每条路径上都被拒绝，包括从未存在过的键的创建（Z2）。tombstone 高水位或 fence 高水位在 purge 后仍保留的键同样不属于全新键：零 fence 创建返回 `registry.reason=fence_required`，高水位之上但未签发的 token 返回 `registry.reason=not_issued`。
 
-**写入者纪元（本切片内的第二次 MAJOR 破坏）。** `write_context` 尾部新增 `u64 writer_epoch`，因此该类型在 x64 Debug 为 104 字节、Release 为 88 字节。所有消费者必须重编；只在单一进程内写入、不关心所有权的消费者可以不动这个字段，因为默认值就是下一段描述的「未设置」哨兵。
+**写入者纪元（本切片内的第二次 MAJOR 破坏）。** `write_context` 尾部新增 `u64 writer_epoch`，因此该类型在 x64 Debug 为 112 字节、Release 为 96 字节。所有消费者必须重编；只在单一进程内写入、不关心所有权的消费者可以不动这个字段，因为默认值就是下一段描述的「未设置」哨兵。
+
+`raft_index` 是 `write_context` 的最后一个成员，携带该变更被提交时的 Raft 提交索引（零表示「非 Raft 复制」），它让目录的 `ModifyIndex` 与 `anchor()`/`commit_index()` 保持一致。其后的布局已冻结：不得再追加尾部字段。
 
 这个字段回答 fence 令牌回答不了的问题：*这个调用方到底还有没有写入资格，还是已经被废黜？* fence 令牌只证明权威签发过一个号，不证明持有者仍是所有者，因为接替者总能拿到更大的令牌。纪元是「已真正提交过的纪元」的按键高水位，写入者纪元低于该高水位时以 `registry.reason=stale_writer` 拒绝——`health_bridge` 对这一裁决的处理与 `stale_fence` 不同：`stale_fence` 意味着「重新取一个令牌再试」，`stale_writer` 意味着「你已被废黜，停止写入」。
 
@@ -442,6 +444,10 @@ x64 上**断言该文件中列出的记录的绝对 `sizeof` 与关键 `offsetof
 - `::crpc::system::process_options`
 - `::crpc::system::process_result`
 - `::crpc::text::pinyin_options`
+- `::crpc::text::t2s_options`
+- `::crpc::text::zhuyin_options`
+- `::crpc::text::charset`
+- `::crpc::text::codec_view`
 - `::crpc::text::detail::fmt_spec`
 - `::crpc::text::fmt_arg`
 - `::crpc::text::runtime_format`

@@ -234,6 +234,20 @@ cmake --build build
 .\build\crpc_example_quickstart.exe
 ```
 
+## 作为依赖使用
+
+同一棵树也可以作为子目录构建你自己的程序：库目标是 `crpc`，别名 `crpc::crpc`
+（以及 `crpc_core`），可执行文件经 `RUNTIME_OUTPUT_DIRECTORY` 落在你的构建根目录。
+本仓库**没有 `install()`/导出目标**，因此 `cmake --install` 与 `find_package(crpc)`
+都不是受支持的路径——直接链接构建出的目标。
+
+```cmake
+add_subdirectory(/path/to/crpc crpc-build)
+target_link_libraries(my_app PRIVATE crpc::crpc)
+```
+
+`CRPC_RTTI_DIR`/`CRPC_COROCC_DIR` 保持 unset：依赖随仓库自带于 `third_party/`，CMake 会自动选用。
+
 ## 说明
 
 - **错误即值。** 上面的代码在调用中不抛出异常；`status`、`result<T>` 与 `rpc_error`

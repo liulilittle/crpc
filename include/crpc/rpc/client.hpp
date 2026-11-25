@@ -501,6 +501,123 @@ private:
     u32 size_ = 0;
 };
 
+// Fixed-capacity open-addressing table for the highest reliable push sequence
+// seen per push stream. A stream id is u32, but the number of concurrent push
+// streams on one connection is tiny, so a small inline table with linear probing
+// allocates nothing per message: no std::unordered_map node, no rehash, no
+// exception path. Slot 0 (key == 0) is the empty sentinel because stream id 0 is
+// never a push stream, and a stored sequence of 0 means "not yet seen" because
+// reliable sequences start at 1.
+class push_ack_table {
+public:
+    push_ack_table() { init(16); }
+
+    void init(u32 capacity) noexcept {
+        u32 size = 2;
+        while (size < capacity * 2) {
+            size <<= 1;
+        }
+        capacity_ = size;
+        slots_ = std::make_unique<slot[]>(capacity_);
+        if (slots_ == nullptr) {
+            capacity_ = 0;
+            return;
+        }
+        for (u32 i = 0; i < capacity_; ++i) {
+            slots_[i].key = 0;
+            slots_[i].seq = 0;
+        }
+        size_ = 0;
+    }
+
+    // Returns the last acked sequence for `stream_id`, or 0 if never seen.
+    [[nodiscard]] u64 lookup(u32 stream_id) const noexcept {
+        if (capacity_ == 0) {
+            return 0;
+        }
+        u32 index = hash(stream_id) & (capacity_ - 1);
+        for (u32 probe = 0; probe < capacity_; ++probe) {
+            if (slots_[index].key == 0) {
+                return 0;
+            }
+            if (slots_[index].key == stream_id) {
+                return slots_[index].seq;
+            }
+            index = (index + 1) & (capacity_ - 1);
+        }
+        return 0;
+    }
+
+    // Records `seq` for `stream_id`. Returns false only on allocation failure
+    // (table growth), in which case the table is unchanged.
+    bool store(u32 stream_id, u64 seq) noexcept {
+        if (size_ + 1 > capacity_ * 3 / 4) {
+            if (!grow()) {
+                return false;
+            }
+        }
+        u32 index = hash(stream_id) & (capacity_ - 1);
+        for (;;) {
+            if (slots_[index].key == 0) {
+                slots_[index].key = stream_id;
+                slots_[index].seq = seq;
+                ++size_;
+                return true;
+            }
+            if (slots_[index].key == stream_id) {
+                slots_[index].seq = seq;
+                return true;
+            }
+            index = (index + 1) & (capacity_ - 1);
+        }
+    }
+
+    [[nodiscard]] u32 size() const noexcept { return size_; }
+    void clear() noexcept {
+        if (capacity_ == 0) {
+            return;
+        }
+        for (u32 i = 0; i < capacity_; ++i) {
+            slots_[i].key = 0;
+            slots_[i].seq = 0;
+        }
+        size_ = 0;
+    }
+
+private:
+    struct slot {
+        u32 key = 0; // stream id; 0 means empty
+        u64 seq = 0; // highest acked sequence
+    };
+
+    static u32 hash(u32 key) noexcept { return key * 2654435761u; }
+
+    bool grow() noexcept {
+        const u32 new_capacity = capacity_ == 0 ? 16 : capacity_ * 2;
+        auto fresh = std::make_unique<slot[]>(new_capacity);
+        if (!fresh) {
+            return false;
+        }
+        for (u32 i = 0; i < capacity_; ++i) {
+            if (slots_[i].key == 0) {
+                continue;
+            }
+            u32 index = hash(slots_[i].key) & (new_capacity - 1);
+            while (fresh[index].key != 0) {
+                index = (index + 1) & (new_capacity - 1);
+            }
+            fresh[index] = slots_[i];
+        }
+        slots_ = std::move(fresh);
+        capacity_ = new_capacity;
+        return true;
+    }
+
+    std::unique_ptr<slot[]> slots_;
+    u32 capacity_ = 0;
+    u32 size_ = 0;
+};
+
 class CRPC_API client {
 public:
     explicit client(std::unique_ptr<connection> connection, client_options options = {});
@@ -525,7 +642,73 @@ public:
     // other lock is held: the synchronous in-process drain it triggers re-enters
     // `on_data`, whose completion path takes `completion_mutex_`, so a caller that
     // holds a facade connection-slot lock must flush outside that lock.
+    //
+    // Inside an open `flush_batch_scope` (see below) this is a no-op: the batch
+    // owns the flush. `start_request` also skips its own flush for a batched
+    // call, so the ordinary per-call send path is unchanged when no batch is
+    // open.
     void flush_pending();
+
+    // --- request-side flush batching ----------------------------------------    //
+    // One synchronous push does more than hand bytes to the backend: on the
+    // in-process path `sink::push` drains the peer synchronously, so a REQUEST
+    // push runs the server handler, encodes the RESPONSE and delivers it back
+    // into this client's reader, all inside `flush_write`. Issuing a group of
+    // calls with the documented per-call `flush_pending()` therefore pays one
+    // such recursive round trip per call instead of one per group.
+    //
+    // A batch defers those flushes. `begin_flush_batch()` opens one, every
+    // `flush_pending()`/`start_call` flush inside it becomes a no-op, and the
+    // outermost `end_flush_batch()` hands the whole staged byte range to the
+    // sink in a single push. Stream ids, lane sequence numbers, deadlines,
+    // flow-control admission and frame encoding happen exactly as before; only
+    // the push granularity changes, and `pending_write_bytes()` reports the
+    // staged-but-unpushed byte count so a caller can see the deferral.
+    //
+    // HARD CONSTRAINT -- a call started inside a batch must not be waited for
+    // until the batch is closed. The response is produced by the flush that the
+    // batch defers, so `call::get()` inside the batch waits for a terminal state
+    // that cannot arrive (it parks until the call deadline expires). Issue the
+    // group, close the scope, then wait. `ready_at_issue` is therefore expected
+    // to be 0 for a batched group, versus ~90% unbatched: that is the deferral
+    // working, not a lost response.
+    //
+    // Nesting is supported and counted: only the outermost close flushes, and an
+    // inner close is a no-op (see `flush_batch_scope::close`, which makes the
+    // destructor idempotent).
+    //
+    // The batch is bounded by `max_pending_write_bytes`, the same bound
+    // `start_request` already enforces per frame, so a batch cannot grow the
+    // writer queue past the limit it had without batching.
+
+    // RAII holder of one batch. Constructing it opens the batch; destruction (or
+    // an explicit `close()`) closes it. Nested scopes are safe: only the
+    // outermost close flushes, and `close()` may be called explicitly to end the
+    // batch before the holder goes out of scope.
+    class CRPC_API flush_batch_scope {
+    public:
+        explicit flush_batch_scope(client& owner) noexcept;
+        ~flush_batch_scope();
+        flush_batch_scope(const flush_batch_scope&) = delete;
+        flush_batch_scope& operator=(const flush_batch_scope&) = delete;
+
+        // Ends the batch now. Idempotent: a second `close()`, or destruction
+        // after an explicit close, does nothing.
+        void close() noexcept;
+
+    private:
+        client* owner_ = nullptr;
+    };
+
+    // Bytes staged for the sink but not yet pushed: `out_.size() - out_sent_`.
+    // Grows inside a batch, returns to zero at the batch close.
+    [[nodiscard]] std::size_t pending_write_bytes() const noexcept;
+
+    // Opens a flush batch (nestable; counted). Prefer `flush_batch_scope`.
+    void begin_flush_batch() noexcept;
+    // Closes the innermost open batch; flushes only when the outermost closes.
+    // A no-op when no batch is open, so an unbalanced close is harmless.
+    void end_flush_batch() noexcept;
 
     // Starts a call. `request_body` and the response are encoded/decoded with
     // `call_codec<Resp>`; the request body is taken already encoded. Returns a
@@ -886,6 +1069,10 @@ private:
     buffer out_;
     std::size_t out_sent_ = 0;
     int write_depth_ = 0;
+    // Depth of the open flush batch (0 = none). Only the outermost close
+    // flushes; see `begin_flush_batch`/`end_flush_batch`. Guarded by
+    // `write_mutex_`, which every batch entry point takes.
+    int flush_batch_depth_ = 0;
     std::error_code write_fail_ec_{};
     std::atomic<bool> write_failed_{false};
     bool write_in_flight_ = false;
@@ -908,7 +1095,7 @@ private:
     void* push_sink_ctx_ = nullptr;
     // Highest reliable push sequence accepted per push stream. A PUSH at or
     // below it is a replay duplicate and is not delivered again.
-    std::unordered_map<u32, u64> push_ack_upto_;
+    push_ack_table push_ack_upto_;
     write_completion completion_;
     reader_source source_;
     // --- Locks (see the thread-model note above) ---

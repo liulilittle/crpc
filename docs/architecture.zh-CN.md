@@ -177,9 +177,9 @@ per shard:
 
 自动分片数策略（`n_shards = clamp(physical_cores - 1, 1, 32)`）已作为 **opt-in** 提供（G36）：`server::builder::shards_auto()` 与 `shards_auto(physical_cores)` 经 `rpc::default_shard_count()` 设置 `options.shards`；默认仍为 `shards = 1`，`shards(0)` 仍映射为 1。`shards_auto()` 与 PUSH 互斥：多分片下 `publish` 返回 `unsupported_configuration`（`src/server/server.cpp:2957-2958`）、push-control 订阅返回 `unavailable`（`:1288-1290`）。per-shard IOCP/SO_REUSEPORT 与无锁收件箱仍为目标/未实现。
 
-**状态：已设计，未实现。** 代码树中没有 `shard` 类型、协程 handler 池或 MPSC 收件箱。`corocc` 作为可选 CMake 依赖被接受，并在设置 `CRPC_COROCC_DIR` 时链接，但没有任何 CRPC 翻译单元调用 `coro_rt_*`。当前实现的执行模型是：每个网络后端拥有一个循环/泵线程；`rpc::client` 不创建线程，必须由驱动其后端的线程调用；`call<T>::get()` 在条件变量上阻塞；请求分发在读者线程上同步执行。
+**状态：已实现原语（非“已设计，未实现”）。** 代码树中 `crpc::runtime`（`include/crpc/runtime.hpp`）就是分片实例：每个分片一个线程、自己的 inbox 与定时轮；`server::builder` 按 `options.shards` 创建多个实例，`shards_auto()` / `rpc::default_shard_count()` 提供 opt-in 的 `clamp(physical_cores - 1, 1, 32)` 分片数策略。`corocc` 作为可选 CMake 依赖被接受，并在设置 `CRPC_COROCC_DIR` 时链接；`src/runtime/runtime.cpp` 调用 `coro_rt_*`，未定义 `CRPC_HAVE_COROCC` 时同一 API 在分片线程上无协程运行。仍未实现的是 **per-shard 网络所有权**（每个后端仍自有循环/泵线程）与**无锁 inbox/doorbell**（inbox 受互斥量保护、经条件变量唤醒，不是 eventfd/`PostQueuedCompletionStatus`）。
 
-这是一个阶段性的落点，不是另一种架构。单写者规则、“持有锁时不执行 I/O 或用户回调”规则、基于信用的背压已经生效，因此加入分片不会改变契约。定时轮、handler 池和跨分片唤醒路径仍属于**已设计，未实现**。
+这是一个阶段性的落点，不是另一种架构。单写者规则、“持有锁时不执行 I/O 或用户回调”规则、基于信用的背压已经生效，因此加入分片不会改变契约。per-shard 网络所有权、handler 池与无锁跨分片唤醒路径仍属于**已设计，未实现**。
 
 ## 9. RPC 核心 <a id="s9"></a>
 
@@ -213,7 +213,7 @@ idle --(acquire)--> queued --(request written)--> sent
 
 终态路径：响应调用 `decode_response`，然后 `finish(completed, ...)`；`client::poll()` 遍历截止时间多重映射并主张 `timed_out` 与 `deadline_exceeded`，对已写出且非幂等的调用附加 `metadata["unknown_side_effect"] = "1"`；`call<T>::cancel()` 主张 `canceled`，如果请求已写出则发送 `RST_STREAM(canceled)`；连接丢失、EOF 或协议失败时，`fail_all()` 为所有在途槽主张 `failed`。单向调用是带 `UNRELIABLE` 的 `ONE_WAY` 帧；客户端在帧入队后立即主张 `completed`。
 
-设计中的 `call_slot` 预算是 128 字节。当前槽包含互斥量、条件变量、缓冲区、`rpc_error`、回调存储和状态字；在 MSVC x64 上的编译期探测给出 `sizeof(call_slot) = 440` 字节。预算未达成。协程停车设计可以去掉互斥量/条件变量并缩小它。
+设计中的 `call_slot` 预算是 128 字节。当前槽包含互斥量、条件变量、缓冲区、`rpc_error`、回调存储和状态字；在 MSVC x64 上的编译期探测给出 `sizeof(call_slot) = 464 B`（Release）/ `480 B`（Debug）（MSVC 19.44，`/O2 /DNDEBUG /MD` 对 `/Od /MDd`；见[性能](performance.zh-CN.md#s2-6) §2.6）。预算未达成。协程停车设计可以去掉互斥量/条件变量并缩小它。
 
 ## 11. 编解码层 <a id="s11"></a>
 
@@ -314,7 +314,7 @@ MVC 是路由表加绑定：`CRPC_ROUTE` 与 `CRPC_HTTP_*` 在静态初始化时
 
 `obs::logger` 在栈缓冲区格式化，把固定大小的记录复制进每线程 SPSC 环（默认 8192 条），由一个后台线程批量 `WriteFile`/`writev`，支持按大小/时间轮转、脱敏和可选压缩钩子。禁用级别只花一次原子读和比较；高于 `CRPC_LOG_MAX_LEVEL` 的宏展开为空语句。
 
-`obs::tracer` 使用确定性头部采样；没有 exporter 时，启动 span 不读时钟、不生成 id、不分配。有 exporter 时，span 经过有界队列和后台导出器；溢出计数。父子关系由发送/接收对建立，绝不依据时间戳。指标属于**已设计，未实现**：代码树中没有计数器/直方图注册表。
+`obs::tracer` 使用确定性头部采样；没有 exporter 时，启动 span 不读时钟、不生成 id、不分配。有 exporter 时，span 经过有界队列和后台导出器；溢出计数。父子关系由发送/接收对建立，绝不依据时间戳。指标已实现：`obs::metrics`（`include/crpc/observability/metrics.hpp`）持有进程级的计数器/仪表/直方图句柄注册表，覆盖内置 `metric_id` 采样点，把每次更新转发给调用方安装的 `obs::metric_exporter`，并按 id 保留最后值与样本数；句柄足够便宜（`counter::add`/`gauge::set`/`histogram::observe` 在静态捷径上退化为一次原子操作），未安装 exporter 时采样除一次原子读外零成本。证据：`tests/test_observability_auto.cpp`（服务端 dispatch 经真实服务路径递增 `rpc.server.calls`/`rpc.client.calls`）。
 
 ## 16. 推送与流 <a id="s16"></a>
 
@@ -366,7 +366,7 @@ MVC 是路由表加绑定：`CRPC_ROUTE` 与 `CRPC_HTTP_*` 在静态初始化时
 | 推送 hub/流 | `push/*` | 已实现；PUSH/PUSH_ACK 已接入 `rpc::client` 与服务端 push pump，SSE 与长轮询已接入 `http_server` |
 | 追踪/日志/AOP | `observability/*` | 已实现；服务端调用路径已接线（`before_call`/`after_call`，含短路、异常边界与零成本空链）；客户端终态经 diagnostics 默认链观察；serialize/retry/breaker/connect 钩点未接线 |
 | 流控 | `flow/estimator.hpp`、`rpc/flow_control.hpp` | 已实现并接入 `rpc::client`：字节窗口、PING/PONG 探针、估计器、每 lane 配额、连接级 pacer |
-| 分片/协程/MPSC | 设计 §4 | 已设计，未实现 |
+| 分片/协程/MPSC | `runtime.hpp`、`src/runtime/runtime.cpp` | 已实现原语；opt-in 自动分片数策略（`builder::shards_auto`、`rpc::default_shard_count`）已实现，默认仍 1；per-shard I/O 所有权未实现 |
 
 ## 19. 状态矩阵 <a id="s19"></a>
 
@@ -382,7 +382,7 @@ MVC 是路由表加绑定：`CRPC_ROUTE` 与 `CRPC_HTTP_*` 在静态初始化时
 | MVC（`mvc`）| 已实现 | `test_mvc.cpp`；`test_http_server.cpp` 经 inproc 走路由器分派 |
 | 集群原语 | 已实现 | `test_cluster.cpp`；无网络 registry 服务 |
 | 韧性原语 | 已实现 | `test_resilience.cpp`、`test_server_client.cpp`；服务端准入流水线与每端点客户端流水线均已接线；fallback 原语已实现并接入客户端门面；服务端在四个执行前拒绝点声明 `crpc-degradable`，`fallback_execute` 仍从未被服务端调用 |
-| 可观测性 | 部分 | `test_observability.cpp`、`test_aop_wiring.cpp`；服务端调用路径已接线（`before_call`/`after_call`、短路、异常边界、零成本空链；metadata 注入 handler 上下文），客户端终态经 diagnostics 默认链观察，无指标 |
+| 可观测性 | 已实现 | `test_observability.cpp`、`test_aop_wiring.cpp`、`test_observability_auto.cpp`；服务端调用路径已接线（`before_call`/`after_call`、短路、异常边界、零成本空链；metadata 注入 handler 上下文），客户端终态经 diagnostics 默认链观察，指标注册表已实现（`include/crpc/observability/metrics.hpp` 的 `obs::metrics`：覆盖内置 `metric_id` 集合的 counter/gauge/histogram，可选 `metric_exporter`）|
 | 推送 | 已实现 | `test_push.cpp`、`test_push_e2e.cpp`、`test_http_sse.cpp`；PUSH/PUSH_ACK 已接入 `rpc::client` 与服务端 push pump；SSE 与长轮询已接入 `http_server` |
 | 流控 | 已实现 | `test_flow.cpp`、`test_flow_wiring.cpp`、`test_flow_clock_base.cpp`、`test_flow_lane_quota.cpp`；已接入 `rpc::client`（字节窗口、PING/PONG 探针、每 lane 配额、连接级 pacer） |
 | 分片/协程 | 已实现 | `test_server_client.cpp`、`test_shard_auto.cpp`；`src/runtime/runtime.cpp` 调用 `coro_rt_*`（`coro_rt_driver.h`、`coro_rt_t`、`coro_rt_sem_t`）；对外是 `runtime` 类型的每核一实例，没有名为 `shard` 的公开类型；自动分片数为 opt-in（`builder::shards_auto`、`rpc::default_shard_count`，默认仍 1）|

@@ -121,20 +121,24 @@ MSVC 19.51, x64 Debug, against the previous headers):
   capacity) and gained a second constructor.
 - `cluster::watch_stream` grew from 312 to 320 bytes (cancel-barrier state:
   the dispatching thread id and an in-callback flag).
-- `cluster::write_context` grew from 96 to 104 bytes (x64 Debug; 80 to 88
-  Release): one trailing `u64 writer_epoch`. This is a **second MAJOR break in
-  the same unreleased slice**, accepted deliberately because the field cannot be
-  added any other way: it is the only thing that lets a writer prove it is the
-  current owner of a key rather than merely the holder of a fresh fence token.
-  See the writer-epoch paragraph below for the semantics and for the one
-  default that keeps the guard from failing open.
+- `cluster::write_context` grew from 96 to 112 bytes (x64 Debug; 80 to 96
+  Release): a trailing `u64 writer_epoch` followed by a trailing `u64
+  raft_index`. This was a **second MAJOR break in the same unreleased slice**,
+  accepted deliberately: both fields are needed and neither can be added any other
+  way. The epoch is what lets a writer prove it is the current owner of a key
+  rather than merely the holder of a fresh fence token; the Raft commit index is
+  what makes the catalog's anchor/query `ModifyIndex` agree with
+  `anchor()`/`commit_index()` for a replicated mutation, so it must travel with
+  the write rather than being recomputed locally. See the writer-epoch paragraph
+  below for the epoch semantics and the default that keeps the guard from failing
+  open. Both trailing fields are frozen: `raft_index` is the last member and no
+  further field may be appended.
 
 `cluster::lease_manager` (200 bytes), `cluster::lease` (120),
 `cluster::lease_config` (32), `cluster::health_monitor` (64),
 `cluster::registry_snapshot` (40), `cluster::service_instance` (192),
 `cluster::write_result` (24) and `cluster::watch_event` (72) keep their layout.
-`cluster::write_context` (104) does not: it took the trailing epoch field
-described above.
+`cluster::write_context` (112 Debug / 96 Release) does not: it took the trailing epoch and raft-index fields described above.
 The new symbols are MINOR
 additions: `cluster::registry::fence_barrier(const std::string&, const
 std::string&, u64, const write_context&)`, `cluster::watch_stream::park()`,
@@ -180,10 +184,15 @@ unissued token above the high-water is rejected with
 `registry.reason=not_issued`.
 
 **Writer epoch (the second MAJOR break in this slice).** `write_context` gained
-a trailing `u64 writer_epoch`, so the type is 104 bytes on x64 Debug and 88 on
+a trailing `u64 writer_epoch`, so the type is 112 bytes on x64 Debug and 96 on
 Release. Every consumer must be rebuilt; a consumer that only ever writes from
 one process and does not care about ownership can leave the field alone, because
 the default is the "unset" sentinel described next.
+
+`raft_index` is the last member of `write_context` and carries the Raft commit
+index at which the mutation was committed (zero means "not raft-replicated"), so
+it makes the catalog's `ModifyIndex` agree with `anchor()`/`commit_index()`. The
+layout is frozen after it: no further trailing field may be added.
 
 The field answers a question the fence token cannot: *may this caller write at
 all, or has it been deposed?* A fence token proves the authority issued a
@@ -724,6 +733,10 @@ separately -- they surface through the parent record's serialisation.
 - `::crpc::system::process_options`
 - `::crpc::system::process_result`
 - `::crpc::text::pinyin_options`
+- `::crpc::text::t2s_options`
+- `::crpc::text::zhuyin_options`
+- `::crpc::text::charset`
+- `::crpc::text::codec_view`
 - `::crpc::text::detail::fmt_spec`
 - `::crpc::text::fmt_arg`
 - `::crpc::text::runtime_format`

@@ -136,6 +136,43 @@ API 地图、快速开始、异步模型、错误处理与已知限制见
 |---|---|---|
 | [`c_api.h`](../../include/crpc/c_api.h) | `crpc_*` 函数 | 稳定的 C 入口。见 [ABI 策略](../abi.zh-CN.md)。 |
 
+## 模块分组速览
+
+上面各节详细描述框架核心；下面的目录在完整索引里只有裸链。每行一组：用途 + 入手头文件。
+
+| 组 | 用途 | 入手 |
+|---|---|---|
+| WebSocket | RFC 6455 客户端/服务端、帧编解码、握手、流 | `ws/client.hpp`、`ws/frame.hpp`、`ws/handshake.hpp` |
+| FTP/FTPS | RFC 959 客户端/服务端、PASV/EPSV、断点续传、显式/隐式 TLS | `ftp/client.hpp`、`ftp/server.hpp` |
+| ORM | 元数据驱动的会话、SQL 构造、类型化值 | `orm/session.hpp`、`orm/metadata.hpp`、`orm/sql.hpp` |
+| 消息队列 | AMQP 0-9-1 协议/类型/连接，MSMQ 队列/事务 | `mq/amqp/protocol.hpp`、`mq/msmq/queue.hpp` |
+| 文件系统 | file/directory/path/temp 封装、mmap、共享内存 | `fs/file.hpp`、`fs/path.hpp`、`fs/mmap.hpp` |
+| 游戏工具 | AI（adaboost/行为树/决策树）、AOI、2D/3D 几何 | `game/ai/*.hpp`、`game/aoi/*.hpp`、`game/geom/*.hpp` |
+| 数值 | 定宽大整数（`uint_big<Bits>`，最大 512） | `numeric/bigint.hpp` |
+| 文本 | 大小写/数字/字符串操作、编译期校验 format、编码、正则、拼音、注音、unicode | `text/fmt.hpp`、`text/encoding.hpp`、`text/regex.hpp` |
+| i18n | 文案目录、复数规则、地区感知数字 | `i18n/catalog.hpp`、`i18n/format.hpp` |
+| 系统 | CPU 亲和性/优先级、进程 spawn/list、sysinfo | `system/cpu.hpp`、`system/process.hpp`、`system/sysinfo.hpp` |
+| 时间 | timestamp/duration、公历、时区、时钟 | `time/clock.hpp`、`time/timezone.hpp`、`time/datetime.hpp` |
+| 领域 | DDD/CQRS：实体、聚合、仓储、工作单元 | `domain/entity.hpp`、`domain/repository.hpp`、`domain/unit_of_work.hpp` |
+| 模式 | 约束检查、memento、带版本值 | `pattern/constraint.hpp`、`pattern/memento.hpp` |
+| Proactor/reactor | 完成驱动（proactor）与就绪驱动（reactor）的 I/O，基于 `io::` 契约 | `proactor/proactor.hpp`、`reactor/reactor.hpp` |
+| 内存 | arena、对象池、池分配器 | `memory/arena.hpp`、`memory/object_pool.hpp` |
+| 锁 | 本地锁守卫辅助 | `lock/local_lock.hpp` |
+| 切面 | before/after/around 通知链 | `aspect/aspect.hpp` |
+| Actor | 类型化 actor 生命周期与有界邮箱 | `actor/actor.hpp`、`actor/mailbox.hpp` |
+| 异步 | 任务执行器 | `async/executor.hpp` |
+
+## 随仓库提供的容器
+
+两个仅头文件的并发容器从 `third_party/` 经一个合并的 INTERFACE target 使用，不就地修改：
+
+| 头文件 | 来源 | 提供 |
+|---|---|---|
+| [`mpmc_map.hpp`](../../third_party/mpmc_map/include/mpmc/mpmc_map.hpp) | `third_party/mpmc_map` | 并发哈希表。 |
+| [`mpmc_queue.hpp`](../../third_party/mpmc_queue/include/mpmc/mpmc_queue.hpp) | `third_party/mpmc_queue` | 并发队列；其阻塞操作依赖 corocc。 |
+
+target 为 `crpc_mpmc`（`add_library(crpc_mpmc INTERFACE)`，`CMakeLists.txt:182`），`crpc` 公开链接它（`target_link_libraries(crpc PUBLIC crpc_mpmc)`，`:357`），因此链接 `crpc::crpc` 即带来两个 include 目录。配置期找到头文件时消费方会得到 `CRPC_HAVE_MPMC=1`（`:358`）；使用任一容器都用它做保护。上游 checkout 只读——不要在此打补丁。
+
 ## 完整头文件索引
 
 上面各节按用途挑出关键类型；这里把 `include/crpc` 下的**每一个**公开头文件按
@@ -402,7 +439,10 @@ API 地图、快速开始、异步模型、错误处理与已知限制见
 - [`text/case.hpp`](../../include/crpc/text/case.hpp)
 - [`text/number.hpp`](../../include/crpc/text/number.hpp)
 - [`text/string_ops.hpp`](../../include/crpc/text/string_ops.hpp)
+- [`text/charset.hpp`](../../include/crpc/text/charset.hpp) — 码页注册表：`codepage_id`、按号码/名称/别名查找的 `find_charset`（含 .NET/Java 别名）与 `open`/`codec_view`。本轮只交注册表与查表骨架，字节转换未接线。
 - [`text/fmt.hpp`](../../include/crpc/text/fmt.hpp) — `CRPC_FMT` 编译期校验的 `format`/`append_to`，以及失败关闭的 `format_runtime`/`append_to_runtime`，支持 D/X/F/E/N/P/C 说明符与宽度对齐。
+- [`text/t2s.hpp`](../../include/crpc/text/t2s.hpp) — `to_traditional`/`to_simplified`、`traditional_variants`/`simplified_variants`：源自 OpenCC 的简繁转换，词级优先，无 `?` 兜底。
+- [`text/zhuyin.hpp`](../../include/crpc/text/zhuyin.hpp) — `to_zhuyin`、`zhuyin_variants`、`has_zhuyin`：注音转写。表中每条读数自带调号，故 `plain` 是表的忠实投影；另两种带调风格按 `options.tone` 指定的整段调类渲染；无读音的码点原样保留。
 - [`text/utf.hpp`](../../include/crpc/text/utf.hpp)
 
 ### `crpc/ws`

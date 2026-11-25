@@ -18,16 +18,20 @@ CTest，因此构建即证明它们可以编译并运行。
 
 ### 构建
 
+下文 `<build-root>` 指你传给 `-B` 的 CMake 构建目录（此处示例为 `build`）。所有 example 可执行文件经 `RUNTIME_OUTPUT_DIRECTORY` 直接落在该根目录（`CMakeLists.txt:440`），按此路径运行。两个依赖以 `third_party/` submodule 形式自带；仅当指向外部 checkout 时才设置 `CRPC_RTTI_DIR`/`CRPC_COROCC_DIR`。
+
 ```powershell
+# 使用自带 submodule 时删除下面两行
 $env:CRPC_RTTI_DIR   = 'F:\RTTI'
 $env:CRPC_COROCC_DIR = 'F:\corocc'
-cmake -S . -B .opencode/tmp/p20b -G Ninja `
+cmake -S . -B build -G Ninja `
       -DCMAKE_BUILD_TYPE=Debug `
       -DCRPC_BUILD_EXAMPLES=ON -DCRPC_BUILD_TESTS=OFF
-cmake --build .opencode/tmp/p20b
+cmake --build build
 ```
 
 ```sh
+# 使用自带 submodule 时删除下面两行
 export CRPC_RTTI_DIR=/path/to/RTTI
 export CRPC_COROCC_DIR=/path/to/corocc
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug \
@@ -38,7 +42,7 @@ cmake --build build
 ### 运行
 
 ```powershell
-.\.opencode\tmp\p20b\crpc_example_quickstart.exe
+.\build\crpc_example_quickstart.exe
 ```
 
 预期输出：
@@ -72,8 +76,8 @@ quickstart OK
 `crpc_example_<文件名>` 目标）：
 
 ```powershell
-cmake --build .opencode/tmp/p20b
-.\.opencode\tmp\p20b\crpc_example_quickstart_microservice.exe
+cmake --build build
+.\build\crpc_example_quickstart_microservice.exe
 ```
 
 预期输出：
@@ -106,7 +110,7 @@ microservice OK
 运行：
 
 ```powershell
-.\.opencode\tmp\p20b\crpc_example_quickstart_mvc.exe
+.\build\crpc_example_quickstart_mvc.exe
 ```
 
 预期输出：
@@ -140,7 +144,7 @@ mvc OK
 运行：
 
 ```powershell
-.\.opencode\tmp\p20b\crpc_example_quickstart_game.exe
+.\build\crpc_example_quickstart_game.exe
 ```
 
 预期输出：
@@ -174,7 +178,7 @@ game OK
 运行（`quickstart*.cpp` 的 glob 已经把它构建出来了）：
 
 ```powershell
-.\.opencode\tmp\p20b\crpc_example_quickstart_ipc.exe
+.\build\crpc_example_quickstart_ipc.exe
 ```
 
 期望输出（`peer:` 行可能出现在 `parent: created` 之前或之后——子进程在映射建立后立即启动，
@@ -199,7 +203,7 @@ ok: two processes exchanged a message over shared memory
 作为子进程拉起，于是服务端与客户端是两个操作系统进程，中间只有 loopback TCP：
 
 ```powershell
-.\.opencode\tmp\p20b\crpc_example_deploy_check.exe
+.\build\crpc_example_deploy_check.exe
 ```
 
 预期输出：
@@ -224,7 +228,7 @@ server: STATS accepted=2 requests=2 responses=2 bad=0
 
 ```powershell
 # 终端 1
-.\crpc_example_deploy_check.exe serve 19555
+.\build\crpc_example_deploy_check.exe serve 19555
 # 终端 2 —— 无关的 HTTP 客户端，证明线上是普通 HTTP/1.1
 curl -sS -D - http://127.0.0.1:19555/health
 curl -sS http://127.0.0.1:19555/echo/curl-real
@@ -238,9 +242,11 @@ curl -sS http://127.0.0.1:19555/echo/curl-real
 一次往返只证明线上能通，不证明进程扛得住一万次。`soak <port> <次数>` 做的就是这件事：
 一个客户端后端、`count` 次"连接/发送/接收/关闭"，并比较前后的句柄数。
 
+下面转录的测量环境：构建目录 `<build-root>`（此处即 `.\build`，按「构建」节配置的 MSVC Ninja Debug）、工具链 MSVC x64 Release `/O2 /DNDEBUG /MD`、记录日期 2026-11-24。**示例输出，非基准结论**：耗时随机器变化，只用于核对输出形态。
+
 ```powershell
-.\crpc_example_deploy_check.exe serve 19555 600   # 一个终端
-.\crpc_example_deploy_check.exe soak  19555 2000  # 另一个终端
+.\build\crpc_example_deploy_check.exe serve 19555 600   # 一个终端
+.\build\crpc_example_deploy_check.exe soak  19555 2000  # 另一个终端
 ```
 
 ```text
@@ -283,7 +289,7 @@ Windows 上用 `crpc::iocp_backend`，Linux 上用 `crpc::io::epoll_backend`，
 并退出 2）；其行为由 `tests/test_registryd_composition.cpp` 覆盖：
 
 ```powershell
-.\crpc_example_registryd.exe --state-dir <dir> --token <bearer-token> [--port <n>] [--http-port <n>]
+.\build\crpc_example_registryd.exe --state-dir <dir> --token <bearer-token> [--port <n>] [--http-port <n>]
 ```
 
 两个通道服务同一个服务。`--port` 是原生 CRPC 二进制通道；`--http-port` 加上

@@ -140,7 +140,7 @@ include/crpc/
   resilience/pipeline.hpp   fixed six-stage pipeline
   observe/trace.hpp         trace_context, traceparent
   observe/log.hpp           SPSC logger
-  observe/metrics.hpp       counters and histograms
+  observability/metrics.hpp  计数器与直方图
 src/
   transport/epoll_backend.cpp
   transport/iocp_backend.cpp
@@ -842,7 +842,7 @@ TCP 已提供连接内的有序可靠字节交付。CRPC 不为调用重新实�
 | 调用成功 | `RESPONSE` 帧即应用层确认 |
 | 调用重试 | 新 attempt、新 `stream_id`、同一幂等键；服务端去重表返回缓存结果 |
 | 可靠推送 | `PUSH` 加 `PUSH_ACK`；每订阅保留 256 条重放缓冲；客户端按 `push_seq` 去重 |
-| 不可靠消息 | 无 ACK、无重试，丢弃并计数 `crpc_unreliable_dropped_total{reason}` |
+| 不可靠消息 | 无 ACK、无重试，丢弃并经 `obs::metrics` 计数（`rpc.client.errors` / `rpc.server.errors`，或在补齐标签管线后新增专用 id；设计名为 `crpc_unreliable_dropped_total{reason}`） |
 
 幂等键（A §28.3）：
 ```
@@ -1569,7 +1569,7 @@ trace 上下文为 16 字节 `trace_id`、8 字节 `span_id`、8 字节 `parent_
 ### 16.3 日志
 热路径：栈上格式化加每分片 8192 项 SPSC 环；无 `malloc`、无锁、无系统调用、无 `std::string`。格式为 `{}` 风格。级别过滤为编译期 `CRPC_LOG_MAX_LEVEL` 加运行期原子。单个后台线程批量 `writev`/`WriteFile`，按大小或时间轮转，写 UTF-8。队列溢出丢弃并递增 `crpc_log_dropped_total`。结构化字段包含 trace id、span id、service、method。字段名含 `token`、`secret`、`password`、`key` 时默认拒绝写入。开启时目标成本不超过 150 ns/条。
 ### 16.4 指标
-计数器：`crpc_calls_total{service,method,code}`、`crpc_call_duration_ns` 直方图、`crpc_unreliable_dropped_total{reason}`、`crpc_log_dropped_total`、`crpc_retry_attempts_total`、`crpc_breaker_state{key}`、`crpc_breaker_open_total`、`crpc_rate_limited_total`、`crpc_bulkhead_rejected_total`、`crpc_registry_watch_total`、`crpc_push_dropped_total{policy}`。直方图使用固定桶，无分配。
+计数器：`rpc.client.calls`、`rpc.client.errors`、`rpc.client.inflight`（gauge）、`rpc.client.queue_depth`（histogram）、`rpc.server.calls`、`rpc.server.errors`、`rpc.server.inflight`（gauge）、`rpc.server.queue_depth`（histogram）。这八个是封闭的 `obs::metric_id` 枚举及其导出名，实现见 `include/crpc/observability/metrics.hpp:41-48` 与 `src/observability/metrics.cpp:28-37`；新增 id 必须同时扩展两处。设计原来的名字（`crpc_calls_total{service,method,code}`、`crpc_call_duration_ns`、`crpc_unreliable_dropped_total{reason}`、`crpc_log_dropped_total`、`crpc_retry_attempts_total`、`crpc_breaker_state{key}`、`crpc_breaker_open_total`、`crpc_rate_limited_total`、`crpc_bulkhead_rejected_total`、`crpc_registry_watch_total`、`crpc_push_dropped_total{policy}`）**尚未实现**，仍作为「按 service/method/reason 细分」这一扩展方向的目标命名；今天要做需要新增 metric id 并补齐标签管线。直方图使用固定桶，无分配。
 ## 17. 内存与性能预算 <a id="s17"></a>
 ### 17.1 内存
 | 项 | 预算 | 构成 |

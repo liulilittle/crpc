@@ -15,6 +15,7 @@
 | [2](#s2) | 已记录证据 |
 | [2.5](#s2-5) | 压缩、RPC 矩阵与 Redis 基准（2026-10-26，历史） |
 | [2.6](#s2-6) | 重测基线（2026-11-07） |
+| [2.7](#s2-7) | issue 路径热点画像（2026-11-23，WSL） |
 | [3](#s3) | 预算与目标 |
 | [4](#s4) | 基准计划 |
 | [5](#s5) | 设计拒绝的反模式 |
@@ -60,21 +61,21 @@ IOCP TCP loopback（§2.3）。`bench/bench_core.cpp` 覆盖线格式/编解码�
    50 倍差距来自“每消息一次 send+recv”与“每 64 条批量”的系统调用/唤醒成本差。
 这是内核路径上界，不是 CRPC 测量。
 
-2. **对象布局探针**，为本文使用 MSVC 2022 x64 编译，
-   `cl /nologo /std:c++17 /EHsc /I include`：
+2. **对象布局探针**，为本文使用 MSVC 19.44 x64 编译，
+   `cl /nologo /std:c++17 /EHsc /I include`（权威表格见 §2.6，含两种配置）：
 
-   | 类型 | `sizeof` |
-   |---|---|
-   | `rpc::call_slot` | 440 字节 |
-   | `rpc::call<int>` | 24 字节 |
-   | `rpc::client` | 568 字节 |
-   | `push::hub` | 8 字节（pimpl 指针） |
-   | `cluster::registry` | 336 字节 |
-   | `cluster::lease_manager` | 184 字节 |
+   | 类型 | Release `sizeof` | Debug `sizeof` |
+   |---|---|---|
+   | `rpc::call_slot` | 464 B | 480 B |
+   | `rpc::call<int>` | 24 B | 24 B |
+   | `rpc::client` | 976 B | 992 B |
+   | `push::hub` | 8 B（pimpl 指针） | 8 B（pimpl 指针） |
+   | `cluster::registry` | 384 B | 432 B |
+   | `cluster::lease_manager` | 184 B | 200 B |
 
    这是布局，不是速度。它说明设计中的 128
-字节调用槽预算未被当前实现满足（`std::mutex`、`condition_variable`、
-缓冲区、`rpc_error` 与回调存储占主导）。
+   字节调用槽预算未被当前实现满足（`std::mutex`、`condition_variable`、
+   缓冲区、`rpc_error` 与回调存储占主导）。
 
 ### 2.3 端到端 RPC 实测（2026-10-19，历史）
 
@@ -293,8 +294,11 @@ executor（RESP 编码 + 解析），两者都不含真实服务器或网络。
 `.\scripts\build.ps1 -Config Release -BuildRoot F:\crpc\.build-bench5 -Bench`。
 工具链：MSVC 19.51 x64 Release（`/O2 /Ob2 /GL /DNDEBUG /MD`、`/W4 /WX`）；
 机器：AMD Ryzen 9 7945HX，16 核 / 32 线程，Windows loopback；关闭消毒器。
+对象布局探针后来在 MSVC 19.44 x64 上按两种配置重跑（Release `/O2 /DNDEBUG /MD`
+对 Debug `/Od /MDd`），下表同时给出两者。
 每个目标跑 3 个独立进程（每个进程内部再取 7/5 次中位），表中取 3 个进程的中位数。
-原始输出在 `.opencode/tmp/bench5/raw/`。
+本次运行的原始日志**未随仓库保存**（原在本地 `.opencode/tmp/` 构建目录、不入库）；
+用上面的命令重建即可复现。
 
 **干扰声明。** 测量窗口内本机还有其它工作负载：
 `Win32_Processor.LoadPercentage` 在 54%～90% 之间。因此数字整体偏保守。
@@ -325,19 +329,20 @@ executor（RESP 编码 + 解析），两者都不含真实服务器或网络。
 | IOCP 吞吐 depth 1 / 16 | 0.008 / 0.022 M RPC/s |
 | IOCP p99 depth 16 | 209.30 µs |
 
-编译期布局探针（`probe_sizes.cpp`，同样编译选项；`sizeof` 由编译器从公开头文件计算）：
+编译期布局探针（`probe_sizes.cpp`；`sizeof` 由编译器从公开头文件计算）。这里同时给出两种配置，因为除 `push::hub` 外的每个宽度都受迭代器调试级别影响：
 
-| 类型 | `sizeof` |
-|---|---:|
-| `rpc::call_slot` | **464 B** |
-| `rpc::call<int>` | 24 B |
-| `rpc::client` | 1024 B |
-| `push::hub` | 8 B（pimpl 指针） |
-| `cluster::registry` | 336 B |
-| `cluster::lease_manager` | 184 B |
+| 类型 | Release | Debug |
+|---|---|---:|
+| | MSVC 19.44 x64 `/O2 /DNDEBUG /MD` | MSVC 19.44 x64 `/Od /MDd` |
+| `rpc::call_slot` | **464 B** | **480 B** |
+| `rpc::call<int>` | 24 B | 24 B |
+| `rpc::client` | 976 B | 992 B |
+| `push::hub` | 8 B（pimpl 指针） | 8 B（pimpl 指针） |
+| `cluster::registry` | 384 B | 432 B |
+| `cluster::lease_manager` | 184 B | 200 B |
 
-因此 128 B 调用槽预算在该工具链上 **超标 3.63×**；历史 440 B 数字已过期。
-`rpc::client` 为 1024 B，而非历史的 568 B；`docs/abi.md` 的消费者探针与本构建一致。
+因此 128 B 调用槽预算在 Release 下 **超标 3.63×**、Debug 下 **3.75×**；历史 440 B 数字已过期。
+`rpc::client` 为 976 B（Release）/ 992 B（Debug），而非历史的 568 B；`docs/abi.md` 的消费者探针与本构建一致。§2.2 使用同一双列表格。
 
 恰好 64 字节的 codec。历史 `codec/binary_*_small` 用例使用 `bench_request`
 （string + vector），不是 64 字节测量。探针 `probe_codec64.cpp` 测量
@@ -399,6 +404,36 @@ G35 池容量调整后的槽池内存（`probe_g35_memory`，MSVC 19.51 x64 Rele
 恒为 464 B，差异来自 free-list 向量（8 B/槽，`reserve(capacity)`）、堆块头与
 64 KiB 提交粒度，小容量点被固定池结构摊薄。三点均落在定案采纳的 472 B/槽
 工程口径带内（465-473）。
+
+### 2.7 issue 路径热点画像（2026-11-23，WSL） <a id="s2-7"></a>
+
+用 Linux `perf` 对 WSL Release 构建采样（`gcc 13.3`、`-O3 -DNDEBUG`、
+`perf record -g -F 997`，118 631 samples）。原始报告**未随仓库保存**（原在本地 `.opencode/tmp/` 构建目录、不入库）；重建并重新采样即可复现。 `bench/bench_rpc.cpp`的 64 B `std::string` echo，走 in-process 后端。> **归因更正（2026-11-24）**：本节早期版本写 `client::start_encoded` = **45.31 %**
+> 并把它当作每次调用的成本中心。该数字来自 `perf report --children` 的**根行**，
+> 含内核态与未符号化样本，**不是用户态 per-call 份额**，且无法复现：独立重采样得
+> `start_encoded` **self 0.68 %–2.11 %**、**children 5.71 %–10.26 %**。请把下表
+> 读作 self 时间占比，并视「最大单项」结论为已被取代——重测表明
+> `pthread_mutex_lock` + `pthread_mutex_unlock` 合计约占**用户态样本 26 %**
+> （12.9 % + 13.0 %），比 `drain`（~1.2 %）与 `start_encoded`（~1.1–2.1 %）
+> 高一个数量级。确立该结论的审计记录见 `.opencode/tmp/audit-b-drain/report.md`（W11-2）。
+
+自身时间占比：
+
+| 符号 | 占比 |
+|---|---:|
+| `pthread_mutex_lock` | 11.27 % |
+| `pthread_mutex_unlock` | 9.55 % |
+| `__vdso_clock_gettime` | 4.17 % |
+| `_int_malloc` | 2.72 % |
+
+调用树：早期版本的「`client::start_encoded` 45.31 %」根行数字已由上文更正取代；按用户态 self 口径，其子项为 `issue` ~1.2 %、`operator new`/`malloc` ~2 %、`call<Resp>::get()` ~0.9–1.7 %、`buffer::append`、`retry_budget::on_request`、`resilience::steady_now` 均远低于 1 %。in-process drain 贡献约 1.1–1.8 %（含一部分 `mutex_lock`）。锁占比分散在 drain / issue / recursive_mutex（连接锁）/ retry_budget，**无单一临界区主导**；但采样父链无法把主要部分归属到具体连接锁（W5）。
+
+`rpc::client` 的 trace registry 未进入前列，因此「改 shared_mutex」这一早期
+候选被实测否决。
+
+**复现性警示**：同一基准两次独立运行吞吐相差约 7 %（depth 64：1.1335 s vs
+1.0582 s）。效应低于该带宽的改动不能凭单对运行采纳；任何优化结论前先按 §4
+的多轮中位数口径复测。
 
 ## 3. 预算与目标 <a id="s3"></a>
 
@@ -501,5 +536,5 @@ codec 达标，反射式小对象路径未证明。
 64 字节字符串 codec 达标（4.34/4.88 ns）；韧性流水线（211.49 ns）与跨分片交接
 （80.87 ns/消息）未达标；空闲连接内存为预算的 34×。实测数值、被否决的实验与剩余
 差距记录于 §2 与 §3；随仓库发布的微基准日志为
-`docs/benchmarks/2026-10-19-core-x64-msvc-release.txt`（历史），2026-11-07 原始日志在
-`.opencode/tmp/bench5/raw/`。
+`docs/benchmarks/2026-10-19-core-x64-msvc-release.txt`（历史）。2026-11-07 原始日志**未随仓库保存**
+（原在 `.opencode/tmp/bench5/raw/`，本地构建目录、不入库），按 §2.6 命令重建即可复现。

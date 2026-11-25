@@ -71,6 +71,8 @@ CRPC 把通常属于两个产品的两种能力放在同一个框架里：
 
 ## 构建
 
+两个依赖以 git submodule 形式随仓库自带（`third_party/`），普通 clone 无需额外设置：CMake 会自动选用树内副本。仅当依赖位于别处时才需要设置 `CRPC_RTTI_DIR`/`CRPC_COROCC_DIR`。若 `third_party/rtti` 为空，先执行一次 `git submodule update --init --recursive`。
+
 ```powershell
 # Windows
 $env:CRPC_RTTI_DIR   = 'F:\RTTI'

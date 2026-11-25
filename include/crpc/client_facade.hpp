@@ -1824,6 +1824,44 @@ public:
     // Closes every pooled connection and cancels in-flight calls.
     void close() noexcept;
 
+    // --- request-side flush batching ----------------------------------------
+    //
+    // The facade's `issue()` stages a REQUEST on one pooled connection with
+    // `start_call(..., false)` and then flushes it immediately (one push per
+    // call). On the synchronous in-process path that push drains the peer
+    // recursively, so a group of pipelined calls pays one such round trip per
+    // call. A flush batch defers those flushes to the outermost close, so a
+    // group costs one round trip.
+    //
+    // HARD CONSTRAINT -- a call issued inside a batch must not be waited for
+    // until the batch is closed: the response is produced by the deferred
+    // flush, so `response::get()` inside the batch parks until the deadline.
+    // Issue the group, close the scope, then wait.
+    //
+    // The batch is forwarded to every healthy pooled connection at open time,
+    // so calls spread over several connections are batched per connection. Only
+    // the outermost close flushes; nesting is counted. `close()` while a batch
+    // is open leaves it open (the destructor closes it), so a client that dies
+    // mid-batch still flushes its staged bytes when each connection drains.
+
+    // RAII holder of one facade-wide flush batch.
+    class CRPC_API flush_batch_scope {
+    public:
+        explicit flush_batch_scope(client& owner) noexcept;
+        ~flush_batch_scope();
+        flush_batch_scope(const flush_batch_scope&) = delete;
+        flush_batch_scope& operator=(const flush_batch_scope&) = delete;
+
+        // Ends the batch now; idempotent.
+        void close() noexcept;
+
+    private:
+        client* owner_ = nullptr;
+    };
+
+    [[nodiscard]] bool begin_flush_batch() noexcept;
+    void end_flush_batch() noexcept;
+
     // Installs (or removes) connection-level flow control. It is applied to
     // every pooled connection immediately and to every connection this client
     // opens later, so it is a live configuration, not a build-time one. Passing
@@ -2093,6 +2131,10 @@ private:
     std::vector<endpoint_config> endpoints_;
     std::shared_ptr<impl> impl_;
     std::atomic<bool> closed_{false};
+    // Depth of the open facade-wide flush batch (0 = none). Guarded by the
+    // connection-pool mutexes below; only the outermost close flushes. See the
+    // `flush_batch_scope` contract above for the wait-after-close constraint.
+    int flush_batch_depth_ = 0;
     std::atomic<std::uint64_t> seq_{0};
     std::array<std::byte, 16> client_id_{};
     // Per-lane sequence counters for `lane(lane_id)` callers (requirement 11).

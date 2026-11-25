@@ -530,9 +530,9 @@ private:
     // Shared entry point of both write paths: the context-based overload used
     // by every caller and the lease-attributed one used by lease_manager. The
     // lease id is a separate argument because write_context must not grow a
-    // field (its layout is part of the documented ABI). NEXT MAJOR: write_context
-    // gains a trailing u64 writer_epoch (G19 step1), 96->104 (Debug) /
-    // 80->88 (Release); this is the last trailing field it may add.
+    // field (its layout is part of the documented ABI). `raft_index` is the last
+    // member of write_context and must stay the last: 112 bytes on x64 Debug,
+    // 96 on Release. No further trailing field may be added.
     [[nodiscard]] result<write_result> register_with(service_instance instance,
                                                      const write_context& context,
                                                      u64 lease_id);

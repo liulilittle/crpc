@@ -49,8 +49,13 @@ targets:
 - **RTTI** — reflection and serialization (`include/rtti/reflect.hpp`).
 - **corocc** — stackful coroutines (`include/corocc/coro.h`).
 
+Both dependencies ship as git submodules under `third_party/` (`rtti`, `corocc`),
+so a normal clone already has them and the configure step picks the in-tree copy
+up automatically; **no `CRPC_RTTI_DIR` / `CRPC_COROCC_DIR` setting is needed
+unless you want to point at a checkout somewhere else**. Run
+`git submodule update --init --recursive` once if the directories are empty.
 Point CMake at their checkout roots with cache variables or environment
-variables:
+variables only in that case:
 
 ```powershell
 $env:CRPC_RTTI_DIR   = 'F:\RTTI'
@@ -64,12 +69,15 @@ export CRPC_COROCC_DIR=/path/to/corocc
 ./scripts/build.sh --config Debug --arch x64
 ```
 
-The variables are read at configure time only when the cache value is empty. The
-scripts also forward an existing environment value explicitly as
-`-DCRPC_RTTI_DIR=...` / `-DCRPC_COROCC_DIR=...`; when `CRPC_RTTI_DIR` is absent
-they print a warning and stop before configuring, because this repository always
-builds the test suite and the tests that use the reflection macros cannot be
-compiled without it. Each root is
+The variables are read at configure time only when the cache value is empty, and
+an explicit cache variable or environment variable always wins over the in-tree
+submodule ([CMakeLists.txt](../CMakeLists.txt):37-51). The scripts also forward an
+existing environment value explicitly as `-DCRPC_RTTI_DIR=...` /
+`-DCRPC_COROCC_DIR=...`. When neither the variable nor `third_party/<dep>` is
+present, the scripts print an error naming both remedies and stop before
+configuring; when only the variable is absent they log "using the third_party
+submodule" and continue, because this repository always builds the test suite
+and the tests that use the reflection macros cannot be compiled without it. Each root is
 validated (`include/rtti/reflect.hpp`, `include/corocc/coro.h`) and added with
 `add_subdirectory(... EXCLUDE_FROM_ALL)` under the build tree's `_deps`
 directory. RTTI's own test entries are excluded by name from CTest because they
@@ -124,8 +132,8 @@ HTTPS is therefore verified for this configuration.
 
 **Exceptions.** Headers build without them; the library does not.
 
-- *Prebuilt library, `CRPC_HAVE_RTTI=0`:* all 52 public headers compile with `-fno-exceptions` and with MSVC `/EHs-c-`. The library itself must be the default exception-enabled build; only the consumer switches exceptions off.
-- *Rebuilding the library without exceptions is not supported:* 13 of the 46 `src/` TUs contain a `try`/`catch` statement (e.g. `src/observability/log.cpp` catch `:270` / try `:268`, `src/rpc/dispatcher.cpp` catch `:368` / try `:366`, `src/c_api.cpp` catch `:291` / try `:248`; MSVC reports the `try` line). Failure counts differ per target: Linux GCC 11 of 46, MinGW GCC 12, MSVC 13. The accounting: `src/io/iocp_backend.cpp` is an empty TU only on **non-Windows** GCC; MinGW GCC compiles it and fails on its `try`/`catch` at `:1257`, so MinGW GCC fails on 12 of 46. Relative to Linux GCC, MSVC adds `src/http2/connection.cpp`, which has no `try`/`catch` of its own but trips C4530 inside MSVC's `<vector>(1224)` and fails under `/WX`, and drops `src/io/tls_openssl.cpp`, whose `catch` is preprocessed out without OpenSSL: 11 + 1 + 1 = 13. CMake has no switch that removes exception handling.
+- *Prebuilt library, `CRPC_HAVE_RTTI=0`:* all public headers (251 at the time of writing) compile with `-fno-exceptions` and with MSVC `/EHs-c-`. The library itself must be the default exception-enabled build; only the consumer switches exceptions off.
+- *Rebuilding the library without exceptions is not supported:* 13 of the 205 `src/` TUs contain a `try`/`catch` statement (e.g. `src/observability/log.cpp` catch `:270` / try `:268`, `src/rpc/dispatcher.cpp` catch `:368` / try `:366`, `src/c_api.cpp` catch `:291` / try `:248`; MSVC reports the `try` line). Failure counts differ per target: Linux GCC 11 of 203, MinGW GCC 12, MSVC 13. The accounting: `src/io/iocp_backend.cpp` is an empty TU only on **non-Windows** GCC; MinGW GCC compiles it and fails on its `try`/`catch` at `:1257`, so MinGW GCC fails on 12 of 203. Relative to Linux GCC, MSVC adds `src/http2/connection.cpp`, which has no `try`/`catch` of its own but trips C4530 inside MSVC's `<vector>(1224)` and fails under `/WX`, and drops `src/io/tls_openssl.cpp`, whose `catch` is preprocessed out without OpenSSL: 11 + 1 + 1 = 13. CMake has no switch that removes exception handling.
 - *`CRPC_RTTI_DIR` + `-fno-exceptions`:* fails at the header stage, before any `src/` file: MSVC reports C4530 (C2220 under `/WX`) at the `try` on `rtti/convert.hpp:2597`, GCC reports "exception handling disabled" at the `catch` on `:2599`.
 
 Throw semantics per boundary: [architecture §15](architecture.md#s15). These flags decide what builds, not how a throw is recovered.
@@ -145,17 +153,17 @@ Two consistency requirements, neither of which a build error can enforce for you
 `CRPC_HAVE_RTTI` means "the rtti reflection library is available", not compiler RTTI; the two are orthogonal. With no reflection checkout it is `0`: text/schema codecs are not registered, MVC field-attribute macros are undefined, and MVC binding returns `failed_precondition` (HTTP 409) "binding requires the RTTI dependency" (`mvc/binding.hpp:533`).
 
 ```bat
-rem MSVC: 52 headers, no exceptions, no compiler RTTI, warnings are errors.
+rem MSVC: 251 public headers, no exceptions, no compiler RTTI, warnings are errors.
 for /r include %f in (*.hpp *.h) do @cl /nologo /std:c++17 /EHs-c- /GR- /W4 /WX /TP /Zs /I include %f
 ```
 
 ```sh
-# GCC: 52 headers, no exceptions, warnings are errors.
+# GCC: 251 public headers, no exceptions, warnings are errors.
 find include -name '*.hpp' -o -name '*.h' | while read -r f; do
   g++ -std=c++17 -fsyntax-only -Wall -Wextra -Wpedantic -Werror \
       -fno-exceptions -I include "$f" || echo "FAIL $f"
 done
-# Rebuilding the library without exceptions must fail (11 of 46 TUs on GCC):
+# Rebuilding the library without exceptions must fail (11 of 205 TUs on GCC):
 g++ -std=c++17 -I include -fno-exceptions -c src/observability/log.cpp -o /tmp/log.o
 ```
 
@@ -300,13 +308,40 @@ even if the process exited zero.
 
 The intended merge matrix is ASan+LSan (frame parsing, buffers, slot recycling,
 close races), UBSan (`-fno-sanitize-recover=all` on Linux), and TSan (multi-shard
-concurrency, Linux Clang `-O1 -g`). The current code has no shard, so TSan
-coverage is limited to the implemented thread-safe primitives; this is a
-coverage gap, not a passing claim. This matrix is a Linux/GCC/Clang workflow.
-MSVC implements only `address`; `ubsan`/`tsan` are future releases. The
-Windows scripts uniformly reject sanitizer builds, so Windows has no
-sanitizer coverage and that coverage is provided by the Linux CI three-gate
-job. Use the POSIX script (`test.sh --sanitizer all`) for the sanitizer gate.
+concurrency, Linux Clang `-O1 -g`). Sharding itself is implemented: a shard is one
+`crpc::runtime` instance with its own thread (`include/crpc/runtime.hpp`), and the
+automatic count policy is `server::builder::shards_auto()` /
+`rpc::default_shard_count()`, which maps `n` physical cores to
+`clamp(n - 1, 1, 32)` shards; it is opt-in and the default remains 1. TSan's
+coverage boundary is therefore decided by how each backend holds its threads, not
+by the absence of a shard: this is a coverage gap only for the per-shard I/O
+ownership the design still describes as unimplemented, not a missing feature. This
+matrix is a Linux/GCC/Clang workflow. MSVC implements only `address`;
+`ubsan`/`tsan` are future releases. The Windows scripts uniformly reject sanitizer
+builds, so Windows has no sanitizer coverage and that coverage is provided by the
+Linux CI three-gate job. Use the POSIX script (`test.sh --sanitizer all`) for the
+sanitizer gate.
+
+### 7.1 Recorded full ASan+LSan run (2026-11-24) <a id="s7-1"></a>
+
+The whole test suite, not a sample, was built and run under
+`CRPC_SANITIZER=address` with leak detection on:
+
+| Item | Result |
+|---|---|
+| Toolchain | GCC 13.3, `-O1 -g -fno-omit-frame-pointer`, Ubuntu 24.04 (WSL2) |
+| Build | 416 targets, 0 failed |
+| Run | `ASAN_OPTIONS=detect_leaks=1`, one process per suite, 255 suites |
+| AddressSanitizer reports | 0 |
+| LeakSanitizer reports | 0 |
+
+A run is counted bad if the process exits non-zero **or** its output contains
+`ERROR: AddressSanitizer` / `LeakSanitizer`. The procedure is scripted in
+`.opencode/tmp/asan-build-all2.sh` (build) and `.opencode/tmp/asan-ctest-all.sh`
+(run); the machine summary it writes is `.opencode/tmp/asan_ctest_summary.txt`.
+This is the evidence behind the "no memory leak" claim for the current tree; it
+is a point-in-time result for the toolchain above and must be re-run after a
+change that touches ownership or teardown.
 
 ## 8. Unattended Windows tests <a id="s8"></a>
 

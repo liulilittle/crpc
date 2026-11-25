@@ -29,6 +29,7 @@ server push over one connection, one frame format and one coroutine model.
 | Release notes | [docs/CHANGELOG.md](docs/CHANGELOG.md) | [发布说明](docs/CHANGELOG.zh-CN.md) |
 | Distributed testing and benchmarks | [docs/distributed-testing.md](docs/distributed-testing.md) | [分布式测试与基准](docs/distributed-testing.zh-CN.md) |
 | Redis client | [docs/redis-client.md](docs/redis-client.md) | [Redis 客户端](docs/redis-client.zh-CN.md) |
+| Push streams | [docs/stream.md](docs/stream.md) | [推送流](docs/stream.zh-CN.md) |
 
 ## What this is
 
@@ -98,6 +99,12 @@ These are not aspirations; they are enforced by the test suite and the build.
 
 Both scripts are the same ones CI uses; they are idempotent, write UTF-8 logs,
 and exit non-zero on any failure. Warnings are errors.
+
+Both dependencies ship as git submodules under `third_party/`, so a normal clone
+builds with no extra settings: CMake picks the in-tree copy up automatically.
+Set `CRPC_RTTI_DIR` / `CRPC_COROCC_DIR` only to point at a checkout somewhere
+else. If `third_party/rtti` is empty, run
+`git submodule update --init --recursive` once.
 
 Point the build at the dependency checkouts with the environment variables the
 CMake configure step reads:

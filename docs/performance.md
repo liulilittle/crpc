@@ -17,6 +17,7 @@ absent rather than estimated.
 | [2](#s2) | Recorded evidence |
 | [2.5](#s2-5) | Compression, RPC matrix and Redis benchmarks (2026-10-26, historical) |
 | [2.6](#s2-6) | Re-measured baseline (2026-11-07) |
+| [2.7](#s2-7) | Hot-path profile of the issue path (2026-11-23, WSL) |
 | [3](#s3) | Budgets and targets |
 | [4](#s4) | Benchmark plan |
 | [5](#s5) | Anti-patterns the design rejects |
@@ -69,17 +70,18 @@ baseline is §2.6 (2026-11-07).
    versus batching 64. This is an upper bound on the kernel path, not a CRPC
    measurement.
 
-2. **Object-layout probe**, compiled for this document with MSVC 2022 x64,
-   `cl /nologo /std:c++17 /EHsc /I include`:
+2. **Object-layout probe**, compiled for this document with MSVC 19.44 x64
+   (`cl /nologo /std:c++17 /EHsc /I include`; the authoritative table is §2.6,
+   which carries both configurations):
 
-   | Type | `sizeof` |
-   |---|---|
-   | `rpc::call_slot` | 440 bytes |
-   | `rpc::call<int>` | 24 bytes |
-   | `rpc::client` | 568 bytes |
-   | `push::hub` | 8 bytes (pimpl pointer) |
-   | `cluster::registry` | 336 bytes |
-   | `cluster::lease_manager` | 184 bytes |
+   | Type | Release `sizeof` | Debug `sizeof` |
+   |---|---|---|
+   | `rpc::call_slot` | 464 B | 480 B |
+   | `rpc::call<int>` | 24 B | 24 B |
+   | `rpc::client` | 976 B | 992 B |
+   | `push::hub` | 8 B (pimpl pointer) | 8 B (pimpl pointer) |
+   | `cluster::registry` | 384 B | 432 B |
+   | `cluster::lease_manager` | 184 B | 200 B |
 
    Layout, not speed. It shows that the design's 128-byte call-slot budget is
    not met by the current slot (`std::mutex`, `condition_variable`, buffer,
@@ -331,6 +333,11 @@ failures. See [distributed-testing.md §3](distributed-testing.md#s3).
 
 ### 2.6 Re-measured baseline (2026-11-07) <a id="s2-6"></a>
 
+Measurement environment for this section: MSVC 19.51 x64 Release
+(`/O2 /Ob2 /GL /DNDEBUG /MD`, `/W4 /WX`), AMD Ryzen 9 7945HX, Windows loopback.
+The object-layout probe was later re-run on MSVC 19.44 x64 in two configurations
+(Release `/O2 /DNDEBUG /MD` vs Debug `/Od /MDd`) and the table below carries both.
+
 Everything below was measured on the current tree (HEAD `5a4abaf` plus the
 uncommitted phase-5 modules) with a fresh build root, not copied from the
 historical tables. Build command:
@@ -339,7 +346,9 @@ Toolchain: MSVC 19.51 x64 Release (`/O2 /Ob2 /GL /DNDEBUG /MD`, `/W4 /WX`);
 machine: AMD Ryzen 9 7945HX, 16 cores / 32 threads, Windows loopback;
 sanitizers off. Each target was run in three independent processes (each
 process also takes its own 7/5-run median); the table reports the median of the
-three. Raw output is in `.opencode/tmp/bench5/raw/`.
+three. The raw logs of this run are **not kept in the repository** (they lived in
+a local `.opencode/tmp/` build directory, which is not checked in); rebuild with
+the command above to reproduce them.
 
 **Contention caveat.** Other workloads ran on this machine during the window:
 `Win32_Processor.LoadPercentage` moved between 54 % and 90 %. The numbers are
@@ -370,21 +379,24 @@ resilience run are kept as the stability reference.
 | IOCP throughput depth 1 / 16 | 0.008 / 0.022 M RPC/s |
 | IOCP p99 depth 16 | 209.30 µs |
 
-Compile-time layout probe (`probe_sizes.cpp`, same flags; `sizeof` is evaluated
-by the compiler from the public headers):
+Compile-time layout probe (`probe_sizes.cpp`; `sizeof` is evaluated by the
+compiler from the public headers). Two configurations are stated, because every
+one of these widths except `push::hub` depends on the iterator-debug level:
 
-| Type | `sizeof` |
-|---|---:|
-| `rpc::call_slot` | **464 B** |
-| `rpc::call<int>` | 24 B |
-| `rpc::client` | 1024 B |
-| `push::hub` | 8 B (pimpl pointer) |
-| `cluster::registry` | 336 B |
-| `cluster::lease_manager` | 184 B |
+| Type | Release | Debug |
+|---|---|---:|
+| | MSVC 19.44 x64 `/O2 /DNDEBUG /MD` | MSVC 19.44 x64 `/Od /MDd` |
+| `rpc::call_slot` | **464 B** | **480 B** |
+| `rpc::call<int>` | 24 B | 24 B |
+| `rpc::client` | 976 B | 992 B |
+| `push::hub` | 8 B (pimpl pointer) | 8 B (pimpl pointer) |
+| `cluster::registry` | 384 B | 432 B |
+| `cluster::lease_manager` | 184 B | 200 B |
 
-The 128-byte call-slot budget is therefore missed by **3.63x** on this
-toolchain; the historical 440 B figure is stale. `rpc::client` is 1024 B, not
-the historical 568 B; `docs/abi.md`'s consumer probe agrees with this build.
+The 128-byte call-slot budget is therefore missed by **3.63x** in Release and
+**3.75x** in Debug; the historical 440 B figure is stale. `rpc::client` is 976 B
+Release / 992 B Debug, not the historical 568 B; `docs/abi.md`'s consumer probe
+agrees with this build. The same two-column form is used in §2.2.
 
 Codec at exactly 64 bytes. The historical `codec/binary_*_small` cases use a
 `bench_request` (string + vector), so they are not a 64-byte measurement. The
@@ -457,6 +469,57 @@ spread is the free-list vector (8 B per slot, `reserve(capacity)`), heap
 block headers and 64 KiB commit granularity, with small capacities diluted
 by the fixed pool structure. All three points fall in the 465-473 B/slot
 band the verdict adopted as the 472 B/slot engineering figure.
+
+### 2.7 Hot-path profile of the issue path (2026-11-23, WSL) <a id="s2-7"></a>
+
+Profiled with Linux `perf` against a WSL Release build (`gcc 13.3`,
+`-O3 -DNDEBUG`, `perf record -g -F 997`, 118 631 samples). The raw reports are
+**not kept in the repository** (they lived in a local `.opencode/tmp/` build
+directory, which is not checked in); rebuild and re-profile to reproduce them.
+The benchmark is `bench/bench_rpc.cpp`, 64 B `std::string` echo over the
+in-process backend.
+
+> **Attribution correction (2026-11-24).** An earlier revision of this section
+> reported `client::start_encoded` at **45.31 %** and presented it as the
+> per-call cost centre. That figure came from `perf report --children` **root
+> rows**, which include kernel-space and unsymbolised samples; it is **not** a
+> user-space per-call share and could not be reproduced: independent re-sampling
+> gives `start_encoded` **0.68 %–2.11 % self** and **5.71 %–10.26 % children**.
+> Read this section's table below as self-time shares, and treat the "largest
+> single user-space item" claim as superseded: re-measurement puts
+> `pthread_mutex_lock` + `pthread_mutex_unlock` at roughly **26 % of user-space
+> samples** (12.9 % + 13.0 %), an order of magnitude above `drain` (~1.2 %) and
+> `start_encoded` (~1.1–2.1 %). The audit that established this is recorded in
+> `.opencode/tmp/audit-b-drain/report.md` (W11-2).
+
+Self-time shares:
+
+| Symbol | Share |
+|---|---:|
+| `pthread_mutex_lock` | 11.27 % |
+| `pthread_mutex_unlock` | 9.55 % |
+| `__vdso_clock_gettime` | 4.17 % |
+| `_int_malloc` | 2.72 % |
+
+Caller tree: the previous revision's "`client::start_encoded` 45.31 %" root-row
+figure is superseded by the correction above; on a user-space self basis its
+children are `issue` ~1.2 %, `operator new`/`malloc` ~2 %, `call<Resp>::get()`
+~0.9–1.7 %, `buffer::append`, `retry_budget::on_request` and
+`resilience::steady_now` well under 1 % each. The in-process drain contributes
+about 1.1–1.8 % with a fraction of `mutex_lock`. The mutex shares are spread
+across `drain`, `issue`, `recursive_mutex` (the connection lock) and
+`retry_budget`; **no single critical section dominates**, and which connection
+lock accounts for the bulk could not be attributed from the sampled parent
+chains (W5).
+
+`rpc::client`'s trace registry does **not** appear in the top symbols, so a
+`shared_mutex` rewrite of it (an earlier candidate) was measured as unjustified
+and dropped.
+
+**Reproducibility caveat.** Two independent runs of the same benchmark differ by
+about 7 % on throughput (depth 64: 1.1335 s vs 1.0582 s). A change whose effect
+is below that band cannot be accepted from a single pair of runs; §4's
+median-of-runs protocol applies before any optimisation claim.
 
 ## 3. Budgets and targets <a id="s3"></a>
 
@@ -580,5 +643,7 @@ p99 target is met at 35.70 µs on MSVC. The 128-byte call-slot budget remains
 (80.87 ns/message) do not, and idle-connection memory is 34x its budget. The
 measured figures, the rejected experiments and the remaining gaps are recorded
 in §2 and §3; the shipped microbenchmark log is
-`docs/benchmarks/2026-10-19-core-x64-msvc-release.txt` (historical), and the
-2026-11-07 raw logs are under `.opencode/tmp/bench5/raw/`.
+`docs/benchmarks/2026-10-19-core-x64-msvc-release.txt` (historical). The 2026-11-07
+raw logs are **not kept in the repository** — they lived under
+`.opencode/tmp/bench5/raw/`, which is a local build directory that is not checked
+in; rebuild with the §2.6 command to reproduce them.

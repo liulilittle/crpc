@@ -140,7 +140,7 @@ include/crpc/
   resilience/pipeline.hpp   fixed six-stage pipeline
   observe/trace.hpp         trace_context, traceparent
   observe/log.hpp           SPSC logger
-  observe/metrics.hpp       counters and histograms
+  observability/metrics.hpp  counters and histograms
 src/
   transport/epoll_backend.cpp
   transport/iocp_backend.cpp
@@ -842,7 +842,7 @@ TCP already provides ordered, reliable byte delivery within a connection. CRPC d
 | Call success | `RESPONSE` frame is the application-level acknowledgment |
 | Call retry | New attempt, new `stream_id`, same idempotency key; server dedup table returns the cached result |
 | Reliable push | `PUSH` plus `PUSH_ACK`; server replay buffer of 256 entries per subscription; client dedups by `push_seq` |
-| Unreliable message | No ACK, no retry, drop with counter `crpc_unreliable_dropped_total{reason}` |
+| Unreliable message | No ACK, no retry, drop and count it through `obs::metrics` (`rpc.client.errors` / `rpc.server.errors`, or a dedicated id once label plumbing exists; the design name was `crpc_unreliable_dropped_total{reason}`) |
 
 Idempotency key (A §28.3):
 ```
@@ -1567,7 +1567,7 @@ Trace context is 16-byte `trace_id`, 8-byte `span_id`, 8-byte `parent_span_id`, 
 ### 16.3 Logging
 Hot path: stack formatting plus a per-shard SPSC ring of 8192 entries; no `malloc`, no lock, no syscall, no `std::string`. Format is `{}` style. Level filtering is compile-time (`CRPC_LOG_MAX_LEVEL`) plus a runtime atomic. A single background thread batches entries to `writev`/`WriteFile`, rotates by size or time, and writes UTF-8. Queue overflow drops and increments `crpc_log_dropped_total`. Structured fields include trace id, span id, service, method. Fields whose names contain `token`, `secret`, `password`, or `key` are refused by default. Target cost is at most 150 ns per enabled entry.
 ### 16.4 Metrics
-Counters: `crpc_calls_total{service,method,code}`, `crpc_call_duration_ns` histogram, `crpc_unreliable_dropped_total{reason}`, `crpc_log_dropped_total`, `crpc_retry_attempts_total`, `crpc_breaker_state{key}`, `crpc_breaker_open_total`, `crpc_rate_limited_total`, `crpc_bulkhead_rejected_total`, `crpc_registry_watch_total`, `crpc_push_dropped_total{policy}`. Histograms use fixed buckets and no allocation.
+Counters: `rpc.client.calls`, `rpc.client.errors`, `rpc.client.inflight` (gauge), `rpc.client.queue_depth` (histogram), `rpc.server.calls`, `rpc.server.errors`, `rpc.server.inflight` (gauge), `rpc.server.queue_depth` (histogram). These eight are the closed `obs::metric_id` enum and its exported names, as implemented in `include/crpc/observability/metrics.hpp:41-48` and `src/observability/metrics.cpp:28-37`; adding an id means extending both. The design's original names (`crpc_calls_total{service,method,code}`, `crpc_call_duration_ns`, `crpc_unreliable_dropped_total{reason}`, `crpc_log_dropped_total`, `crpc_retry_attempts_total`, `crpc_breaker_state{key}`, `crpc_breaker_open_total`, `crpc_rate_limited_total`, `crpc_bulkhead_rejected_total`, `crpc_registry_watch_total`, `crpc_push_dropped_total{policy}`) are **not implemented**; they remain the target taxonomy for a per-service/per-method/per-reason extension, which today would need a new metric id plus label plumbing. Histograms use fixed buckets and no allocation.
 ## 17. Memory and performance budgets <a id="s17"></a>
 ### 17.1 Memory
 | Item | Budget | Composition |
