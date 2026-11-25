@@ -145,6 +145,23 @@ struct codec_view {
 [[nodiscard]] CRPC_API result<codec_view> open(std::uint32_t code_page);
 [[nodiscard]] CRPC_API result<codec_view> open(std::string_view name);
 
+// --- conversion ---------------------------------------------------------------
+//
+// `codec_to_utf8` decodes a byte range from a code page into UTF-8;
+// `utf8_to_codec` encodes UTF-8 into that code page. Both are strict: a byte
+// sequence with no mapping (decode) or a code point with no form (encode) is an
+// error naming the offending byte offset, never a silently dropped byte and
+// never '?'. T3 stateful pages keep the decoder state across calls; every other
+// page is stateless.
+//
+// Strictness means encode -> decode reproduces the input byte for byte for any
+// byte range this page can represent, and decode(encode(x)) == x for any UTF-8
+// text whose every code point has a form on this page.
+[[nodiscard]] CRPC_API result<std::string>
+codec_to_utf8(const codec_view& view, crpc::span<const std::byte> data);
+[[nodiscard]] CRPC_API result<std::vector<std::byte>>
+utf8_to_codec(const codec_view& view, std::string_view utf8_text);
+
 } // namespace text
 } // namespace crpc
 

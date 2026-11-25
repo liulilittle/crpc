@@ -1449,7 +1449,7 @@ CRPC_TEST(charset_t3_pages_registered_by_name) {
         const auto cs = crpc::text::find_charset(p.name);
         CRPC_CHECK(cs != nullptr);
         if (cs != nullptr) {
-            CRPC_CHECK_EQ(p.code_page, static_cast<std::uint32_t>(cs->id));
+            CRPC_CHECK_EQ(p.code_page, static_cast<std::uint32_t>(static_cast<std::uint32_t>(cs->id)));
         }
     }
     CRPC_CHECK(crpc::text::find_charset("no-such-charset") == nullptr);
@@ -1468,9 +1468,11 @@ CRPC_TEST(charset_t3_open_returns_codec_view_not_failed_precondition) {
             CRPC_CHECK(view.value().cs != nullptr);
         }
     }
-    const auto utf8 = crpc::text::open(28591u); // ISO-8859-1, not T3
-    CRPC_CHECK(!utf8.ok());
-    CRPC_CHECK_EQ(crpc::rpc_code::failed_precondition, utf8.code());
+    const auto utf8 = crpc::text::open(28591u); // ISO-8859-1, now convertible T1
+    CRPC_CHECK(utf8.ok());
+    if (utf8.ok()) {
+        CRPC_CHECK(utf8.value().cs != nullptr);
+    }
     const auto not_found = crpc::text::open(99999u);
     CRPC_CHECK(!not_found.ok());
     CRPC_CHECK_EQ(crpc::rpc_code::not_found, not_found.code());
@@ -1507,6 +1509,184 @@ CRPC_TEST(charset_949_open_returns_failed_precondition) {
     const auto by_name = crpc::text::open("windows-949");
     CRPC_CHECK(!by_name.ok());
     CRPC_CHECK_EQ(crpc::rpc_code::failed_precondition, by_name.code());
+}
+
+// --- T1 single-byte round trips ---------------------------------------------
+
+CRPC_TEST(charset_windows1252_to_utf8_and_back) {
+    // Windows-1252 byte sequence: "A" + € (0x80) + © (0xA9).
+    const std::uint8_t in[] = {'A', 0x80, 0xA9};
+    const auto cs = crpc::text::find_charset(1252u);
+    CRPC_CHECK(cs != nullptr);
+    if (!cs) return;
+    const auto view = crpc::text::open(static_cast<std::uint32_t>(cs->id));
+    CRPC_CHECK(view.ok());
+    if (!view.ok()) return;
+    const auto utf8 = crpc::text::codec_to_utf8(view.value(),
+                                                crpc::span<const std::byte>(
+                                                    reinterpret_cast<const std::byte*>(in),
+                                                    sizeof(in)));
+    CRPC_CHECK(utf8.ok());
+    if (!utf8.ok()) return;
+    CRPC_CHECK_EQ(std::string("A\xE2\x82\xAC\xC2\xA9"), utf8.value());
+    const auto back = crpc::text::utf8_to_codec(view.value(), utf8.value());
+    CRPC_CHECK(back.ok());
+    if (!back.ok()) return;
+    CRPC_CHECK_EQ(std::string(reinterpret_cast<const char*>(back.value().data()),
+                              back.value().size()),
+                  std::string(reinterpret_cast<const char*>(in), sizeof(in)));
+}
+
+CRPC_TEST(charset_iso8859_1_to_utf8_and_back) {
+    // ISO-8859-1: 0xE9 = U+00E9 (é), 0xF1 = U+00F1 (ñ).
+    const std::uint8_t in[] = {0xE9, 0xF1};
+    const auto cs = crpc::text::find_charset(28591u);
+    CRPC_CHECK(cs != nullptr);
+    if (!cs) return;
+    const auto view = crpc::text::open(static_cast<std::uint32_t>(cs->id));
+    CRPC_CHECK(view.ok());
+    if (!view.ok()) return;
+    const auto utf8 = crpc::text::codec_to_utf8(view.value(),
+                                                crpc::span<const std::byte>(
+                                                    reinterpret_cast<const std::byte*>(in),
+                                                    sizeof(in)));
+    CRPC_CHECK(utf8.ok());
+    if (!utf8.ok()) return;
+    CRPC_CHECK_EQ(std::string("\xC3\xA9\xC3\xB1"), utf8.value());
+    const auto back = crpc::text::utf8_to_codec(view.value(), utf8.value());
+    CRPC_CHECK(back.ok());
+    if (!back.ok()) return;
+    CRPC_CHECK_EQ(std::string(reinterpret_cast<const char*>(back.value().data()),
+                              back.value().size()),
+                  std::string(reinterpret_cast<const char*>(in), sizeof(in)));
+}
+
+// --- T2 double-byte CJK round trips -----------------------------------------
+
+CRPC_TEST(charset_gb2312_to_utf8_and_back) {
+    // GB2312 lead/trail pair -> UTF-8 -> back must reproduce the input exactly.
+    const std::uint8_t in[] = {0xD2, 0xBB};
+    const auto cs = crpc::text::find_charset(936u);
+    CRPC_CHECK(cs != nullptr);
+    if (!cs) return;
+    const auto view = crpc::text::open(static_cast<std::uint32_t>(cs->id));
+    CRPC_CHECK(view.ok());
+    if (!view.ok()) return;
+    const auto utf8 = crpc::text::codec_to_utf8(view.value(),
+                                                crpc::span<const std::byte>(
+                                                    reinterpret_cast<const std::byte*>(in),
+                                                    sizeof(in)));
+    CRPC_CHECK(utf8.ok());
+    if (!utf8.ok()) return;
+    const auto back = crpc::text::utf8_to_codec(view.value(), utf8.value());
+    CRPC_CHECK(back.ok());
+    if (!back.ok()) return;
+    CRPC_CHECK_EQ(std::string(reinterpret_cast<const char*>(back.value().data()),
+                              back.value().size()),
+                  std::string(reinterpret_cast<const char*>(in), sizeof(in)));
+}
+
+CRPC_TEST(charset_big5_to_utf8_and_back) {
+    // Big5 lead/trail pair -> UTF-8 -> back must reproduce the input exactly.
+    const std::uint8_t in[] = {0xA4, 0x40};
+    const auto cs = crpc::text::find_charset(950u);
+    CRPC_CHECK(cs != nullptr);
+    if (!cs) return;
+    const auto view = crpc::text::open(static_cast<std::uint32_t>(cs->id));
+    CRPC_CHECK(view.ok());
+    if (!view.ok()) return;
+    const auto utf8 = crpc::text::codec_to_utf8(view.value(),
+                                                crpc::span<const std::byte>(
+                                                    reinterpret_cast<const std::byte*>(in),
+                                                    sizeof(in)));
+    CRPC_CHECK(utf8.ok());
+    if (!utf8.ok()) return;
+    const auto back = crpc::text::utf8_to_codec(view.value(), utf8.value());
+    CRPC_CHECK(back.ok());
+    if (!back.ok()) return;
+    CRPC_CHECK_EQ(std::string(reinterpret_cast<const char*>(back.value().data()),
+                              back.value().size()),
+                  std::string(reinterpret_cast<const char*>(in), sizeof(in)));
+}
+
+CRPC_TEST(charset_shift_jis_to_utf8_and_back) {
+    // Shift_JIS: lead 0x82 + trail 0xA0 = U+3042 (あ) = UTF-8 E3 81 82.
+    const std::uint8_t in[] = {0x82, 0xA0};
+    const auto cs = crpc::text::find_charset(932u);
+    CRPC_CHECK(cs != nullptr);
+    if (!cs) return;
+    const auto view = crpc::text::open(static_cast<std::uint32_t>(cs->id));
+    CRPC_CHECK(view.ok());
+    if (!view.ok()) return;
+    const auto utf8 = crpc::text::codec_to_utf8(view.value(),
+                                                crpc::span<const std::byte>(
+                                                    reinterpret_cast<const std::byte*>(in),
+                                                    sizeof(in)));
+    CRPC_CHECK(utf8.ok());
+    if (!utf8.ok()) return;
+    CRPC_CHECK_EQ(std::string("\xE3\x81\x82"), utf8.value());
+    const auto back = crpc::text::utf8_to_codec(view.value(), utf8.value());
+    CRPC_CHECK(back.ok());
+    if (!back.ok()) return;
+    CRPC_CHECK_EQ(std::string(reinterpret_cast<const char*>(back.value().data()),
+                              back.value().size()),
+                  std::string(reinterpret_cast<const char*>(in), sizeof(in)));
+}
+
+CRPC_TEST(charset_euc_kr_to_utf8_and_back) {
+    // EUC-KR: lead 0xB0 + trail 0xA1 = U+AC00 (가) = UTF-8 EA B0 80.
+    const std::uint8_t in[] = {0xB0, 0xA1};
+    const auto cs = crpc::text::find_charset(51949u);
+    CRPC_CHECK(cs != nullptr);
+    if (!cs) return;
+    const auto view = crpc::text::open(static_cast<std::uint32_t>(cs->id));
+    CRPC_CHECK(view.ok());
+    if (!view.ok()) return;
+    const auto utf8 = crpc::text::codec_to_utf8(view.value(),
+                                                crpc::span<const std::byte>(
+                                                    reinterpret_cast<const std::byte*>(in),
+                                                    sizeof(in)));
+    CRPC_CHECK(utf8.ok());
+    if (!utf8.ok()) return;
+    CRPC_CHECK_EQ(std::string("\xEA\xB0\x80"), utf8.value());
+    const auto back = crpc::text::utf8_to_codec(view.value(), utf8.value());
+    CRPC_CHECK(back.ok());
+    if (!back.ok()) return;
+    CRPC_CHECK_EQ(std::string(reinterpret_cast<const char*>(back.value().data()),
+                              back.value().size()),
+                  std::string(reinterpret_cast<const char*>(in), sizeof(in)));
+}
+
+// --- error paths ------------------------------------------------------------
+
+CRPC_TEST(charset_invalid_sequence_is_decode_error) {
+    // Lone lead byte with no trail: decode_error naming the lead offset.
+    const std::uint8_t in[] = {0xD2};
+    const auto cs = crpc::text::find_charset(936u);
+    CRPC_CHECK(cs != nullptr);
+    if (!cs) return;
+    const auto view = crpc::text::open(static_cast<std::uint32_t>(cs->id));
+    CRPC_CHECK(view.ok());
+    if (!view.ok()) return;
+    const auto r = crpc::text::codec_to_utf8(view.value(),
+                                             crpc::span<const std::byte>(
+                                                 reinterpret_cast<const std::byte*>(in),
+                                                 sizeof(in)));
+    CRPC_CHECK(!r.ok());
+    CRPC_CHECK_EQ(crpc::rpc_code::decode_error, r.code());
+}
+
+CRPC_TEST(charset_unmapped_code_point_is_encode_error) {
+    // U+10FFFF is encodable nowhere in T1/T2: encode_error naming its byte offset.
+    const auto cs = crpc::text::find_charset(1252u);
+    CRPC_CHECK(cs != nullptr);
+    if (!cs) return;
+    const auto view = crpc::text::open(static_cast<std::uint32_t>(cs->id));
+    CRPC_CHECK(view.ok());
+    if (!view.ok()) return;
+    const auto r = crpc::text::utf8_to_codec(view.value(), "\xF4\x8F\xBF\xBF");
+    CRPC_CHECK(!r.ok());
+    CRPC_CHECK_EQ(crpc::rpc_code::encode_error, r.code());
 }
 
 CRPC_TEST(t2s_traditional_single_character) {
@@ -1607,3 +1787,4 @@ CRPC_TEST(t2s_variants_surrogate_is_invalid_argument) {
 } // namespace
 
 CRPC_TEST_MAIN()
+
