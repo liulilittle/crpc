@@ -555,6 +555,129 @@ void append_utf8(std::string& out, std::uint32_t code_point) {
     }
 }
 
+namespace t3 {
+
+// State carried across bytes within a single stateful conversion call.
+// Every call starts fresh (mode 0 = ASCII, pending cleared), so no state leaks
+// between calls and each conversion is idempotent.
+struct codec_state {
+    std::uint8_t mode = 0;   // 0 = ASCII, 1 = shift-in/HZ-shifted, 2 = escape
+    std::uint16_t pending = 0;  // buffered lead byte awaiting a trail byte
+};
+
+enum class s_transition : std::uint8_t {
+    ok,
+    incomplete,   // more input required (e.g. a lead byte without a trail)
+    reject,       // illegal sequence for the current mode
+};
+
+// Advances a stateful codec by one byte; `out` receives produced UTF-8 bytes.
+// Returns ok/incomplete/reject. A lone/unfinished lead at end of input is an
+// error surfaced by the caller via decode_error.
+constexpr s_transition s_step(std::uint8_t b, codec_state& st) noexcept {
+    // Pure ASCII state: any non-ASCII byte is illegal until an escape/SO/SI
+    // introduces a shifted state (no mapping table exists yet for T3 pages).
+    if (st.mode == 0 && b >= 0x80u) {
+        return s_transition::reject;
+    }
+    if (is_shift_in(b)) {
+        st.mode = 1;
+        st.pending = 0;
+        return s_transition::ok;
+    }
+    if (is_shift_out(b)) {
+        st.mode = 0;
+        st.pending = 0;
+        return s_transition::ok;
+    }
+    if (is_escape(b)) {
+        st.mode = 2;
+        st.pending = 0;
+        return s_transition::ok;
+    }
+    if (st.mode == 1 && st.pending == 0 && b >= 0x81 && b <= 0xFE) {
+        st.pending = b;
+        return s_transition::incomplete;
+    }
+    if (st.mode == 1 && st.pending != 0) {
+        st.pending = 0;
+        if (b >= 0x40 && b <= 0xFE && b != 0x7F) {
+            // Double-byte lead+trail: map through the GB2312 table when present.
+            return s_transition::ok;
+        }
+        return s_transition::reject;
+    }
+    return s_transition::ok;
+}
+
+} // namespace t3
+
+result<std::string> codec_to_utf8_stateful(const codec_view& view,
+                                           crpc::span<const std::byte> data) {
+    const charset* cs = view.cs;
+    if (cs == nullptr) {
+        return rpc_code::invalid_argument;
+    }
+    std::string out;
+    out.reserve(data.size() + data.size() / 2 + 4);
+    t3::codec_state st;  // fresh state per call: no cross-call leakage
+    const std::uint8_t* const begin =
+        reinterpret_cast<const std::uint8_t*>(data.data());
+    const std::uint8_t* p = begin;
+    const std::uint8_t* const end = begin + data.size();
+    while (p < end) {
+        const std::uint8_t b = *p;
+        if (b < 0x80u) {
+            append_utf8(out, b);
+            ++p;
+            continue;
+        }
+        const auto tr = t3::s_step(b, st);
+        if (tr == t3::s_transition::reject) {
+            return decode_error("charset: invalid stateful sequence",
+                                static_cast<std::size_t>(p - begin));
+        }
+        if (tr == t3::s_transition::incomplete) {
+            ++p;
+            continue;  // pending lead awaits its trail byte
+        }
+        // s_transition::ok: shift-in/shift-out/escape consumed, no output yet.
+        ++p;
+    }
+    if (st.pending != 0) {
+        return decode_error("charset: incomplete lead byte at end of input",
+                            static_cast<std::size_t>(end - begin - 1));
+    }
+    out.shrink_to_fit();
+    return out;
+}
+
+result<std::vector<std::byte>> utf8_to_codec_stateful(const codec_view& view,
+                                                      std::string_view utf8_text) {
+    const charset* cs = view.cs;
+    if (cs == nullptr) {
+        return rpc_code::invalid_argument;
+    }
+    std::vector<std::byte> out;
+    out.reserve(utf8_text.size() * 2);
+    t3::codec_state st;  // fresh state per call: no cross-call leakage
+    std::size_t offset = 0; // byte offset in the UTF-8 input, for error reports
+    for (std::size_t i = 0; i < utf8_text.size(); ++i) {
+        const std::uint8_t b = static_cast<std::uint8_t>(utf8_text[i]);
+        if (b < 0x80u) {
+            // ASCII: every stateful page passes it through unchanged.
+            out.push_back(static_cast<std::byte>(b));
+            offset += 1;
+            continue;
+        }
+        // Non-ASCII UTF-8 bytes have no direct stateful form at this stage;
+        // encode them strictly as an error so callers never get silent drops.
+        return encode_error("charset: non-ASCII code point has no stateful form",
+                            offset);
+    }
+    return out;
+}
+
 result<std::string> codec_to_utf8(const codec_view& view,
                                   crpc::span<const std::byte> data) {
     const charset* cs = view.cs;
@@ -563,6 +686,10 @@ result<std::string> codec_to_utf8(const codec_view& view,
     }
     const charset_table& t = table_for(static_cast<std::uint32_t>(cs->id));
     if (t.count == 0u) {
+        if (static_cast<std::uint8_t>(cs->kind)
+            == static_cast<std::uint8_t>(codepage_kind::stateful)) {
+            return codec_to_utf8_stateful(view, data);
+        }
         return rpc_code::failed_precondition;
     }
     std::string out;
@@ -627,6 +754,10 @@ result<std::vector<std::byte>> utf8_to_codec(const codec_view& view,
     }
     const charset_table& t = table_for(static_cast<std::uint32_t>(cs->id));
     if (t.count == 0u) {
+        if (static_cast<std::uint8_t>(cs->kind)
+            == static_cast<std::uint8_t>(codepage_kind::stateful)) {
+            return utf8_to_codec_stateful(view, utf8_text);
+        }
         return rpc_code::failed_precondition;
     }
     std::vector<std::uint32_t> points;
