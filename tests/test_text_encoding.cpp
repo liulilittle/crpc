@@ -1804,6 +1804,498 @@ CRPC_TEST(t2s_prefix_collision_longest_wins) {
     }
 }
 
+// --- T3 real stateful conversion (ISO-2022-JP/KR/CN, HZ, UTF-7) ---------------
+
+// Opens a stateful page and decodes `bytes` to UTF-8. Returns the UTF-8
+// output on success, or an empty string on error (caller checks `.ok()`).
+std::string decode_page(std::uint32_t cp, std::string_view bytes) {
+    const auto view = crpc::text::open(cp);
+    if (!view.ok()) {
+        return {};
+    }
+    const auto r = crpc::text::codec_to_utf8(
+        view.value(), crpc::span<const std::byte>(
+                          reinterpret_cast<const std::byte*>(bytes.data()),
+                          bytes.size()));
+    return r.ok() ? r.value() : std::string();
+}
+
+crpc::rpc_code decode_page_code(std::uint32_t cp, std::string_view bytes) {
+    const auto view = crpc::text::open(cp);
+    if (!view.ok()) {
+        return view.code();
+    }
+    const auto r = crpc::text::codec_to_utf8(
+        view.value(), crpc::span<const std::byte>(
+                          reinterpret_cast<const std::byte*>(bytes.data()),
+                          bytes.size()));
+    return r.ok() ? crpc::rpc_code::ok : r.code();
+}
+
+std::vector<std::byte> encode_page(std::uint32_t cp, std::string_view utf8) {
+    const auto view = crpc::text::open(cp);
+    std::vector<std::byte> empty;
+    if (!view.ok()) {
+        return empty;
+    }
+    const auto r = crpc::text::utf8_to_codec(view.value(), utf8);
+    return r.ok() ? r.value() : empty;
+}
+
+crpc::rpc_code encode_page_code(std::uint32_t cp, std::string_view utf8) {
+    const auto view = crpc::text::open(cp);
+    if (!view.ok()) {
+        return view.code();
+    }
+    const auto r = crpc::text::utf8_to_codec(view.value(), utf8);
+    return r.ok() ? crpc::rpc_code::ok : r.code();
+}
+
+// Compares the bytes of a returned vector with a hex-string expectation.
+bool vec_equals_hex(const std::vector<std::byte>& v, std::string_view hex) {
+    if (v.size() != hex.size() / 2) {
+        return false;
+    }
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    };
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        const int hi = nibble(hex[i * 2]);
+        const int lo = nibble(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        const std::uint8_t want = static_cast<std::uint8_t>((hi << 4) | lo);
+        if (std::to_integer<std::uint8_t>(v[i]) != want) return false;
+    }
+    return true;
+}
+
+// ISO-2022-JP: decode a real ESC $ B ... ESC ( B stream to UTF-8 Japanese.
+CRPC_TEST(charset_iso2022jp_decode_real_japanese) {
+    // "A日本語B" = 'A' ESC$B 日(46 7C) 本(4B 5C) 語(38 6C) ESC(B 'B'
+    const std::string_view in(
+        "\x41\x1B\x24\x42\x46\x7C\x4B\x5C\x38\x6C\x1B\x28\x42\x42", 14);
+    const std::string utf8 = decode_page(50220u, in);
+    CRPC_CHECK_EQ(std::string("A\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E"
+                              "B", 11),
+                  utf8);
+}
+
+// ISO-2022-JP: JIS X 0208 cell 2121 (space U+3000).
+CRPC_TEST(charset_iso2022jp_decode_jis_space) {
+    const std::string_view in("\x1B\x24\x42\x21\x21\x1B\x28\x42", 8);
+    CRPC_CHECK_EQ(std::string("\xE3\x80\x80", 3), decode_page(50220u, in));
+}
+
+// ISO-2022-JP: the six JIS X 0208 cells where CJK (EUC-JP) fullwidth forms
+// differ from ISO-2022-JP's NFC forms. Each must decode to the NFC code point,
+// not the EUC-JP fullwidth one.
+CRPC_TEST(charset_iso2022jp_six_nfc_patches) {
+    struct { std::string_view in; std::string_view utf8; } kP[] = {
+        {std::string_view("\x1B\x24\x42\x21\x41\x1B\x28\x42", 8), "\xE3\x80\x9C"},  // U+301C
+        {std::string_view("\x1B\x24\x42\x21\x42\x1B\x28\x42", 8), "\xE2\x80\x96"},  // U+2016
+        {std::string_view("\x1B\x24\x42\x21\x5D\x1B\x28\x42", 8), "\xE2\x88\x92"},  // U+2212
+        {std::string_view("\x1B\x24\x42\x21\x71\x1B\x28\x42", 8), "\xC2\xA2"},      // U+00A2
+        {std::string_view("\x1B\x24\x42\x21\x72\x1B\x28\x42", 8), "\xC2\xA3"},      // U+00A3
+        {std::string_view("\x1B\x24\x42\x22\x4C\x1B\x28\x42", 8), "\xC2\xAC"},      // U+00AC
+    };
+    for (const auto& p : kP) {
+        CRPC_CHECK_EQ(std::string(p.utf8), decode_page(50220u, p.in));
+    }
+}
+
+// ISO-2022-JP: encode UTF-8 Japanese back to an ESC $ B ... ESC ( B stream.
+CRPC_TEST(charset_iso2022jp_encode_real_japanese) {
+    const auto enc = encode_page(50220u,
+                                 std::string("日本語", 9));
+    CRPC_CHECK_EQ(std::size_t(12), enc.size());
+    if (enc.size() == 12) {
+        CRPC_CHECK(vec_equals_hex(enc, "1B2442467C4B5C386C1B2842"));
+    }
+    // ASCII-only text needs no escape sequences at all.
+    const auto ascii = encode_page(50220u, "Hi there");
+    CRPC_CHECK(ascii.size() == 8u);
+}
+
+// ISO-2022-JP: the six NFC code points must encode to their JIS cells.
+CRPC_TEST(charset_iso2022jp_six_nfc_patches_encode) {
+    struct { std::string_view utf8; std::string_view bytes; } kP[] = {
+        {"\xE3\x80\x9C", "1B244221411B2842"}, // U+301C
+        {"\xE2\x80\x96", "1B244221421B2842"}, // U+2016
+        {"\xE2\x88\x92", "1B2442215D1B2842"}, // U+2212
+        {"\xC2\xA2",     "1B244221711B2842"}, // U+00A2
+        {"\xC2\xA3",     "1B244221721B2842"}, // U+00A3
+        {"\xC2\xAC",     "1B2442224C1B2842"}, // U+00AC
+    };
+    for (const auto& p : kP) {
+        const auto enc = encode_page(50220u, p.utf8);
+        CRPC_CHECK(vec_equals_hex(enc, p.bytes));
+    }
+}
+
+// ISO-2022-JP round trip on a mixed ASCII/Japanese string.
+CRPC_TEST(charset_iso2022jp_roundtrip) {
+    const std::string text("A\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E"
+                           "B\xE6\x9C\x88",
+                           14);
+    const auto enc = encode_page(50220u, text);
+    CRPC_CHECK(!enc.empty());
+    if (!enc.empty()) {
+        CRPC_CHECK_EQ(text, decode_page(
+                        50220u, std::string_view(
+                                    reinterpret_cast<const char*>(enc.data()),
+                                    enc.size())));
+    }
+}
+
+// ISO-2022-JP error paths: incomplete lead, bare multiline, half escape.
+CRPC_TEST(charset_iso2022jp_decode_errors) {
+    // A lone ESC $ B followed by one byte (incomplete JIS pair).
+    CRPC_CHECK_EQ(crpc::rpc_code::decode_error,
+                  decode_page_code(50220u, std::string_view("\x1B\x24\x42\x46", 4)));
+    // Half an escape sequence at end of input.
+    CRPC_CHECK_EQ(crpc::rpc_code::decode_error,
+                  decode_page_code(50220u, std::string_view("\x1B\x28", 2)));
+    // A raw non-ASCII byte with no escape preamble.
+    CRPC_CHECK_EQ(crpc::rpc_code::decode_error,
+                  decode_page_code(50220u, std::string_view("\x80", 1)));
+}
+
+// ISO-2022-KR: decode a full read stream "A한국어B".
+CRPC_TEST(charset_iso2022kr_decode_real_korean) {
+    // ESC$)C SO 한(47 51) 국(31 39) 어(3E 6E) SI 'B'
+    const std::string_view in(
+        "\x41\x1B\x24\x29\x43\x0E\x47\x51\x31\x39\x3E\x6E\x0F\x42", 14);
+    CRPC_CHECK_EQ(std::string("A\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4"
+                              "B", 11),
+                  decode_page(50225u, in));
+}
+
+// ISO-2022-KR: encode Korean text back to designation+SO...SI form.
+CRPC_TEST(charset_iso2022kr_encode_real_korean) {
+    const auto enc = encode_page(50225u,
+                                 std::string("한국어", 9));
+    CRPC_CHECK_EQ(std::size_t(12), enc.size());
+if (enc.size() == 12) {
+        CRPC_CHECK(vec_equals_hex(enc, "1B2429430E475131393E6E0F"));
+    }
+}
+
+// ISO-2022-KR round trip.
+CRPC_TEST(charset_iso2022kr_roundtrip) {
+    const std::string text("A\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4"
+                           "B", 11);
+    const auto enc = encode_page(50225u, text);
+    CRPC_CHECK(!enc.empty());
+    if (!enc.empty()) {
+        CRPC_CHECK_EQ(text, decode_page(
+                        50225u, std::string_view(
+                                    reinterpret_cast<const char*>(enc.data()),
+                                    enc.size())));
+    }
+}
+
+// ISO-2022-KR error: lone double-byte inside SO without completing.
+CRPC_TEST(charset_iso2022kr_decode_error) {
+    CRPC_CHECK_EQ(crpc::rpc_code::decode_error,
+                  decode_page_code(50225u,
+                                   std::string_view("\x1B\x24\x29\x43\x0E\x47", 6)));
+}
+
+// ISO-2022-CN: strict RFC 1922 sequence for "中文".
+CRPC_TEST(charset_iso2022cn_decode_strict_rfc) {
+    // ESC$)A SO 中(56 50) 文(4E 44) SI   (7-bit cells; cells+0x80 == GB2312)
+    const std::string_view in(
+        "\x1B\x24\x29\x41\x0E\x56\x50\x4E\x44\x0F", 10);
+    CRPC_CHECK_EQ(std::string("\xE4\xB8\xAD\xE6\x96\x87", 6),
+                  decode_page(50227u, in));
+}
+
+// ISO-2022-CN: encode "中文" back to the strict RFC sequence.
+CRPC_TEST(charset_iso2022cn_encode_strict_rfc) {
+    const auto enc = encode_page(50227u,
+                                 std::string("中文", 6));
+    CRPC_CHECK_EQ(std::size_t(10), enc.size());
+    if (enc.size() == 10) {
+        CRPC_CHECK(vec_equals_hex(enc, "1B2429410E56504E440F"));
+    }
+}
+
+// ISO-2022-CN: strict RFC rejects raw 8-bit GB2312 double bytes.
+CRPC_TEST(charset_iso2022cn_rejects_raw_gb_bytes) {
+    CRPC_CHECK_EQ(crpc::rpc_code::decode_error,
+                  decode_page_code(50227u,
+                                   std::string_view("\xD6\xD0\xCE\xC4", 4)));
+}
+
+// HZ-GB-2312 (52936): decode "A中文B".
+CRPC_TEST(charset_hz_decode_real_chinese) {
+    const std::string_view in("\x41\x7E\x7B\x56\x50\x4E\x44\x7E\x7D\x42", 10);
+    CRPC_CHECK_EQ(std::string("A\xE4\xB8\xAD\xE6\x96\x87"
+                              "B", 8),
+                  decode_page(52936u, in));
+}
+
+// HZ-GB-2312: encode "A中文B".
+CRPC_TEST(charset_hz_encode_real_chinese) {
+    const auto enc = encode_page(52936u,
+                                 std::string("A\xE4\xB8\xAD\xE6\x96\x87"
+                                             "B", 8));
+    CRPC_CHECK_EQ(std::size_t(10), enc.size());
+    if (enc.size() == 10) {
+        CRPC_CHECK(vec_equals_hex(enc, "417E7B56504E447E7D42"));
+    }
+}
+
+// HZ-GB-2312: a literal tilde in ASCII text must be doubled.
+CRPC_TEST(charset_hz_tilde_escaping) {
+    const auto enc = encode_page(52936u, "a~b");
+    CRPC_CHECK_EQ(std::size_t(4), enc.size());
+    if (enc.size() == 4) {
+        CRPC_CHECK(vec_equals_hex(enc, "617E7E62"));
+    }
+}
+
+// HZ-GB-2312 round trip.
+CRPC_TEST(charset_hz_roundtrip) {
+    const std::string text("a\xE4\xB8\xAD~b\xE6\x96\x87", 9);
+    const auto enc = encode_page(52936u, text);
+    CRPC_CHECK(!enc.empty());
+    if (!enc.empty()) {
+        CRPC_CHECK_EQ(text, decode_page(
+                        52936u, std::string_view(
+                                    reinterpret_cast<const char*>(enc.data()),
+                                    enc.size())));
+    }
+}
+
+// HZ-GB-2312 error: half of a tilde pair / half of a GB pair.
+CRPC_TEST(charset_hz_decode_errors) {
+    // A lone '~' (RFC 1843 requires it to be doubled).
+    CRPC_CHECK_EQ(crpc::rpc_code::decode_error,
+                  decode_page_code(52936u, std::string_view("~", 1)));
+    // '~{' then one byte (incomplete GB cell).
+    CRPC_CHECK_EQ(crpc::rpc_code::decode_error,
+                  decode_page_code(52936u, std::string_view("\x7E\x7B\x56", 3)));
+    // '~{' then an illegal byte (0x7E is not a GB cell trail here).
+    CRPC_CHECK_EQ(crpc::rpc_code::decode_error,
+                  decode_page_code(52936u, std::string_view("\x7E\x7B\x7E", 3)));
+}
+
+// UTF-7 (65000): delegate to the library's own utf7 codec. The anchor is the
+// CRPC encoder output (explicit '-' terminator), never a copied external hex.
+CRPC_TEST(charset_utf7_delegates_to_library_codec) {
+    const std::string text("A\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E"
+                           "B", 11);
+    const auto expected = enc::utf7_encode(text);
+    CRPC_CHECK(expected.ok());
+    if (expected.ok()) {
+        const auto got = encode_page(65000u, text);
+        CRPC_CHECK_EQ(std::string_view(expected.value()),
+                      std::string_view(reinterpret_cast<const char*>(got.data()),
+                                       got.size()));
+        CRPC_CHECK_EQ(text, decode_page(65000u, expected.value()));
+    }
+    // '+' must become '+-'.
+    const auto plus = encode_page(65000u, "A+B");
+    CRPC_CHECK(vec_equals_hex(plus, "412B2D42"));
+    const auto decoded = decode_page(65000u, "A+-B");
+    CRPC_CHECK_EQ(std::string("A+B"), decoded);
+}
+
+// UTF-7 (65000): a shift that is never closed is a decode error, and a
+// nonzero-pad shift (+RAf-) is a decode error.
+CRPC_TEST(charset_utf7_decode_errors) {
+    CRPC_CHECK_EQ(crpc::rpc_code::decode_error,
+                  decode_page_code(65000u, std::string_view("+A", 2)));
+    CRPC_CHECK_EQ(crpc::rpc_code::decode_error,
+                  decode_page_code(65000u, "+RAf-"));
+    // Raw 8-bit is not UTF-7.
+    CRPC_CHECK_EQ(crpc::rpc_code::decode_error,
+                  decode_page_code(65000u, std::string_view("a\x80", 2)));
+}
+
+// UTF-7 round trip through the codec API matches the library codec.
+CRPC_TEST(charset_utf7_roundtrip_crpc_anchor) {
+    static constexpr std::string_view kText[] = {
+        "Hi Mom -\xE2\x98\xBA-!",
+        "A\xE2\x89\xA2\xCE\x91.",
+        "Item 3 is \xC2\xA3""1.",
+        "a+b 中文",
+        "",  // empty input round-trips
+    };
+    for (const std::string_view text : kText) {
+        const auto expected = enc::utf7_encode(std::string(text));
+        CRPC_CHECK(expected.ok());
+        if (!expected.ok()) {
+            continue;
+        }
+        const auto via_charset = encode_page(65000u, std::string(text));
+        CRPC_CHECK_EQ(expected.value(),
+                      std::string(reinterpret_cast<const char*>(via_charset.data()),
+                                  via_charset.size()));
+        const auto back = decode_page(65000u, expected.value());
+        CRPC_CHECK_EQ(std::string(text), back);
+    }
+}
+
+// --- T4 single byte: EBCDIC (26 pages) ----------------------------------------
+
+// Every EBCDIC page admits open() and decodes the three reserved positions.
+CRPC_TEST(charset_t4_ebcdic_open_and_decode_discriminants) {
+    static constexpr std::uint32_t kPages[] = {
+        37u, 273u, 277u, 278u, 280u, 284u, 285u, 297u, 420u, 424u,
+        500u, 838u, 870u, 871u, 875u, 1047u, 1140u, 1141u, 1142u,
+        1143u, 1144u, 1145u, 1146u, 1147u, 1148u, 1149u,
+    };
+    for (const std::uint32_t cp : kPages) {
+        // open() must be ok (not failed_precondition).
+        const auto view = crpc::text::open(cp);
+        CRPC_CHECK(view.ok());
+        if (!view.ok()) {
+            continue;
+        }
+        const std::string_view probes("\xC1\x81\xF0", 3);
+        const auto r = crpc::text::codec_to_utf8(
+            view.value(), crpc::span<const std::byte>(
+                              reinterpret_cast<const std::byte*>(probes.data()),
+                              probes.size()));
+        CRPC_CHECK(r.ok());
+        if (r.ok()) {
+            CRPC_CHECK_EQ(std::string("Aa0", 3), r.value());
+        }
+    }
+}
+
+// EBCDIC 37 vs 500 vs 1047 vs 1140: the four known full 256 maps decode the
+// same 'A z 0 . ( ' symbol sequence to identical UTF-8.
+CRPC_TEST(charset_t4_ebcdic_symbols_discriminate_pages) {
+    // Byte 'A'=0xC1 'z'=0xA9 '0'=0xF0 '.'=0x4B '('=0x4D on cp37/cp500/cp1047.
+    static constexpr struct { std::uint32_t cp; std::string_view want; } kF[] = {
+        {37u,  "Az0.("},
+        {500u, "Az0.("},
+        {1047u, "Az0.("},
+        {1140u, "Az0.("},
+    };
+    for (const auto& f : kF) {
+        CRPC_CHECK_EQ(f.want, decode_page(f.cp, "\xC1\xA9\xF0\x4B\x4D"));
+    }
+}
+
+// EBCDIC 420: X110 reserved NUL at 0x53 is unmapped -> decode_error.
+CRPC_TEST(charset_t4_ebcdic_420_reserved_is_unmapped) {
+    CRPC_CHECK_EQ(crpc::rpc_code::decode_error,
+                  decode_page_code(420u, std::string_view("\x53", 1)));
+}
+
+// EBCDIC encode/decode round trip for every page over its mapped bytes.
+CRPC_TEST(charset_t4_ebcdic_roundtrip_all_pages) {
+    static constexpr std::uint32_t kPages[] = {
+        37u, 273u, 277u, 278u, 280u, 284u, 285u, 297u, 420u, 424u,
+        500u, 838u, 870u, 871u, 875u, 1047u, 1140u, 1141u, 1142u,
+        1143u, 1144u, 1145u, 1146u, 1147u, 1148u, 1149u,
+    };
+    for (const std::uint32_t cp : kPages) {
+        const auto view = crpc::text::open(cp);
+        CRPC_CHECK(view.ok());
+        if (!view.ok()) {
+            continue;
+        }
+        // Every byte that is mapped must round-trip byte for byte: decode the
+        // single byte, then re-encode the produced UTF-8.
+        std::uint8_t mapped = 0;
+        for (unsigned b = 0; b < 256; ++b) {
+            const std::byte one{static_cast<std::uint8_t>(b)};
+            const auto dec = crpc::text::codec_to_utf8(
+                view.value(), crpc::span<const std::byte>(&one, 1));
+            if (!dec.ok()) {
+                continue;  // unmapped byte: strict decode_error is the contract
+            }
+            ++mapped;
+            const auto back = crpc::text::utf8_to_codec(view.value(), dec.value());
+            if (!back.ok() || back.value().size() != 1u ||
+                std::to_integer<unsigned char>(back.value()[0]) != b) {
+                CRPC_CHECK(false);
+                break;
+            }
+        }
+        // Every one of these pages has at least 200 mapped bytes (the EBCDIC
+        // repertoire minus a handful of reserved control slots).
+        CRPC_CHECK(mapped >= 200u);
+    }
+}
+
+// --- T4 single byte: ISCII (10 pages) -----------------------------------------
+
+CRPC_TEST(charset_t4_iscii_open_and_decode_discriminants) {
+    static constexpr struct { std::uint32_t cp; std::uint32_t want; } kP[] = {
+        {57002u, 0x0917u}, {57003u, 0x0997u}, {57004u, 0x0B95u},
+        {57005u, 0x0C17u}, {57006u, 0x0997u}, {57007u, 0x0B17u},
+        {57008u, 0x0C97u}, {57009u, 0x0D17u}, {57010u, 0x0A97u},
+        {57011u, 0x0A17u},
+    };
+    for (const auto& p : kP) {
+        const auto view = crpc::text::open(p.cp);
+        CRPC_CHECK(view.ok());
+        if (!view.ok()) {
+            continue;
+        }
+        const std::string_view one("\xB5", 1);
+        const auto r = crpc::text::codec_to_utf8(
+            view.value(), crpc::span<const std::byte>(
+                              reinterpret_cast<const std::byte*>(one.data()),
+                              one.size()));
+        CRPC_CHECK(r.ok());
+        if (r.ok()) {
+            std::string want;
+            append_utf8(want, p.want);
+            CRPC_CHECK_EQ(want, r.value());
+        }
+    }
+}
+
+// ISCII 57002: encode U+0917 back to 0xB5.
+CRPC_TEST(charset_t4_iscii_encode_back) {
+    const auto enc = encode_page(57002u, "\xE0\xA4\x97");  // U+0917
+    CRPC_CHECK_EQ(std::size_t(1), enc.size());
+    if (enc.size() == 1) {
+        CRPC_CHECK_EQ(0xB5, std::to_integer<std::uint8_t>(enc[0]));
+    }
+    // Bytes 0x00..0x7F are ASCII identity even on ISCII pages.
+    const auto ascii = encode_page(57002u, "A");
+    CRPC_CHECK_EQ(std::size_t(1), ascii.size());
+    if (ascii.size() == 1) {
+        CRPC_CHECK_EQ(0x41u, std::to_integer<std::uint8_t>(ascii[0]));
+    }
+}
+
+// ISCII 57002: the .NET unassigned byte 0xA0 (rendered U+003F) is a strict
+// unmapped slot -> decode_error, never a silent '?'.
+CRPC_TEST(charset_t4_iscii_unassigned_slot_is_decode_error) {
+    static constexpr std::uint32_t kPages[] = {
+        57002u, 57003u, 57004u, 57005u, 57006u, 57007u,
+        57008u, 57009u, 57010u, 57011u,
+    };
+    for (const std::uint32_t cp : kPages) {
+        const auto view = crpc::text::open(cp);
+        CRPC_CHECK(view.ok());
+        if (!view.ok()) {
+            continue;
+        }
+        const std::string_view one("\xA0", 1);
+        const auto r = crpc::text::codec_to_utf8(
+            view.value(), crpc::span<const std::byte>(
+                              reinterpret_cast<const std::byte*>(one.data()),
+                              one.size()));
+        CRPC_CHECK(!r.ok());
+        if (!r.ok()) {
+            CRPC_CHECK_EQ(crpc::rpc_code::decode_error, r.code());
+        }
+    }
+}
+
 } // namespace
 
 CRPC_TEST_MAIN()

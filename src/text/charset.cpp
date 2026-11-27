@@ -15,9 +15,11 @@
 #include <crpc/error.hpp>
 #include <crpc/span.hpp>
 #include <crpc/text/charset.hpp>
+#include <crpc/text/encoding.hpp>
 #include <crpc/text/utf.hpp>
 
 #include "codepages_table.inc"
+#include "charset_t34.inc"
 
 namespace crpc {
 namespace text {
@@ -117,76 +119,16 @@ constexpr std::uint8_t kAliasPool[] = {
 // `alias_at` and both are defined after the data arrays they read.
 std::string_view alias_at(const entry& e, std::size_t i);
 
-// --- T3 stateful codecs (ISO-2022-JP/CN/KR, HZ, UTF-7) -----------------------
-//
-// The conversion surface itself lands in a later stage; this translation unit
-// only owns registration. `open()` used to return `failed_precondition` for
-// every registered page, which made the 5 T3 code pages (50220/50225/50227/
-// 52936/65000) discoverable but unusable. Below is the state machine skeleton
-// that the later stage wires into `codec_view::state`; it is declared here and
-// kept referenced so an unused-function diagnostic cannot silently drop it.
-
 namespace t3 {
 
-// Minimal shared state carried by a stateful codec view. Zero-initialised and
-// reusable across `write` calls for escape-sequence / shift-state tracking.
+// Placeholder state token handed to stateful codec views. Conversion state is
+// per-call fresh (each `codec_to_utf8`/`utf8_to_codec` call is an independent
+// byte stream), so the pointer only identifies "this view is a stateful codec".
 struct state {
-    std::uint8_t mode = 0;   // 0 = ASCII, 1 = Kanji/lead, 2 = HZ-shifted, ...
-    std::uint16_t pending = 0;  // buffered lead byte awaiting a trail byte
+    std::uint8_t reserved = 0;
 };
 
-// Stateless transition probe used by the later conversion stage; intentionally
-// side-effect free so it can be unit-tested without I/O.
-constexpr bool is_shift_in(std::uint8_t b) noexcept {
-    return b == 0x0F;  // SO: enter shifted mode (ISO-2022 / HZ family)
-}
-constexpr bool is_shift_out(std::uint8_t b) noexcept {
-    return b == 0x0E;  // SI: return to ASCII
-}
-constexpr bool is_escape(std::uint8_t b) noexcept {
-    return b == 0x1B;  // ESC: ISO-2022 escape introducer
-}
-
-// Returned by the conversion stage to report a complete stateful transition.
-enum class transition : std::uint8_t {
-    ok,
-    incomplete,   // more input required (e.g. a lead byte without a trail)
-    reject,       // illegal sequence for the current mode
-};
-
-// Advances a stateful codec by one byte; `out` receives produced UTF-8 bytes.
-// The full mapping tables live in the later stage; here only the shape is
-// proven, so `out` is always left untouched in this skeleton.
-constexpr transition step(std::uint8_t b, state& st,
-                          std::vector<std::byte>& /*out*/) noexcept {
-    if (is_shift_in(b)) {
-        st.mode = 1;
-        return transition::ok;
-    }
-    if (is_shift_out(b)) {
-        st.mode = 0;
-        st.pending = 0;
-        return transition::ok;
-    }
-    if (is_escape(b)) {
-        st.mode = 2;
-        return transition::ok;
-    }
-    if (st.mode == 1 && st.pending == 0 && b >= 0x81 && b <= 0xFE) {
-        st.pending = b;
-        return transition::incomplete;
-    }
-    if (st.mode == 1 && st.pending != 0) {
-        st.pending = 0;
-        if (b >= 0x40 && b <= 0xFE && b != 0x7F) {
-            return transition::ok;
-        }
-        return transition::reject;
-    }
-    return transition::ok;
-}
-
-// Keep the symbol referenced so a dead-code pass cannot remove the skeleton.
+// Keep the symbol referenced so a dead-code pass cannot remove the token.
 const state& dummy_state() noexcept {
     static const state s{};
     return s;
@@ -351,6 +293,11 @@ struct charset_table {
     const std::uint16_t* len;
     const std::uint8_t* width;
     std::size_t count;
+    // When true (every T1/T2 page), bytes 0x00..0x7F decode to U+0000..U+007F
+    // without consulting the table, and ASCII code points re-encode to their
+    // own byte. When false (EBCDIC pages), the full byte plane is looked up so
+    // e.g. 0x40 (EBCDIC space) is not mistaken for U+0040 '@'.
+    bool ascii_identity = true;
 };
 
 constexpr std::int32_t zigzag_decode(std::uint32_t z) noexcept {
@@ -395,10 +342,11 @@ bool lookup_pair(const charset_table& t, std::uint8_t lead, std::uint8_t trail,
                 return true;
             }
         } else {
-            // Three-byte run (EUC-JP JIS X 0212): this stage decodes only
-            // single- and double-byte sequences, so a three-byte lead is not
-            // recognized here. Deferring 3-byte JIS X 0212 to a later stage.
-            return false;
+            // Three-byte run (EUC-JP JIS X 0212): a 3-byte lead is not
+            // recognized by this stage. Skip the run so an earlier 3-byte
+            // group cannot shadow a later double-byte group (EUC-JP's JIS X
+            // 0212 rows sort before the 2-byte rows it shares).
+            continue;
         }
     }
     return false;
@@ -408,7 +356,9 @@ bool lookup_byte(const charset_table& t, std::uint8_t b, std::uint32_t* cp) noex
     if (t.kind != codepage_kind::single_byte) {
         return false;
     }
-    if (b < 0x80u) {
+    // The ASCII identity shortcut is per-page: EBCDIC pages decode 0x40 as
+    // U+0020 (not U+0040), so the byte plane must be consulted even below 0x80.
+    if (t.ascii_identity && b < 0x80u) {
         *cp = b;
         return true;
     }
@@ -431,7 +381,9 @@ bool lookup_byte(const charset_table& t, std::uint8_t b, std::uint32_t* cp) noex
 // Tables for every registered page, keyed by code page id. Entries with count 0
 // (949, T3 stateful pages) are not convertible here; open() returns
 // failed_precondition for them. `third` is only non-null for EUC-JP (JIS X 0212
-// three-byte runs); every other page has no Third array.
+// three-byte runs); every other page has no Third array. EBCDIC pages set
+// ascii_identity=false so the full byte plane (0x00..0xFF) goes through the
+// table; every other page leaves the default true.
 const charset_table& table_for(std::uint32_t code_page) {
     static const charset_table tables[] = {
         // id, kind, lead, trail, third, cp, len, width, count
@@ -518,8 +470,118 @@ const charset_table& table_for(std::uint32_t code_page) {
         {codepage_kind::double_byte, 936u, kGb2312Lead, kGb2312Trail, nullptr,
          kGb2312Cp, kGb2312Len, kGb2312Width,
          sizeof(kGb2312Lead) / sizeof(kGb2312Lead[0])},
+        // T4 EBCDIC single-byte pages: full-plane tables (ascii_identity=false).
+        {codepage_kind::single_byte, 37u, kEbcdic37Lead, kEbcdic37Trail,
+         nullptr, kEbcdic37Cp, kEbcdic37Len, kEbcdic37Width,
+         sizeof(kEbcdic37Lead) / sizeof(kEbcdic37Lead[0]), false},
+        {codepage_kind::single_byte, 273u, kEbcdic273Lead, kEbcdic273Trail,
+         nullptr, kEbcdic273Cp, kEbcdic273Len, kEbcdic273Width,
+         sizeof(kEbcdic273Lead) / sizeof(kEbcdic273Lead[0]), false},
+        {codepage_kind::single_byte, 277u, kEbcdic277Lead, kEbcdic277Trail,
+         nullptr, kEbcdic277Cp, kEbcdic277Len, kEbcdic277Width,
+         sizeof(kEbcdic277Lead) / sizeof(kEbcdic277Lead[0]), false},
+        {codepage_kind::single_byte, 278u, kEbcdic278Lead, kEbcdic278Trail,
+         nullptr, kEbcdic278Cp, kEbcdic278Len, kEbcdic278Width,
+         sizeof(kEbcdic278Lead) / sizeof(kEbcdic278Lead[0]), false},
+        {codepage_kind::single_byte, 280u, kEbcdic280Lead, kEbcdic280Trail,
+         nullptr, kEbcdic280Cp, kEbcdic280Len, kEbcdic280Width,
+         sizeof(kEbcdic280Lead) / sizeof(kEbcdic280Lead[0]), false},
+        {codepage_kind::single_byte, 284u, kEbcdic284Lead, kEbcdic284Trail,
+         nullptr, kEbcdic284Cp, kEbcdic284Len, kEbcdic284Width,
+         sizeof(kEbcdic284Lead) / sizeof(kEbcdic284Lead[0]), false},
+        {codepage_kind::single_byte, 285u, kEbcdic285Lead, kEbcdic285Trail,
+         nullptr, kEbcdic285Cp, kEbcdic285Len, kEbcdic285Width,
+         sizeof(kEbcdic285Lead) / sizeof(kEbcdic285Lead[0]), false},
+        {codepage_kind::single_byte, 297u, kEbcdic297Lead, kEbcdic297Trail,
+         nullptr, kEbcdic297Cp, kEbcdic297Len, kEbcdic297Width,
+         sizeof(kEbcdic297Lead) / sizeof(kEbcdic297Lead[0]), false},
+        {codepage_kind::single_byte, 420u, kEbcdic420Lead, kEbcdic420Trail,
+         nullptr, kEbcdic420Cp, kEbcdic420Len, kEbcdic420Width,
+         sizeof(kEbcdic420Lead) / sizeof(kEbcdic420Lead[0]), false},
+        {codepage_kind::single_byte, 424u, kEbcdic424Lead, kEbcdic424Trail,
+         nullptr, kEbcdic424Cp, kEbcdic424Len, kEbcdic424Width,
+         sizeof(kEbcdic424Lead) / sizeof(kEbcdic424Lead[0]), false},
+        {codepage_kind::single_byte, 500u, kEbcdic500Lead, kEbcdic500Trail,
+         nullptr, kEbcdic500Cp, kEbcdic500Len, kEbcdic500Width,
+         sizeof(kEbcdic500Lead) / sizeof(kEbcdic500Lead[0]), false},
+        {codepage_kind::single_byte, 838u, kEbcdic838Lead, kEbcdic838Trail,
+         nullptr, kEbcdic838Cp, kEbcdic838Len, kEbcdic838Width,
+         sizeof(kEbcdic838Lead) / sizeof(kEbcdic838Lead[0]), false},
+        {codepage_kind::single_byte, 870u, kEbcdic870Lead, kEbcdic870Trail,
+         nullptr, kEbcdic870Cp, kEbcdic870Len, kEbcdic870Width,
+         sizeof(kEbcdic870Lead) / sizeof(kEbcdic870Lead[0]), false},
+        {codepage_kind::single_byte, 871u, kEbcdic871Lead, kEbcdic871Trail,
+         nullptr, kEbcdic871Cp, kEbcdic871Len, kEbcdic871Width,
+         sizeof(kEbcdic871Lead) / sizeof(kEbcdic871Lead[0]), false},
+        {codepage_kind::single_byte, 875u, kEbcdic875Lead, kEbcdic875Trail,
+         nullptr, kEbcdic875Cp, kEbcdic875Len, kEbcdic875Width,
+         sizeof(kEbcdic875Lead) / sizeof(kEbcdic875Lead[0]), false},
+        {codepage_kind::single_byte, 1047u, kEbcdic1047Lead, kEbcdic1047Trail,
+         nullptr, kEbcdic1047Cp, kEbcdic1047Len, kEbcdic1047Width,
+         sizeof(kEbcdic1047Lead) / sizeof(kEbcdic1047Lead[0]), false},
+        {codepage_kind::single_byte, 1140u, kEbcdic1140Lead, kEbcdic1140Trail,
+         nullptr, kEbcdic1140Cp, kEbcdic1140Len, kEbcdic1140Width,
+         sizeof(kEbcdic1140Lead) / sizeof(kEbcdic1140Lead[0]), false},
+        {codepage_kind::single_byte, 1141u, kEbcdic1141Lead, kEbcdic1141Trail,
+         nullptr, kEbcdic1141Cp, kEbcdic1141Len, kEbcdic1141Width,
+         sizeof(kEbcdic1141Lead) / sizeof(kEbcdic1141Lead[0]), false},
+        {codepage_kind::single_byte, 1142u, kEbcdic1142Lead, kEbcdic1142Trail,
+         nullptr, kEbcdic1142Cp, kEbcdic1142Len, kEbcdic1142Width,
+         sizeof(kEbcdic1142Lead) / sizeof(kEbcdic1142Lead[0]), false},
+        {codepage_kind::single_byte, 1143u, kEbcdic1143Lead, kEbcdic1143Trail,
+         nullptr, kEbcdic1143Cp, kEbcdic1143Len, kEbcdic1143Width,
+         sizeof(kEbcdic1143Lead) / sizeof(kEbcdic1143Lead[0]), false},
+        {codepage_kind::single_byte, 1144u, kEbcdic1144Lead, kEbcdic1144Trail,
+         nullptr, kEbcdic1144Cp, kEbcdic1144Len, kEbcdic1144Width,
+         sizeof(kEbcdic1144Lead) / sizeof(kEbcdic1144Lead[0]), false},
+        {codepage_kind::single_byte, 1145u, kEbcdic1145Lead, kEbcdic1145Trail,
+         nullptr, kEbcdic1145Cp, kEbcdic1145Len, kEbcdic1145Width,
+         sizeof(kEbcdic1145Lead) / sizeof(kEbcdic1145Lead[0]), false},
+        {codepage_kind::single_byte, 1146u, kEbcdic1146Lead, kEbcdic1146Trail,
+         nullptr, kEbcdic1146Cp, kEbcdic1146Len, kEbcdic1146Width,
+         sizeof(kEbcdic1146Lead) / sizeof(kEbcdic1146Lead[0]), false},
+        {codepage_kind::single_byte, 1147u, kEbcdic1147Lead, kEbcdic1147Trail,
+         nullptr, kEbcdic1147Cp, kEbcdic1147Len, kEbcdic1147Width,
+         sizeof(kEbcdic1147Lead) / sizeof(kEbcdic1147Lead[0]), false},
+        {codepage_kind::single_byte, 1148u, kEbcdic1148Lead, kEbcdic1148Trail,
+         nullptr, kEbcdic1148Cp, kEbcdic1148Len, kEbcdic1148Width,
+         sizeof(kEbcdic1148Lead) / sizeof(kEbcdic1148Lead[0]), false},
+        {codepage_kind::single_byte, 1149u, kEbcdic1149Lead, kEbcdic1149Trail,
+         nullptr, kEbcdic1149Cp, kEbcdic1149Len, kEbcdic1149Width,
+         sizeof(kEbcdic1149Lead) / sizeof(kEbcdic1149Lead[0]), false},
+        // T4 ISCII single-byte pages (ASCII identity kept, .NET byte-plane).
+        {codepage_kind::single_byte, 57002u, kIscii57002Lead, kIscii57002Trail,
+         nullptr, kIscii57002Cp, kIscii57002Len, kIscii57002Width,
+         sizeof(kIscii57002Lead) / sizeof(kIscii57002Lead[0])},
+        {codepage_kind::single_byte, 57003u, kIscii57003Lead, kIscii57003Trail,
+         nullptr, kIscii57003Cp, kIscii57003Len, kIscii57003Width,
+         sizeof(kIscii57003Lead) / sizeof(kIscii57003Lead[0])},
+        {codepage_kind::single_byte, 57004u, kIscii57004Lead, kIscii57004Trail,
+         nullptr, kIscii57004Cp, kIscii57004Len, kIscii57004Width,
+         sizeof(kIscii57004Lead) / sizeof(kIscii57004Lead[0])},
+        {codepage_kind::single_byte, 57005u, kIscii57005Lead, kIscii57005Trail,
+         nullptr, kIscii57005Cp, kIscii57005Len, kIscii57005Width,
+         sizeof(kIscii57005Lead) / sizeof(kIscii57005Lead[0])},
+        {codepage_kind::single_byte, 57006u, kIscii57006Lead, kIscii57006Trail,
+         nullptr, kIscii57006Cp, kIscii57006Len, kIscii57006Width,
+         sizeof(kIscii57006Lead) / sizeof(kIscii57006Lead[0])},
+        {codepage_kind::single_byte, 57007u, kIscii57007Lead, kIscii57007Trail,
+         nullptr, kIscii57007Cp, kIscii57007Len, kIscii57007Width,
+         sizeof(kIscii57007Lead) / sizeof(kIscii57007Lead[0])},
+        {codepage_kind::single_byte, 57008u, kIscii57008Lead, kIscii57008Trail,
+         nullptr, kIscii57008Cp, kIscii57008Len, kIscii57008Width,
+         sizeof(kIscii57008Lead) / sizeof(kIscii57008Lead[0])},
+        {codepage_kind::single_byte, 57009u, kIscii57009Lead, kIscii57009Trail,
+         nullptr, kIscii57009Cp, kIscii57009Len, kIscii57009Width,
+         sizeof(kIscii57009Lead) / sizeof(kIscii57009Lead[0])},
+        {codepage_kind::single_byte, 57010u, kIscii57010Lead, kIscii57010Trail,
+         nullptr, kIscii57010Cp, kIscii57010Len, kIscii57010Width,
+         sizeof(kIscii57010Lead) / sizeof(kIscii57010Lead[0])},
+        {codepage_kind::single_byte, 57011u, kIscii57011Lead, kIscii57011Trail,
+         nullptr, kIscii57011Cp, kIscii57011Len, kIscii57011Width,
+         sizeof(kIscii57011Lead) / sizeof(kIscii57011Lead[0])},
         // 949 (registered only, count 0) and all T3 stateful pages (count 0,
-        // skeleton state only) have no table here.
+        // implemented as real state machines below) have no table here.
     };
     for (const charset_table& t : tables) {
         if (t.id == code_page) {
@@ -531,7 +593,7 @@ const charset_table& table_for(std::uint32_t code_page) {
     // table so callers can still detect "not convertible".
     static const charset_table none{codepage_kind::single_byte, 0u, nullptr,
                                     nullptr, nullptr, nullptr, nullptr,
-                                    nullptr, 0u};
+                                    nullptr, 0u, true};
     return none;
 }
 
@@ -557,57 +619,590 @@ void append_utf8(std::string& out, std::uint32_t code_point) {
 
 namespace t3 {
 
-// State carried across bytes within a single stateful conversion call.
-// Every call starts fresh (mode 0 = ASCII, pending cleared), so no state leaks
-// between calls and each conversion is idempotent.
-struct codec_state {
-    std::uint8_t mode = 0;   // 0 = ASCII, 1 = shift-in/HZ-shifted, 2 = escape
-    std::uint16_t pending = 0;  // buffered lead byte awaiting a trail byte
+// ISO-2022 style designations. The byte streams these encode are 7-bit; a
+// double-byte payload sends two bytes each in 0x21..0x7E (one_of_94 in the
+// ISO 2022 grammar) which +0x80 aliases the underlying EUC/GB/SO row cells.
+enum class page_kind : std::uint8_t {
+    iso2022jp,   // ESC $ B / ESC $ @ select JIS X 0208; ESC ( B returns to ASCII
+    iso2022kr,   // ESC $ ) C designates KS C 5601; SO 0x0E / SI 0x0F shift in/out
+    iso2022cn,   // ESC $ ) A designates GB 2312; SO 0x0E / SI 0x0F shift in/out
+    hz,          // ~{ / ~} shift; ~~ escapes a literal tilde
+    utf7,        // delegated to encoding.hpp utf7_encode/utf7_decode
 };
 
-enum class s_transition : std::uint8_t {
-    ok,
-    incomplete,   // more input required (e.g. a lead byte without a trail)
-    reject,       // illegal sequence for the current mode
+page_kind page_kind_of(std::uint32_t id) noexcept {
+    switch (id) {
+    case 50220u: return page_kind::iso2022jp;
+    case 50225u: return page_kind::iso2022kr;
+    case 50227u: return page_kind::iso2022cn;
+    case 52936u: return page_kind::hz;
+    default:     return page_kind::utf7;
+    }
+}
+
+// What an individual double-byte payload cell maps to. ISO-2022-JP has six
+// JIS X 0208 cells where the repository's EUC-JP table (fullwidth forms) and
+// the ISO-2022-JP NFC forms disagree; those are patched here before the table
+// lookup. Every other cell aliases the underlying table via +0x80.
+struct cell_lookup {
+    std::uint32_t cp;   // resolved code point
+    bool found;
 };
 
-// Advances a stateful codec by one byte; `out` receives produced UTF-8 bytes.
-// Returns ok/incomplete/reject. A lone/unfinished lead at end of input is an
-// error surfaced by the caller via decode_error.
-constexpr s_transition s_step(std::uint8_t b, codec_state& st) noexcept {
-    // Pure ASCII state: any non-ASCII byte is illegal until an escape/SO/SI
-    // introduces a shifted state (no mapping table exists yet for T3 pages).
-    if (st.mode == 0 && b >= 0x80u) {
-        return s_transition::reject;
-    }
-    if (is_shift_in(b)) {
-        st.mode = 1;
-        st.pending = 0;
-        return s_transition::ok;
-    }
-    if (is_shift_out(b)) {
-        st.mode = 0;
-        st.pending = 0;
-        return s_transition::ok;
-    }
-    if (is_escape(b)) {
-        st.mode = 2;
-        st.pending = 0;
-        return s_transition::ok;
-    }
-    if (st.mode == 1 && st.pending == 0 && b >= 0x81 && b <= 0xFE) {
-        st.pending = b;
-        return s_transition::incomplete;
-    }
-    if (st.mode == 1 && st.pending != 0) {
-        st.pending = 0;
-        if (b >= 0x40 && b <= 0xFE && b != 0x7F) {
-            // Double-byte lead+trail: map through the GB2312 table when present.
-            return s_transition::ok;
+constexpr std::uint32_t kNoCell = 0xFFFFFFFFu;
+
+// 6 JIS X 0208 -> NFC code point overrides (B verified against java-ISO2022JP
+// ucm and CPython iso2022_jp; EUC-JP table has the fullwidth counterparts).
+constexpr struct { std::uint8_t lead, trail; std::uint32_t cp; } kJisPatches[] = {
+    {0x21, 0x41, 0x301Cu},  // 〜
+    {0x21, 0x42, 0x2016u},  // ‖
+    {0x21, 0x5D, 0x2212u},  // −
+    {0x21, 0x71, 0x00A2u},  // ¢
+    {0x21, 0x72, 0x00A3u},  // £
+    {0x22, 0x4C, 0x00ACu},  // ¬
+};
+static_assert(t3::kJisPatches[0].lead == 0x21u && t3::kJisPatches[0].trail == 0x41u && t3::kJisPatches[0].cp == 0x301Cu,
+              "ISO-2022-JP patch[0] must be JIS 2141 ~ U+301C");
+static_assert(t3::kJisPatches[1].lead == 0x21u && t3::kJisPatches[1].trail == 0x42u && t3::kJisPatches[1].cp == 0x2016u,
+              "ISO-2022-JP patch[1] must be JIS 2142 | U+2016");
+static_assert(t3::kJisPatches[2].lead == 0x21u && t3::kJisPatches[2].trail == 0x5Du && t3::kJisPatches[2].cp == 0x2212u,
+              "ISO-2022-JP patch[2] must be JIS 215D - U+2212");
+static_assert(t3::kJisPatches[3].lead == 0x21u && t3::kJisPatches[3].trail == 0x71u && t3::kJisPatches[3].cp == 0x00A2u,
+              "ISO-2022-JP patch[3] must be JIS 2171 / U+00A2");
+static_assert(t3::kJisPatches[4].lead == 0x21u && t3::kJisPatches[4].trail == 0x72u && t3::kJisPatches[4].cp == 0x00A3u,
+              "ISO-2022-JP patch[4] must be JIS 2172 / U+00A3");
+static_assert(t3::kJisPatches[5].lead == 0x22u && t3::kJisPatches[5].trail == 0x4Cu && t3::kJisPatches[5].cp == 0x00ACu,
+              "ISO-2022-JP patch[5] must be JIS 224C / U+00AC");
+
+cell_lookup jp_cell(std::uint8_t lead, std::uint8_t trail) noexcept {
+    for (const auto& p : kJisPatches) {
+        if (p.lead == lead && p.trail == trail) {
+            return {p.cp, true};
         }
-        return s_transition::reject;
     }
-    return s_transition::ok;
+    return {kNoCell, false};
+}
+
+// Maps one payload cell (both bytes already +0x80'd) through a double-byte
+// table. Returns the code point or "not found" so callers can reject.
+cell_lookup map_cell(const charset_table& t, std::uint8_t lead, std::uint8_t trail) noexcept {
+    std::uint32_t cp = 0;
+    if (!lookup_pair(t, lead, trail, &cp)) {
+        return {kNoCell, false};
+    }
+    return {cp, true};
+}
+
+// Reverse lookup of one code point in a double-byte table producing the
+// underlying (lead, trail) byte pair. Used by the stateful encoders.
+bool find_cell(const charset_table& t, std::uint32_t code_point,
+               std::uint8_t* lead, std::uint8_t* trail) noexcept {
+    std::int32_t pl = 0, pt = 0, pcp = 0;
+    for (std::size_t i = 0; i < t.count; ++i) {
+        pl += zigzag_decode(t.lead[i]);
+        pt += zigzag_decode(t.trail[i]);
+        pcp += zigzag_decode(t.cp[i]);
+        const std::uint16_t width = t.width[i];
+        const std::uint16_t length = t.len[i];
+        if (width != 2u) {
+            continue;  // ISO-2022-JP has no JIS X 0212; EUC-JP 3-byte rows out
+        }
+        const std::int32_t run_start = pcp;
+        const std::int32_t run_end = pcp + length;
+        if (static_cast<std::int32_t>(code_point) < run_start ||
+            static_cast<std::int32_t>(code_point) >= run_end) {
+            continue;
+        }
+        const std::uint32_t index = code_point - static_cast<std::uint32_t>(run_start);
+        *lead = static_cast<std::uint8_t>(pl);
+        *trail = static_cast<std::uint8_t>(pt + static_cast<std::int32_t>(index));
+        return true;
+    }
+    return false;
+}
+
+// --- ISO-2022-JP --------------------------------------------------------------
+
+// Decodes one stream: ASCII and JIS X 0208 (selected by ESC $ B / $ @).
+// Designations: ESC ( B -> ASCII, ESC $ B / ESC $ @ -> JIS 0208; any other
+// escape sequence is a strict decode_error.
+result<std::string> jp_to_utf8(crpc::span<const std::byte> data) {
+    std::string out;
+    out.reserve(data.size() + data.size() / 2 + 4);
+    const std::uint8_t* const begin =
+        reinterpret_cast<const std::uint8_t*>(data.data());
+    const std::uint8_t* p = begin;
+    const std::uint8_t* const end = begin + data.size();
+    bool in_jis = false;   // mode: false = ASCII, true = JIS X 0208
+    std::uint8_t pending = 0;  // buffered JIS lead cell (0x21..0x7E)
+    while (p < end) {
+        const std::uint8_t b = *p;
+        if (in_jis) {
+            if (b == 0x1B) {  // escape inside JIS mode
+                if (end - p < 3) {
+                    return decode_error("charset: incomplete ISO-2022-JP escape",
+                                        static_cast<std::size_t>(p - begin));
+                }
+                if (p[1] == 0x28 && p[2] == 0x42) {  // ESC ( B -> ASCII
+                    in_jis = false;
+                    pending = 0;
+                    p += 3;
+                    continue;
+                }
+                if (p[1] == 0x24 && (p[2] == 0x42 || p[2] == 0x40)) {
+                    pending = 0;
+                    p += 3;
+                    continue;  // stays in JIS mode
+                }
+                return decode_error("charset: unsupported ISO-2022-JP escape",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            if (pending == 0) {
+                if (b < 0x21u || b > 0x7Eu) {
+                    return decode_error("charset: invalid JIS lead byte",
+                                        static_cast<std::size_t>(p - begin));
+                }
+                pending = b;
+                ++p;
+                continue;
+            }
+            const std::uint8_t lead = pending;
+            pending = 0;
+            if (b < 0x21u || b > 0x7Eu) {
+                return decode_error("charset: invalid JIS trail byte",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            const cell_lookup one = jp_cell(lead, b);
+            if (one.found) {
+                append_utf8(out, one.cp);
+                ++p;
+                continue;
+            }
+            const cell_lookup mapped = map_cell(table_for(20932u),
+                                                static_cast<std::uint8_t>(lead + 0x80u),
+                                                static_cast<std::uint8_t>(b + 0x80u));
+            if (!mapped.found) {
+                return decode_error("charset: unmapped JIS cell",
+                                    static_cast<std::size_t>(p - begin - 1));
+            }
+            append_utf8(out, mapped.cp);
+            ++p;
+            continue;
+        }
+        // ASCII mode
+        if (b == 0x1B) {
+            if (end - p < 3) {
+                return decode_error("charset: incomplete ISO-2022-JP escape",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            if (p[1] == 0x24 && (p[2] == 0x42 || p[2] == 0x40)) {
+                in_jis = true;
+                pending = 0;
+                p += 3;
+                continue;
+            }
+            if (p[1] == 0x28 && (p[2] == 0x42 || p[2] == 0x4A ||
+                                 p[2] == 0x49)) {
+                // ESC ( B/J/I return to ASCII (JIS-Roman and half-width
+                // katakana are treated as ASCII-transparent here; the payload
+                // repertoire is JIS X 0208 only).
+                in_jis = false;
+                pending = 0;
+                p += 3;
+                continue;
+            }
+            return decode_error("charset: unsupported ISO-2022-JP escape",
+                                static_cast<std::size_t>(p - begin));
+        }
+        if (b >= 0x80u) {
+            return decode_error("charset: non-ASCII outside ISO-2022-JP mode",
+                                static_cast<std::size_t>(p - begin));
+        }
+        append_utf8(out, b);
+        ++p;
+    }
+    if (in_jis && pending != 0) {
+        return decode_error("charset: incomplete JIS cell at end of input",
+                            static_cast<std::size_t>(end - begin - 1));
+    }
+    out.shrink_to_fit();
+    return out;
+}
+
+// Encodes UTF-8 as ISO-2022-JP: ASCII transmits directly, JIS X 0208 code
+// points are framed with ESC $ B ... ESC ( B.
+result<std::vector<std::byte>> utf8_to_jp(std::string_view utf8_text) {
+    const auto decoded = utf8_to_code_points(utf8_text);
+    if (!decoded.ok()) {
+        return decoded.error();
+    }
+    const charset_table& eucjp = table_for(20932u);
+    std::vector<std::byte> out;
+    out.reserve(utf8_text.size() * 2 + 8);
+    std::size_t offset = 0;
+    bool in_jis = false;
+    const auto emit_esc = [&out](std::uint8_t a, std::uint8_t b) {
+        out.push_back(static_cast<std::byte>(0x1B));
+        out.push_back(static_cast<std::byte>(a));
+        out.push_back(static_cast<std::byte>(b));
+    };
+    for (const std::uint32_t code_point : decoded.value()) {
+        const std::size_t utf8_len =
+            code_point < 0x80u   ? 1u
+            : code_point < 0x800u ? 2u
+            : code_point < 0x10000u ? 3u : 4u;
+        if (code_point < 0x80u) {
+            if (in_jis) {
+                emit_esc(0x28, 0x42);  // ESC ( B back to ASCII
+                in_jis = false;
+            }
+            out.push_back(static_cast<std::byte>(code_point));
+            offset += utf8_len;
+            continue;
+        }
+        // Reverse patch map first: the six NFC cells encode as their JIS cell.
+        std::uint8_t lead = 0, trail = 0;
+        bool found = false;
+        for (const auto& p : t3::kJisPatches) {
+            if (p.cp == code_point) {
+                lead = p.lead;
+                trail = p.trail;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (!find_cell(eucjp, code_point, &lead, &trail)) {
+                return encode_error("charset: code point has no ISO-2022-JP form",
+                                    offset);
+            }
+            lead = static_cast<std::uint8_t>(lead - 0x80u);
+            trail = static_cast<std::uint8_t>(trail - 0x80u);
+        }
+        if (!in_jis) {
+            emit_esc(0x24, 0x42);  // ESC $ B into JIS X 0208
+            in_jis = true;
+        }
+        out.push_back(static_cast<std::byte>(lead));
+        out.push_back(static_cast<std::byte>(trail));
+        offset += utf8_len;
+    }
+    if (in_jis) {
+        emit_esc(0x28, 0x42);
+    }
+    return out;
+}
+
+// --- ISO-2022-KR / ISO-2022-CN (SO/SI-shifted double-byte) --------------------
+
+// Decodes a SO/SI-shifted stream: ESC $ ) <F> designates the shift charset,
+// SO (0x0E) enters it, SI (0x0F) returns to ASCII. `table` is the underlying
+// code page table. The designation bytes (final char after ESC $ ) ) must have
+// been selected by the caller (KR: 0x43 'C'; CN: 0x41 'A'); a different final
+// is a strict error.
+result<std::string> so_si_to_utf8(crpc::span<const std::byte> data,
+                                  const charset_table& table,
+                                  std::uint8_t final_char) {
+    std::string out;
+    out.reserve(data.size() + data.size() / 2 + 4);
+    const std::uint8_t* const begin =
+        reinterpret_cast<const std::uint8_t*>(data.data());
+    const std::uint8_t* p = begin;
+    const std::uint8_t* const end = begin + data.size();
+    bool in_so = false;
+    std::uint8_t pending = 0;
+    while (p < end) {
+        const std::uint8_t b = *p;
+        if (b == 0x0E) {  // SO: enter designation charset
+            in_so = true;
+            pending = 0;
+            ++p;
+            continue;
+        }
+        if (b == 0x0F) {  // SI: back to ASCII
+            in_so = false;
+            pending = 0;
+            ++p;
+            continue;
+        }
+        if (b == 0x1B) {  // ESC designations
+            if (end - p < 4 || p[1] != 0x24 || p[2] != 0x29) {
+                return decode_error("charset: invalid designation escape",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            if (p[3] != final_char) {
+                return decode_error("charset: unsupported designation final",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            pending = 0;
+            p += 4;
+            continue;
+        }
+        if (!in_so) {
+            if (b >= 0x80u) {
+                return decode_error("charset: non-ASCII outside shift",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            append_utf8(out, b);
+            ++p;
+            continue;
+        }
+        if (pending == 0) {
+            if (b < 0x21u || b > 0x7Eu) {
+                return decode_error("charset: invalid double-byte lead",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            pending = b;
+            ++p;
+            continue;
+        }
+        const std::uint8_t lead = pending;
+        pending = 0;
+        if (b < 0x21u || b > 0x7Eu) {
+            return decode_error("charset: invalid double-byte trail",
+                                static_cast<std::size_t>(p - begin));
+        }
+        const cell_lookup mapped = map_cell(
+            table, static_cast<std::uint8_t>(lead + 0x80u),
+            static_cast<std::uint8_t>(b + 0x80u));
+        if (!mapped.found) {
+            return decode_error("charset: unmapped double-byte cell",
+                                static_cast<std::size_t>(p - begin - 1));
+        }
+        append_utf8(out, mapped.cp);
+        ++p;
+    }
+    if (in_so && pending != 0) {
+        return decode_error("charset: incomplete cell at end of input",
+                            static_cast<std::size_t>(end - begin - 1));
+    }
+    out.shrink_to_fit();
+    return out;
+}
+
+// Encodes UTF-8 as an SO/SI-shifted ISO-2022 stream: a designation prefix
+// (ESC $ ) <final> + SO) precedes the first non-ASCII run; SI precedes ASCII.
+result<std::vector<std::byte>> utf8_to_so_si(
+    std::string_view utf8_text, const charset_table& table,
+    std::uint8_t final_char) {
+    const auto decoded = utf8_to_code_points(utf8_text);
+    if (!decoded.ok()) {
+        return decoded.error();
+    }
+    std::vector<std::byte> out;
+    out.reserve(utf8_text.size() * 2 + 8);
+    std::size_t offset = 0;
+    bool in_so = false;
+    bool designated = false;
+    const auto emit_designation = [&out, final_char]() {
+        out.push_back(static_cast<std::byte>(0x1B));
+        out.push_back(static_cast<std::byte>(0x24));
+        out.push_back(static_cast<std::byte>(0x29));
+        out.push_back(static_cast<std::byte>(final_char));
+    };
+    for (const std::uint32_t code_point : decoded.value()) {
+        const std::size_t utf8_len =
+            code_point < 0x80u   ? 1u
+            : code_point < 0x800u ? 2u
+            : code_point < 0x10000u ? 3u : 4u;
+        if (code_point < 0x80u) {
+            if (in_so) {
+                out.push_back(static_cast<std::byte>(0x0F));  // SI
+                in_so = false;
+            }
+            out.push_back(static_cast<std::byte>(code_point));
+            offset += utf8_len;
+            continue;
+        }
+        std::uint8_t lead = 0, trail = 0;
+        if (!find_cell(table, code_point, &lead, &trail)) {
+            return encode_error("charset: code point has no form on this page",
+                                offset);
+        }
+        lead = static_cast<std::uint8_t>(lead - 0x80u);
+        trail = static_cast<std::uint8_t>(trail - 0x80u);
+        if (!designated) {
+            emit_designation();
+            designated = true;
+        }
+        if (!in_so) {
+            out.push_back(static_cast<std::byte>(0x0E));  // SO
+            in_so = true;
+        }
+        out.push_back(static_cast<std::byte>(lead));
+        out.push_back(static_cast<std::byte>(trail));
+        offset += utf8_len;
+    }
+    if (in_so) {
+        out.push_back(static_cast<std::byte>(0x0F));
+    }
+    return out;
+}
+
+// --- HZ-GB-2312 ----------------------------------------------------------------
+
+// Decodes RFC 1843 HZ: ~{ shifts to GB2312 (7-bit cells), ~} returns, ~~ is a
+// literal tilde in ASCII mode; in GB mode a ~ followed by ~ yields a cell byte
+// 0x7E, ~} exits, anything else is an error.
+result<std::string> hz_to_utf8(crpc::span<const std::byte> data) {
+    std::string out;
+    out.reserve(data.size() + data.size() / 2 + 4);
+    const std::uint8_t* const begin =
+        reinterpret_cast<const std::uint8_t*>(data.data());
+    const std::uint8_t* p = begin;
+    const std::uint8_t* const end = begin + data.size();
+    bool in_gb = false;
+    std::uint8_t pending = 0;
+    while (p < end) {
+        const std::uint8_t b = *p;
+        if (!in_gb) {
+            if (b != 0x7E) {  // not '~'
+                if (b >= 0x80u) {
+                    return decode_error("charset: non-ASCII in HZ ASCII mode",
+                                        static_cast<std::size_t>(p - begin));
+                }
+                append_utf8(out, b);
+                ++p;
+                continue;
+            }
+            // '~': needs a partner
+            if (end - p < 2) {
+                return decode_error("charset: lone tilde in HZ",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            const std::uint8_t n = p[1];
+            if (n == 0x7B) {          // ~{
+                in_gb = true;
+                pending = 0;
+                p += 2;
+                continue;
+            }
+            if (n == 0x7D) {          // ~} in ASCII -> illegal
+                return decode_error("charset: ~} while in ASCII mode",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            if (n == 0x7E) {          // ~~ -> literal ~
+                append_utf8(out, 0x7E);
+                p += 2;
+                continue;
+            }
+            return decode_error("charset: ~ followed by an illegal byte",
+                                static_cast<std::size_t>(p - begin));
+        }
+        // GB mode
+        if (pending == 0) {
+            if (b == 0x7E) {
+                if (end - p < 2) {
+                    return decode_error("charset: incomplete HZ GB sequence",
+                                        static_cast<std::size_t>(p - begin));
+                }
+                const std::uint8_t n = p[1];
+                if (n == 0x7D) {       // ~}
+                    in_gb = false;
+                    pending = 0;
+                    p += 2;
+                    continue;
+                }
+                if (n == 0x7E) {       // ~~ -> cell byte 0x7E
+                    pending = 0x7E;
+                    p += 2;
+                    continue;
+                }
+                return decode_error("charset: illegal byte after ~ in GB mode",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            if (b < 0x21u || b > 0x7Eu) {
+                return decode_error("charset: invalid GB lead cell",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            pending = b;
+            ++p;
+            continue;
+        }
+        const std::uint8_t lead = pending;
+        pending = 0;
+        std::uint8_t trail = b;
+        if (b == 0x7E) {
+            if (end - p < 2 || p[1] != 0x7E) {
+                return decode_error("charset: incomplete HZ GB trail",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            trail = 0x7E;
+            ++p;
+        } else if (b < 0x21u || b > 0x7Eu) {
+            return decode_error("charset: invalid GB trail cell",
+                                static_cast<std::size_t>(p - begin));
+        }
+        const cell_lookup mapped = map_cell(
+            table_for(936u), static_cast<std::uint8_t>(lead + 0x80u),
+            static_cast<std::uint8_t>(trail + 0x80u));
+        if (!mapped.found) {
+            return decode_error("charset: unmapped GB cell",
+                                static_cast<std::size_t>(p - begin - 1));
+        }
+        append_utf8(out, mapped.cp);
+        ++p;
+    }
+    if (pending != 0) {
+        return decode_error("charset: incomplete GB cell at end of input",
+                            static_cast<std::size_t>(end - begin - 1));
+    }
+    out.shrink_to_fit();
+    return out;
+}
+
+// Encodes UTF-8 as HZ: ASCII quoted as-is (except ~ -> ~~), GB2312 runs framed
+// with ~{ and ~}.
+result<std::vector<std::byte>> utf8_to_hz(std::string_view utf8_text) {
+    const auto decoded = utf8_to_code_points(utf8_text);
+    if (!decoded.ok()) {
+        return decoded.error();
+    }
+    const charset_table& gb = table_for(936u);
+    std::vector<std::byte> out;
+    out.reserve(utf8_text.size() * 2 + 8);
+    std::size_t offset = 0;
+    bool in_gb = false;
+    for (const std::uint32_t code_point : decoded.value()) {
+        const std::size_t utf8_len =
+            code_point < 0x80u   ? 1u
+            : code_point < 0x800u ? 2u
+            : code_point < 0x10000u ? 3u : 4u;
+        if (code_point < 0x80u) {
+            if (in_gb) {
+                out.push_back(static_cast<std::byte>(0x7E));
+                out.push_back(static_cast<std::byte>(0x7D));  // ~}
+                in_gb = false;
+            }
+            if (code_point == 0x7E) {
+                out.push_back(static_cast<std::byte>(0x7E));
+                out.push_back(static_cast<std::byte>(0x7E));  // ~~
+            } else {
+                out.push_back(static_cast<std::byte>(code_point));
+            }
+            offset += utf8_len;
+            continue;
+        }
+        std::uint8_t lead = 0, trail = 0;
+        if (!find_cell(gb, code_point, &lead, &trail)) {
+            return encode_error("charset: code point has no HZ form", offset);
+        }
+        lead = static_cast<std::uint8_t>(lead - 0x80u);
+        trail = static_cast<std::uint8_t>(trail - 0x80u);
+        if (!in_gb) {
+            out.push_back(static_cast<std::byte>(0x7E));
+            out.push_back(static_cast<std::byte>(0x7B));  // ~{
+            in_gb = true;
+        }
+        out.push_back(static_cast<std::byte>(lead));
+        out.push_back(static_cast<std::byte>(trail));
+        offset += utf8_len;
+    }
+    if (in_gb) {
+        out.push_back(static_cast<std::byte>(0x7E));
+        out.push_back(static_cast<std::byte>(0x7D));
+    }
+    return out;
 }
 
 } // namespace t3
@@ -618,38 +1213,24 @@ result<std::string> codec_to_utf8_stateful(const codec_view& view,
     if (cs == nullptr) {
         return rpc_code::invalid_argument;
     }
-    std::string out;
-    out.reserve(data.size() + data.size() / 2 + 4);
-    t3::codec_state st;  // fresh state per call: no cross-call leakage
-    const std::uint8_t* const begin =
-        reinterpret_cast<const std::uint8_t*>(data.data());
-    const std::uint8_t* p = begin;
-    const std::uint8_t* const end = begin + data.size();
-    while (p < end) {
-        const std::uint8_t b = *p;
-        if (b < 0x80u) {
-            append_utf8(out, b);
-            ++p;
-            continue;
+    const std::uint32_t id = static_cast<std::uint32_t>(cs->id);
+    switch (t3::page_kind_of(id)) {
+    case t3::page_kind::iso2022jp:
+        return t3::jp_to_utf8(data);
+    case t3::page_kind::iso2022kr:
+        return t3::so_si_to_utf8(data, table_for(51949u), 0x43);
+    case t3::page_kind::iso2022cn:
+        return t3::so_si_to_utf8(data, table_for(936u), 0x41);
+    case t3::page_kind::hz:
+        return t3::hz_to_utf8(data);
+    case t3::page_kind::utf7:
+        {
+            const std::string text(reinterpret_cast<const char*>(data.data()),
+                                   data.size());
+            return utf7_decode(text);
         }
-        const auto tr = t3::s_step(b, st);
-        if (tr == t3::s_transition::reject) {
-            return decode_error("charset: invalid stateful sequence",
-                                static_cast<std::size_t>(p - begin));
-        }
-        if (tr == t3::s_transition::incomplete) {
-            ++p;
-            continue;  // pending lead awaits its trail byte
-        }
-        // s_transition::ok: shift-in/shift-out/escape consumed, no output yet.
-        ++p;
     }
-    if (st.pending != 0) {
-        return decode_error("charset: incomplete lead byte at end of input",
-                            static_cast<std::size_t>(end - begin - 1));
-    }
-    out.shrink_to_fit();
-    return out;
+    return rpc_code::failed_precondition;
 }
 
 result<std::vector<std::byte>> utf8_to_codec_stateful(const codec_view& view,
@@ -658,24 +1239,33 @@ result<std::vector<std::byte>> utf8_to_codec_stateful(const codec_view& view,
     if (cs == nullptr) {
         return rpc_code::invalid_argument;
     }
-    std::vector<std::byte> out;
-    out.reserve(utf8_text.size() * 2);
-    t3::codec_state st;  // fresh state per call: no cross-call leakage
-    std::size_t offset = 0; // byte offset in the UTF-8 input, for error reports
-    for (std::size_t i = 0; i < utf8_text.size(); ++i) {
-        const std::uint8_t b = static_cast<std::uint8_t>(utf8_text[i]);
-        if (b < 0x80u) {
-            // ASCII: every stateful page passes it through unchanged.
-            out.push_back(static_cast<std::byte>(b));
-            offset += 1;
-            continue;
+    const std::uint32_t id = static_cast<std::uint32_t>(cs->id);
+    switch (t3::page_kind_of(id)) {
+    case t3::page_kind::iso2022jp:
+        return t3::utf8_to_jp(utf8_text);
+    case t3::page_kind::iso2022kr:
+        return t3::utf8_to_so_si(utf8_text, table_for(51949u), 0x43);
+    case t3::page_kind::iso2022cn:
+        return t3::utf8_to_so_si(utf8_text, table_for(936u), 0x41);
+    case t3::page_kind::hz:
+        return t3::utf8_to_hz(utf8_text);
+    case t3::page_kind::utf7:
+        {
+            const auto enc = utf7_encode(utf8_text);
+            if (!enc.ok()) {
+                return enc.error();
+            }
+            const std::string& s = enc.value();
+            std::vector<std::byte> out;
+            out.reserve(s.size());
+            for (const char c : s) {
+                out.push_back(static_cast<std::byte>(
+                    static_cast<std::uint8_t>(c)));
+            }
+            return out;
         }
-        // Non-ASCII UTF-8 bytes have no direct stateful form at this stage;
-        // encode them strictly as an error so callers never get silent drops.
-        return encode_error("charset: non-ASCII code point has no stateful form",
-                            offset);
     }
-    return out;
+    return rpc_code::failed_precondition;
 }
 
 result<std::string> codec_to_utf8(const codec_view& view,
@@ -700,7 +1290,7 @@ result<std::string> codec_to_utf8(const codec_view& view,
     const std::uint8_t* const end = begin + data.size();
     while (p < end) {
         const std::uint8_t b = *p;
-        if (b < 0x80u) {
+        if (b < 0x80u && t.ascii_identity) {
             append_utf8(out, b);
             ++p;
             continue;
@@ -776,8 +1366,9 @@ result<std::vector<std::byte>> utf8_to_codec(const codec_view& view,
             code_point < 0x80u   ? 1u
             : code_point < 0x800u ? 2u
             : code_point < 0x10000u ? 3u : 4u;
-        if (code_point < 0x80u) {
-            // ASCII: every page passes it through unchanged.
+        if (code_point < 0x80u && t.ascii_identity) {
+            // ASCII: pages with the identity shortcut pass it through unchanged
+            // (EBCDIC pages go through the reverse table, e.g. U+0041 -> 0xC1).
             out.push_back(static_cast<std::byte>(code_point));
             offset += utf8_len;
             continue;

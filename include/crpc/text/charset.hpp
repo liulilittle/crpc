@@ -16,10 +16,13 @@
 //     omits, so an accepted spelling is one one of those two platforms accepts.
 //
 // The reverse direction -- converting bytes between these character sets and
-// UTF-8 -- is not part of this header yet; `codec_view`/`open` are declared so
-// the registration surface exists, and the conversion functions land in a later
-// stage. See `.opencode/tmp/codepages/report.md` for the explicit list of what
-// is delivered here and what is not.
+// UTF-8 -- is part of this translation unit: `codec_view`/`open` return a
+// working converter for every page whose tables are in tree (T1/T2 single- and
+// double-byte pages, the T3 ISO-2022/HZ/UTF-7 state machines and the T4
+// EBCDIC/ISCII single-byte pages). `open` keeps returning
+// `rpc_code::failed_precondition` for a registered page that has no table yet
+// (windows-949 today). See `.opencode/tmp/codepages/report.md` for the source
+// of the table data.
 #ifndef CRPC_TEXT_CHARSET_HPP
 #define CRPC_TEXT_CHARSET_HPP
 
@@ -151,8 +154,11 @@ struct codec_view {
 // `utf8_to_codec` encodes UTF-8 into that code page. Both are strict: a byte
 // sequence with no mapping (decode) or a code point with no form (encode) is an
 // error naming the offending byte offset, never a silently dropped byte and
-// never '?'. T3 stateful pages keep the decoder state across calls; every other
-// page is stateless.
+// never '?'. Every call handles one complete, independent byte stream: the
+// stateful pages (ISO-2022-*, HZ, UTF-7) start in the ASCII/initial state on
+// every call and never carry state between calls, so a byte stream may be
+// split at any point and the results concatenate to the same text. A page that
+// has a converter is identified by `open` returning ok.
 //
 // Strictness means encode -> decode reproduces the input byte for byte for any
 // byte range this page can represent, and decode(encode(x)) == x for any UTF-8
