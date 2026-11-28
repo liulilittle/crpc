@@ -1586,6 +1586,23 @@ CRPC_TEST(charset_gb2312_to_utf8_and_back) {
                   std::string(reinterpret_cast<const char*>(in), sizeof(in)));
 }
 
+// GB2312 0xA1AC is U+2016 DOUBLE VERTICAL LINE, the reading every mainstream
+// implementation agrees on (.NET 936, CPython gb2312/gbk/gb18030). glibc's
+// EUC_CN table alone says U+2225; this pins the majority reading.
+CRPC_TEST(charset_gb2312_punctuation_row_matches_unicode) {
+    const std::uint8_t in[] = {0xA1, 0xAC};
+    const auto view = crpc::text::open(936u);
+    CRPC_CHECK(view.ok());
+    if (!view.ok()) return;
+    const auto dec = crpc::text::codec_to_utf8(
+        view.value(),
+        crpc::span<const std::byte>(reinterpret_cast<const std::byte*>(in),
+                                    sizeof(in)));
+    CRPC_CHECK(dec.ok());
+    if (!dec.ok()) return;
+    CRPC_CHECK_EQ(std::string("\xE2\x80\x96"), dec.value());  // U+2016
+}
+
 CRPC_TEST(charset_big5_to_utf8_and_back) {
     // Big5 lead/trail pair -> UTF-8 -> back must reproduce the input exactly.
     const std::uint8_t in[] = {0xA4, 0x40};
@@ -2205,7 +2222,7 @@ CRPC_TEST(charset_t4_ebcdic_roundtrip_all_pages) {
         }
         // Every byte that is mapped must round-trip byte for byte: decode the
         // single byte, then re-encode the produced UTF-8.
-        std::uint8_t mapped = 0;
+        unsigned mapped = 0;
         for (unsigned b = 0; b < 256; ++b) {
             const std::byte one{static_cast<std::uint8_t>(b)};
             const auto dec = crpc::text::codec_to_utf8(
@@ -2224,6 +2241,36 @@ CRPC_TEST(charset_t4_ebcdic_roundtrip_all_pages) {
         // Every one of these pages has at least 200 mapped bytes (the EBCDIC
         // repertoire minus a handful of reserved control slots).
         CRPC_CHECK(mapped >= 200u);
+    }
+}
+
+// Every ICU EBCDIC table maps the last byte of the plane: <U009F> \xFF |0.
+// A run that ends at 0x100 must not be truncated by an 8-bit bound, or the
+// final byte of the page silently becomes undecodable.
+CRPC_TEST(charset_t4_ebcdic_tail_byte_is_mapped) {
+    static constexpr std::uint32_t kPages[] = {
+        37u, 273u, 277u, 278u, 280u, 284u, 285u, 297u, 420u, 424u,
+        500u, 838u, 870u, 871u, 875u, 1047u, 1140u, 1141u, 1142u,
+        1143u, 1144u, 1145u, 1146u, 1147u, 1148u, 1149u,
+    };
+    for (const std::uint32_t cp : kPages) {
+        const auto view = crpc::text::open(cp);
+        CRPC_CHECK(view.ok());
+        if (!view.ok()) {
+            continue;
+        }
+        const std::byte last{0xFF};
+        const auto dec = crpc::text::codec_to_utf8(
+            view.value(), crpc::span<const std::byte>(&last, 1));
+        CRPC_CHECK(dec.ok());
+        if (dec.ok()) {
+            CRPC_CHECK_EQ(std::string("\xC2\x9F"), dec.value());
+            const auto back = crpc::text::utf8_to_codec(view.value(), dec.value());
+            CRPC_CHECK(back.ok());
+            if (back.ok() && back.value().size() == 1u) {
+                CRPC_CHECK_EQ(0xFFu, std::to_integer<unsigned>(back.value()[0]));
+            }
+        }
     }
 }
 

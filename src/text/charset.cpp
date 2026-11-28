@@ -335,8 +335,9 @@ bool lookup_pair(const charset_table& t, std::uint8_t lead, std::uint8_t trail,
             // Double-byte run: trail advances one byte per step; the first
             // trail byte of the run is pt, each subsequent step adds one.
             if (pl == static_cast<std::int32_t>(lead) &&
-                trail >= static_cast<std::uint8_t>(pt) &&
-                trail < static_cast<std::uint8_t>(pt + length)) {
+                static_cast<std::int32_t>(trail) >= static_cast<std::int32_t>(pt) &&
+                static_cast<std::int32_t>(trail) <
+                    static_cast<std::int32_t>(pt) + static_cast<std::int32_t>(length)) {
                 *cp = static_cast<std::uint32_t>(pcp) +
                       static_cast<std::uint32_t>(trail - static_cast<std::uint8_t>(pt));
                 return true;
@@ -363,13 +364,15 @@ bool lookup_byte(const charset_table& t, std::uint8_t b, std::uint32_t* cp) noex
         return true;
     }
     // Single-byte pages only: find a width-1 run whose lead range contains b.
+    // Bounds stay in the integer domain: a run ending at 0x100 (the EBCDIC tail
+    // byte 0xFF) would otherwise wrap to 0 in an 8-bit cast and never match.
     std::int32_t pl = 0, pcp = 0;
     for (std::size_t i = 0; i < t.count; ++i) {
         pl += zigzag_decode(t.lead[i]);
         pcp += zigzag_decode(t.cp[i]);
         if (t.width[i] == 1u &&
-            b >= static_cast<std::uint8_t>(pl) &&
-            b < static_cast<std::uint8_t>(pl + static_cast<std::int32_t>(t.len[i]))) {
+            static_cast<std::int32_t>(b) >= pl &&
+            static_cast<std::int32_t>(b) < pl + static_cast<std::int32_t>(t.len[i])) {
             *cp = static_cast<std::uint32_t>(pcp) +
                   static_cast<std::uint32_t>(b - static_cast<std::uint8_t>(pl));
             return true;
