@@ -2038,8 +2038,22 @@ CRPC_TEST(charset_iso2022jp_rejects_half_width_katakana) {
     CRPC_CHECK(vec_equals_hex(full, "1B244225221B2842"));
 }
 
+// Shift_JIS: 0x80, 0xA0 and 0xFD..0xFF are UNDEFINED in the Unicode
+// Consortium's CP932.TXT. Windows' .NET maps them into the private use area
+// (U+F8F0..U+F8F3) as a vendor extension, but the published table has no
+// entry for them, so they must stay undecodable here.
+CRPC_TEST(charset_shift_jis_undefined_bytes_stay_undefined) {
+    static constexpr std::uint8_t kUndef[] = {0x80u, 0xA0u, 0xFDu, 0xFEu,
+                                              0xFFu};
+    for (const std::uint8_t b : kUndef) {
+        const char in[] = {static_cast<char>(b)};
+        CRPC_CHECK_EQ(crpc::rpc_code::decode_error,
+                      decode_page_code(932u, std::string_view(in, 1)));
+    }
+}
+
 // ISO-2022-JP: ESC ( J selects JIS X 0201 Roman, where 0x5C is U+00A5 and
-// 0x7E is U+203E. CPython's iso2022_jp agrees in both directions.
+// 0x7E is U+203E. CPython iso2022_jp agrees in both directions.
 CRPC_TEST(charset_iso2022jp_roman_designation) {
     // Decode: ESC ( J then 0x5C / 0x7E.
     CRPC_CHECK_EQ(std::string("\xC2\xA5", 2),
