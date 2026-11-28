@@ -1139,6 +1139,10 @@ result<std::string> hz_to_utf8(crpc::span<const std::byte> data) {
                 p += 2;
                 continue;
             }
+            if (n == 0x0A) {          // ~\n -> line continuation, no output
+                p += 2;
+                continue;
+            }
             return decode_error("charset: ~ followed by an illegal byte",
                                 static_cast<std::size_t>(p - begin));
         }

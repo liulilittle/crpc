@@ -2209,6 +2209,21 @@ CRPC_TEST(charset_hz_roundtrip) {
     }
 }
 
+// HZ-GB-2312: ~ followed by LF is a line continuation (RFC 1843 section 2).
+// It produces no output and is only valid in ASCII mode; inside a GB cell the
+// LF byte is not a legal trail.
+CRPC_TEST(charset_hz_line_continuation) {
+    CRPC_CHECK_EQ(std::string("AB"),
+                  decode_page(52936u, std::string_view("A~\nB", 4)));
+    CRPC_CHECK_EQ(std::string(),
+                  decode_page(52936u, std::string_view("~\n", 2)));
+    CRPC_CHECK_EQ(std::string("A"),
+                  decode_page(52936u, std::string_view("A~\n", 3)));
+    // ~~ is a literal tilde, so the LF after it stays in the output.
+    CRPC_CHECK_EQ(std::string("A~\nB", 4),
+                  decode_page(52936u, std::string_view("A~~\nB", 5)));
+}
+
 // HZ-GB-2312 error: half of a tilde pair / half of a GB pair.
 CRPC_TEST(charset_hz_decode_errors) {
     // A lone '~' (RFC 1843 requires it to be doubled).
