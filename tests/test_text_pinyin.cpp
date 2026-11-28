@@ -27,16 +27,19 @@
 
 #include <crpc/error.hpp>
 #include <crpc/text/pinyin.hpp>
+#include <crpc/text/zhuyin.hpp>
 
 #include "test_framework.hpp"
 
 namespace {
 
 using crpc::rpc_code;
+using crpc::text::has_zhuyin;
 using crpc::text::pinyin_options;
 using crpc::text::pinyin_style;
 using crpc::text::to_pinyin;
 using crpc::text::to_pinyin_initials;
+using crpc::text::to_zhuyin;
 
 // Runs to_pinyin and returns the value, or a marker for a failed decode so a
 // broken case fails the assertion instead of aborting the suite.
@@ -60,6 +63,29 @@ pinyin_options with_separator(std::string_view separator) {
     pinyin_options options;
     options.separator = separator;
     return options;
+}
+
+std::string zhuyin_of(std::string_view text) {
+    const auto result = to_zhuyin(text);
+    if (CRPC_CHECK(result.ok())) {
+        return result.value();
+    }
+    return "<to_zhuyin failed>";
+}
+
+std::string zhuyin_of_cp(char32_t cp) {
+    std::string utf8;
+    if (cp < 0x80U) {
+        utf8.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800U) {
+        utf8.push_back(static_cast<char>(0xC0U | (cp >> 6)));
+        utf8.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    } else {
+        utf8.push_back(static_cast<char>(0xE0U | (cp >> 12)));
+        utf8.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+        utf8.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+    }
+    return zhuyin_of(utf8);
 }
 
 pinyin_options with_style(pinyin_style style) {
@@ -566,6 +592,38 @@ CRPC_TEST(pinyin_concurrent_purity) {
     const std::string again = pinyin_of("银行行长");
     CRPC_CHECK_EQ(first, again);
     CRPC_CHECK_EQ("yinhanghangzhang", first);
+}
+
+// --- Zhuyin readings ----------------------------------------------------------
+
+// The zhuyin table is generated from this same pinyin table, so a syllable id
+// that is off by even one position shows up here as a wrong bopomofo reading.
+// These code points sit after U+3127's syllable block in the pinyin table, which
+// is where an id shift used to start.
+
+CRPC_TEST(zhuyin_readings_match_pinyin_syllables) {
+    // The generator renders a character through the pinyin->bopomofo bridge
+    // whenever the character has a pinyin reading, so the expected form here is
+    // the one its *first* pinyin reading maps to, not BPMFBase's own column:
+    //   水 shui3 -> ㄕㄨㄟˇ, 誰 shui2 -> ㄕㄨㄟˊ, 似 shi4 -> ㄕˋ,
+    //   么 me5 -> ㄇㄜ˙, 國 guo2 -> ㄍㄨㄛˊ, 中 zhong1 -> ㄓㄨㄥ.
+    CRPC_CHECK_EQ(std::string("ㄕㄨㄟˇ"), zhuyin_of("水"));
+    CRPC_CHECK_EQ(std::string("ㄕㄨㄟˊ"), zhuyin_of("誰"));
+    CRPC_CHECK_EQ(std::string("ㄕˋ"), zhuyin_of("似"));
+    CRPC_CHECK_EQ(std::string("ㄇㄜ˙"), zhuyin_of("么"));
+    CRPC_CHECK_EQ(std::string("ㄍㄨㄛˊ"), zhuyin_of("國"));
+    CRPC_CHECK_EQ(std::string("ㄓㄨㄥ"), zhuyin_of("中"));
+}
+
+CRPC_TEST(zhuyin_every_covered_code_point_has_a_form) {
+    // The generator asserts the parsed syllable count against kSyllableCount;
+    // this guards the same invariant from the other side: every covered code
+    // point must still yield a non-empty reading.
+    const char32_t cases[] = {0x4E00, 0x4E2D, 0x6C34, 0x8C01, 0x9FA5};
+    for (char32_t cp : cases) {
+        CRPC_CHECK(has_zhuyin(cp));
+        CRPC_CHECK_FALSE(zhuyin_of_cp(cp).empty());
+    }
 }
 
 CRPC_TEST_MAIN()
