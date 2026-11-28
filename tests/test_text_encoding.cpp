@@ -1658,6 +1658,47 @@ CRPC_TEST(charset_big5_to_utf8_and_back) {
                   std::string(reinterpret_cast<const char*>(in), sizeof(in)));
 }
 
+CRPC_TEST(charset_shift_jis_half_width_katakana) {
+    // Shift_JIS mixes single-byte and double-byte units: 0xA1..0xDF are the
+    // half-width katakana block and must decode on their own. The page's stored
+    // table carries them as width-1 runs alongside the width-2 kanji runs, so a
+    // decoder that only ever reads pairs loses the whole block.
+    const auto cs = crpc::text::find_charset(932u);
+    CRPC_CHECK(cs != nullptr);
+    if (!cs) return;
+    const auto view = crpc::text::open(static_cast<std::uint32_t>(cs->id));
+    CRPC_CHECK(view.ok());
+    if (!view.ok()) return;
+
+    // .NET code page 932: 0xA1 -> U+FF61, 0xDF -> U+FF9F.
+    static constexpr struct { std::uint8_t byte; std::uint32_t cp; } kP[] = {
+        {0xA1u, 0xFF61u}, {0xA5u, 0xFF65u}, {0xB1u, 0xFF71u},
+        {0xDEu, 0xFF9Eu}, {0xDFu, 0xFF9Fu},
+    };
+    for (const auto& p : kP) {
+        const std::uint8_t in[] = {p.byte};
+        const auto r = crpc::text::codec_to_utf8(
+            view.value(), crpc::span<const std::byte>(
+                              reinterpret_cast<const std::byte*>(in), 1));
+        CRPC_CHECK(r.ok());
+        if (!r.ok()) continue;
+        std::string want;
+        append_utf8(want, p.cp);
+        CRPC_CHECK_EQ(want, r.value());
+
+        // ... and it must encode back to the same byte, not to a two-byte form.
+        const auto back = crpc::text::utf8_to_codec(view.value(), r.value());
+        CRPC_CHECK(back.ok());
+        if (back.ok()) {
+            CRPC_CHECK_EQ(std::size_t(1), back.value().size());
+            if (back.value().size() == 1) {
+                CRPC_CHECK_EQ(p.byte,
+                              std::to_integer<std::uint8_t>(back.value()[0]));
+            }
+        }
+    }
+}
+
 CRPC_TEST(charset_shift_jis_to_utf8_and_back) {
     // Shift_JIS: lead 0x82 + trail 0xA0 = U+3042 (あ) = UTF-8 E3 81 82.
     const std::uint8_t in[] = {0x82, 0xA0};

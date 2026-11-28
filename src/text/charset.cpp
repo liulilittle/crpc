@@ -354,18 +354,16 @@ bool lookup_pair(const charset_table& t, std::uint8_t lead, std::uint8_t trail,
 }
 
 bool lookup_byte(const charset_table& t, std::uint8_t b, std::uint32_t* cp) noexcept {
-    if (t.kind != codepage_kind::single_byte) {
-        return false;
-    }
     // The ASCII identity shortcut is per-page: EBCDIC pages decode 0x40 as
     // U+0020 (not U+0040), so the byte plane must be consulted even below 0x80.
     if (t.ascii_identity && b < 0x80u) {
         *cp = b;
         return true;
     }
-    // Single-byte pages only: find a width-1 run whose lead range contains b.
-    // Bounds stay in the integer domain: a run ending at 0x100 (the EBCDIC tail
-    // byte 0xFF) would otherwise wrap to 0 in an 8-bit cast and never match.
+    // Both page kinds can carry width-1 runs: a single-byte page is *only*
+    // width-1, and a double-byte page such as Shift_JIS additionally carries
+    // the half-width katakana block (0xA1..0xDF) as width-1 runs next to its
+    // width-2 runs. Rejecting the double-byte kind here loses that block.
     std::int32_t pl = 0, pcp = 0;
     for (std::size_t i = 0; i < t.count; ++i) {
         pl += zigzag_decode(t.lead[i]);
@@ -1309,7 +1307,17 @@ result<std::string> codec_to_utf8(const codec_view& view,
             ++p;
             continue;
         }
-        // Double-byte page: lead byte followed by exactly one trail byte.
+        // Double-byte page. Not every byte here starts a pair: Shift_JIS
+        // carries the half-width katakana block (0xA1..0xDF) as single-byte
+        // units, so a width-1 hit wins before the pair path is tried.
+        {
+            std::uint32_t single = 0;
+            if (lookup_byte(t, p[0], &single)) {
+                append_utf8(out, single);
+                ++p;
+                continue;
+            }
+        }
         if (end - p < 2) {
             return decode_error("charset: lone lead byte",
                                 static_cast<std::size_t>(p - begin));
