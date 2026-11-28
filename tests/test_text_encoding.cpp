@@ -2203,6 +2203,18 @@ CRPC_TEST(charset_iso2022cn_ss2_roundtrip) {
     }
 }
 
+// ISO-2022-CN: a CNS 11643 plane-1-only character must encode through
+// ESC $ ) G. U+63DB (換) has no GB 2312 form, so a decoder that lost the
+// CNS-1 branch would still pass every GB-based test above.
+CRPC_TEST(charset_iso2022cn_encodes_cns_plane_one) {
+    const std::string text("\xE6\x8F\x9B", 3);  // U+63DB, plane 1 cell 5F50
+    const auto enc = encode_page(50227u, text);
+    CRPC_CHECK(vec_equals_hex(enc, "1B2429470E5F500F"));
+    CRPC_CHECK_EQ(text, decode_page(50227u, std::string_view(
+                             reinterpret_cast<const char*>(enc.data()),
+                             enc.size())));
+}
+
 // HZ-GB-2312 (52936): decode "A中文B".
 CRPC_TEST(charset_hz_decode_real_chinese) {
     const std::string_view in("\x41\x7E\x7B\x56\x50\x4E\x44\x7E\x7D\x42", 10);
