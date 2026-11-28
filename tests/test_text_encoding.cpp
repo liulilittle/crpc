@@ -2038,6 +2038,26 @@ CRPC_TEST(charset_iso2022jp_rejects_half_width_katakana) {
     CRPC_CHECK(vec_equals_hex(full, "1B244225221B2842"));
 }
 
+// ISO-2022-JP: ESC ( J selects JIS X 0201 Roman, where 0x5C is U+00A5 and
+// 0x7E is U+203E. CPython's iso2022_jp agrees in both directions.
+CRPC_TEST(charset_iso2022jp_roman_designation) {
+    // Decode: ESC ( J then 0x5C / 0x7E.
+    CRPC_CHECK_EQ(std::string("\xC2\xA5", 2),
+                  decode_page(50220u, std::string_view("\x1B\x28\x4A\x5C", 4)));
+    CRPC_CHECK_EQ(std::string("\xE2\x80\xBE", 3),
+                  decode_page(50220u, std::string_view("\x1B\x28\x4A\x7E", 4)));
+    // ESC ( B restores ASCII, so 0x5C is a plain backslash again.
+    CRPC_CHECK_EQ(std::string("\\", 1),
+                  decode_page(50220u, std::string_view("\x1B\x28\x42\x5C", 4)));
+    // Encode: CPython '\u00a5'.encode('iso2022_jp') is 1B 28 4A 5C 1B 28 42.
+    CRPC_CHECK(vec_equals_hex(encode_page(50220u, std::string("\xC2\xA5", 2)),
+                              "1B284A5C1B2842"));
+    CRPC_CHECK(vec_equals_hex(encode_page(50220u, std::string("\xE2\x80\xBE", 3)),
+                              "1B284A7E1B2842"));
+    // Plain ASCII backslash stays one byte with no escape.
+    CRPC_CHECK(vec_equals_hex(encode_page(50220u, "\\"), "5C"));
+}
+
 // ISO-2022-JP round trip on a mixed ASCII/Japanese string.
 CRPC_TEST(charset_iso2022jp_roundtrip) {
     const std::string text("A\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E"

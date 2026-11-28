@@ -734,18 +734,28 @@ result<std::string> jp_to_utf8(crpc::span<const std::byte> data) {
         reinterpret_cast<const std::uint8_t*>(data.data());
     const std::uint8_t* p = begin;
     const std::uint8_t* const end = begin + data.size();
-    bool in_jis = false;   // mode: false = ASCII, true = JIS X 0208
+    // Three interchangeable designations: ASCII (ESC ( B), JIS X 0201 Roman
+    // (ESC ( J) and JIS X 0208 (ESC $ B / ESC $ @). Roman differs from ASCII
+    // only in two bytes: 0x5C is U+00A5 and 0x7E is U+203E.
+    enum class jp_mode { ascii, roman, jis };
+    jp_mode mode = jp_mode::ascii;
     std::uint8_t pending = 0;  // buffered JIS lead cell (0x21..0x7E)
     while (p < end) {
         const std::uint8_t b = *p;
-        if (in_jis) {
+        if (mode == jp_mode::jis) {
             if (b == 0x1B) {  // escape inside JIS mode
                 if (end - p < 3) {
                     return decode_error("charset: incomplete ISO-2022-JP escape",
                                         static_cast<std::size_t>(p - begin));
                 }
                 if (p[1] == 0x28 && p[2] == 0x42) {  // ESC ( B -> ASCII
-                    in_jis = false;
+                    mode = jp_mode::ascii;
+                    pending = 0;
+                    p += 3;
+                    continue;
+                }
+                if (p[1] == 0x28 && p[2] == 0x4A) {  // ESC ( J -> Roman
+                    mode = jp_mode::roman;
                     pending = 0;
                     p += 3;
                     continue;
@@ -790,24 +800,25 @@ result<std::string> jp_to_utf8(crpc::span<const std::byte> data) {
             ++p;
             continue;
         }
-        // ASCII mode
+        // ASCII or Roman mode
         if (b == 0x1B) {
             if (end - p < 3) {
                 return decode_error("charset: incomplete ISO-2022-JP escape",
                                     static_cast<std::size_t>(p - begin));
             }
             if (p[1] == 0x24 && (p[2] == 0x42 || p[2] == 0x40)) {
-                in_jis = true;
+                mode = jp_mode::jis;
                 pending = 0;
                 p += 3;
                 continue;
             }
             if (p[1] == 0x28 && (p[2] == 0x42 || p[2] == 0x4A ||
                                  p[2] == 0x49)) {
-                // ESC ( B/J/I return to ASCII (JIS-Roman and half-width
-                // katakana are treated as ASCII-transparent here; the payload
-                // repertoire is JIS X 0208 only).
-                in_jis = false;
+                // ESC ( B -> ASCII, ESC ( J -> JIS X 0201 Roman. ESC ( I is
+                // accepted as a mode switch only: this page carries no
+                // half-width katakana repertoire, so its payload bytes stay
+                // ASCII-transparent.
+                mode = p[2] == 0x4A ? jp_mode::roman : jp_mode::ascii;
                 pending = 0;
                 p += 3;
                 continue;
@@ -819,10 +830,20 @@ result<std::string> jp_to_utf8(crpc::span<const std::byte> data) {
             return decode_error("charset: non-ASCII outside ISO-2022-JP mode",
                                 static_cast<std::size_t>(p - begin));
         }
+        if (mode == jp_mode::roman && b == 0x5Cu) {
+            append_utf8(out, 0x00A5u);
+            ++p;
+            continue;
+        }
+        if (mode == jp_mode::roman && b == 0x7Eu) {
+            append_utf8(out, 0x203Eu);
+            ++p;
+            continue;
+        }
         append_utf8(out, b);
         ++p;
     }
-    if (in_jis && pending != 0) {
+    if (mode == jp_mode::jis && pending != 0) {
         return decode_error("charset: incomplete JIS cell at end of input",
                             static_cast<std::size_t>(end - begin - 1));
     }
@@ -841,21 +862,42 @@ result<std::vector<std::byte>> utf8_to_jp(std::string_view utf8_text) {
     std::vector<std::byte> out;
     out.reserve(utf8_text.size() * 2 + 8);
     std::size_t offset = 0;
-    bool in_jis = false;
+    enum class jp_out_mode { ascii, roman, jis };
+    jp_out_mode mode = jp_out_mode::ascii;
     const auto emit_esc = [&out](std::uint8_t a, std::uint8_t b) {
         out.push_back(static_cast<std::byte>(0x1B));
         out.push_back(static_cast<std::byte>(a));
         out.push_back(static_cast<std::byte>(b));
+    };
+    // Roman differs from ASCII in exactly two code points, and CPython's
+    // iso2022_jp leaves Roman for ASCII before writing anything that is not
+    // one of them (see '\u00a5\u00a5a' -> 1B 28 4A 5C 5C 1B 28 42 61).
+    const auto leave_roman_if_ascii_byte = [&](std::uint32_t cp) {
+        if (mode == jp_out_mode::roman && cp != 0x00A5u && cp != 0x203Eu) {
+            emit_esc(0x28, 0x42);
+            mode = jp_out_mode::ascii;
+        }
     };
     for (const std::uint32_t code_point : decoded.value()) {
         const std::size_t utf8_len =
             code_point < 0x80u   ? 1u
             : code_point < 0x800u ? 2u
             : code_point < 0x10000u ? 3u : 4u;
+        if (code_point == 0x00A5u || code_point == 0x203Eu) {
+            if (mode != jp_out_mode::roman) {
+                emit_esc(0x28, 0x4A);  // ESC ( J into JIS X 0201 Roman
+                mode = jp_out_mode::roman;
+            }
+            out.push_back(static_cast<std::byte>(code_point == 0x00A5u ? 0x5Cu
+                                                                      : 0x7Eu));
+            offset += utf8_len;
+            continue;
+        }
         if (code_point < 0x80u) {
-            if (in_jis) {
+            leave_roman_if_ascii_byte(code_point);
+            if (mode == jp_out_mode::jis) {
                 emit_esc(0x28, 0x42);  // ESC ( B back to ASCII
-                in_jis = false;
+                mode = jp_out_mode::ascii;
             }
             out.push_back(static_cast<std::byte>(code_point));
             offset += utf8_len;
@@ -889,15 +931,16 @@ result<std::vector<std::byte>> utf8_to_jp(std::string_view utf8_text) {
             lead = static_cast<std::uint8_t>(lead - 0x80u);
             trail = static_cast<std::uint8_t>(trail - 0x80u);
         }
-        if (!in_jis) {
+        leave_roman_if_ascii_byte(code_point);
+        if (mode != jp_out_mode::jis) {
             emit_esc(0x24, 0x42);  // ESC $ B into JIS X 0208
-            in_jis = true;
+            mode = jp_out_mode::jis;
         }
         out.push_back(static_cast<std::byte>(lead));
         out.push_back(static_cast<std::byte>(trail));
         offset += utf8_len;
     }
-    if (in_jis) {
+    if (mode != jp_out_mode::ascii) {
         emit_esc(0x28, 0x42);
     }
     return out;
