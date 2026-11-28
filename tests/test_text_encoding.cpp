@@ -2025,6 +2025,19 @@ CRPC_TEST(charset_iso2022jp_six_nfc_patches_encode) {
     }
 }
 
+// ISO-2022-JP has no half-width katakana repertoire. The underlying EUC-JP
+// table reaches U+FF61..U+FF9F through 0x8E-prefixed rows, but RFC 1468 gives
+// them no form here; encoding them as JIS X 0208 cells produced a stream this
+// library's own decoder rejected. CPython iso2022_jp agrees: U+FF61 raises
+// UnicodeEncodeError (only iso2022_jp_ext adds ESC ( I).
+CRPC_TEST(charset_iso2022jp_rejects_half_width_katakana) {
+    CRPC_CHECK_EQ(crpc::rpc_code::encode_error,
+                  encode_page_code(50220u, std::string("\xEF\xBD\xA1", 3)));
+    // Fullwidth katakana still has a form.
+    const auto full = encode_page(50220u, std::string("\xE3\x82\xA2", 3));
+    CRPC_CHECK(vec_equals_hex(full, "1B244225221B2842"));
+}
+
 // ISO-2022-JP round trip on a mixed ASCII/Japanese string.
 CRPC_TEST(charset_iso2022jp_roundtrip) {
     const std::string text("A\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E"
@@ -2146,6 +2159,21 @@ CRPC_TEST(charset_hz_tilde_escaping) {
     if (enc.size() == 4) {
         CRPC_CHECK(vec_equals_hex(enc, "617E7E62"));
     }
+}
+
+// HZ-GB-2312: a GB cell whose trail is 0x7E ('~') is legal and unescaped.
+// RFC 1843 section 2 defines a GB code as two bytes, first in $21-$77 and
+// second in $21-$7E; '~}' is only an escape at a cell boundary, so 0x7E as the
+// *second* byte is plain data. GB2312 trail 0xFE becomes cell byte 0x7E, so 73
+// cells (A1FE is U+3013) travel as the six bytes 7E 7B 21 7E 7E 7D: '~{', the
+// cell, then '~}'.
+CRPC_TEST(charset_hz_cell_trail_0x7e_is_data) {
+    const auto enc = encode_page(52936u, std::string("\xE3\x80\x93", 3));
+    CRPC_CHECK(vec_equals_hex(enc, "7E7B217E7E7D"));
+    CRPC_CHECK_EQ(std::string("\xE3\x80\x93", 3),
+                  decode_page(52936u, std::string_view(
+                                           reinterpret_cast<const char*>(enc.data()),
+                                           enc.size())));
 }
 
 // HZ-GB-2312 round trip.

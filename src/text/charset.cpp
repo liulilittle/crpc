@@ -877,6 +877,15 @@ result<std::vector<std::byte>> utf8_to_jp(std::string_view utf8_text) {
                 return encode_error("charset: code point has no ISO-2022-JP form",
                                     offset);
             }
+            // EUC-JP keeps the half-width katakana block behind an 0x8E prefix.
+            // ISO-2022-JP has no such repertoire: the decoder here treats
+            // ESC ( I as ASCII-transparent, and CPython iso2022_jp rejects
+            // U+FF61..U+FF9F outright. Only JIS X 0208 rows (lead >= 0xA1 in
+            // EUC-JP) have a form on this page.
+            if (lead < 0xA1u) {
+                return encode_error("charset: code point has no ISO-2022-JP form",
+                                    offset);
+            }
             lead = static_cast<std::uint8_t>(lead - 0x80u);
             trail = static_cast<std::uint8_t>(trail - 0x80u);
         }
@@ -1112,7 +1121,7 @@ result<std::string> hz_to_utf8(crpc::span<const std::byte> data) {
                 return decode_error("charset: illegal byte after ~ in GB mode",
                                     static_cast<std::size_t>(p - begin));
             }
-            if (b < 0x21u || b > 0x7Eu) {
+            if (b < 0x21u || b > 0x77u) {
                 return decode_error("charset: invalid GB lead cell",
                                     static_cast<std::size_t>(p - begin));
             }
@@ -1122,18 +1131,15 @@ result<std::string> hz_to_utf8(crpc::span<const std::byte> data) {
         }
         const std::uint8_t lead = pending;
         pending = 0;
-        std::uint8_t trail = b;
-        if (b == 0x7E) {
-            if (end - p < 2 || p[1] != 0x7E) {
-                return decode_error("charset: incomplete HZ GB trail",
-                                    static_cast<std::size_t>(p - begin));
-            }
-            trail = 0x7E;
-            ++p;
-        } else if (b < 0x21u || b > 0x7Eu) {
+        // RFC 1843 section 2: a GB code is two bytes, first in $21-$77 and
+        // second in $21-$7E. The second byte may be 0x7E ('~') and is then
+        // *not* an escape: '~}' is only recognised at a cell boundary, which
+        // is the lead position handled above.
+        if (b < 0x21u || b > 0x7Eu) {
             return decode_error("charset: invalid GB trail cell",
                                 static_cast<std::size_t>(p - begin));
         }
+        const std::uint8_t trail = b;
         const cell_lookup mapped = map_cell(
             table_for(936u), static_cast<std::uint8_t>(lead + 0x80u),
             static_cast<std::uint8_t>(trail + 0x80u));
