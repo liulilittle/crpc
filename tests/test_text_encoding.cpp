@@ -2375,6 +2375,63 @@ CRPC_TEST(charset_t4_iscii_unassigned_slot_is_decode_error) {
     }
 }
 
+// ISCII byte 0xE9 is the nukta sign, and it is its own character: the pages
+// that define it decode it to a combining nukta code point, not to a joiner.
+// .NET is context sensitive here (0xE8 0xE9 becomes virama + ZWJ), so this
+// checks the single-byte edge only, which is what a byte-plane table can
+// express.
+CRPC_TEST(charset_t4_iscii_nukta_byte) {
+    static constexpr struct { std::uint32_t page; std::uint32_t want; } kP[] = {
+        {57002u, 0x093Cu}, {57003u, 0x09BCu}, {57006u, 0x09BCu},
+        {57007u, 0x0B3Cu}, {57010u, 0x0ABCu}, {57011u, 0x0A3Cu},
+    };
+    for (const auto& p : kP) {
+        const auto view = crpc::text::open(p.page);
+        CRPC_CHECK(view.ok());
+        if (!view.ok()) {
+            continue;
+        }
+        const std::string_view one("\xE9", 1);
+        const auto r = crpc::text::codec_to_utf8(
+            view.value(), crpc::span<const std::byte>(
+                              reinterpret_cast<const std::byte*>(one.data()),
+                              one.size()));
+        CRPC_CHECK(r.ok());
+        if (r.ok()) {
+            std::string want;
+            append_utf8(want, p.want);
+            CRPC_CHECK_EQ(want, r.value());
+        }
+    }
+}
+
+// The nukta sign must also encode back to 0xE9, otherwise the page cannot
+// round-trip text that contains it.
+CRPC_TEST(charset_t4_iscii_nukta_encodes_back) {
+    static constexpr struct { std::uint32_t page; std::uint32_t cp; } kP[] = {
+        {57002u, 0x093Cu}, {57003u, 0x09BCu}, {57007u, 0x0B3Cu},
+        {57010u, 0x0ABCu}, {57011u, 0x0A3Cu},
+    };
+    for (const auto& p : kP) {
+        std::string text;
+        append_utf8(text, p.cp);
+        const auto view = crpc::text::open(p.page);
+        CRPC_CHECK(view.ok());
+        if (!view.ok()) {
+            continue;
+        }
+        const auto r = crpc::text::utf8_to_codec(view.value(), text);
+        CRPC_CHECK(r.ok());
+        if (r.ok()) {
+            CRPC_CHECK_EQ(std::size_t(1), r.value().size());
+            if (r.value().size() == 1) {
+                CRPC_CHECK_EQ(0xE9u,
+                              std::to_integer<std::uint8_t>(r.value()[0]));
+            }
+        }
+    }
+}
+
 } // namespace
 
 CRPC_TEST_MAIN()

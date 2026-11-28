@@ -1682,7 +1682,7 @@ constexpr std::uint32_t kIscii57002Cp[129u] = {
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4294u, 4u, 4u, 4u, 4u, 4u, 6u, 4u, 5u, 10u, 4u,
    5u, 8u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 96u, 93u, 4u, 4u, 4u, 4u, 12u,
-   4u, 4u, 8u, 4u, 5u, 10u, 4u, 5u, 8u, 11648u, 11601u, 4u, 4u, 4u, 4u, 4u,
+   4u, 4u, 8u, 4u, 5u, 10u, 4u, 5u, 8u, 33u, 80u, 4u, 4u, 4u, 4u, 4u,
 };
 
 constexpr std::uint16_t kIscii57002Len[129u] = {
@@ -1728,7 +1728,7 @@ constexpr std::uint32_t kIscii57003Cp[131u] = {
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4550u, 4u, 4u, 4u, 4u, 4u, 8u, 0u, 2u, 6u, 0u,
    2u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 0u, 4u, 4u, 4u, 98u, 93u, 0u, 4u, 0u, 0u, 11u,
-   20u, 4u, 12u, 4u, 4u, 10u, 0u, 2u, 6u, 0u, 2u, 11394u, 16317u, 4976u, 4u, 4u, 4u, 4u,
+   20u, 4u, 12u, 4u, 4u, 10u, 0u, 2u, 6u, 0u, 2u, 31u, 4891u, 4976u, 4u, 4u, 4u, 4u,
 };
 
 constexpr std::uint16_t kIscii57003Len[131u] = {
@@ -1749,97 +1749,96 @@ constexpr std::uint8_t kIscii57003Width[131u] = {
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
 };
 
-// cp 57004 ISCII (.NET byte-plane, 135 runs over 239 mapped bytes, 17 unmapped slots)
-constexpr std::uint16_t kIscii57004Lead[135u] = {
+// cp 57004 ISCII (.NET byte-plane, 134 runs over 238 mapped bytes, 18 unmapped slots)
+constexpr std::uint16_t kIscii57004Lead[134u] = {
    0u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 8u, 4u, 4u, 4u, 6u, 2u, 4u, 2u, 4u, 2u, 4u, 2u,
    2u, 2u, 4u, 2u, 2u, 2u, 4u, 2u, 2u, 2u, 4u, 2u, 2u, 2u, 4u, 2u, 2u, 2u, 2u, 4u, 4u, 4u, 4u,
-   2u, 2u, 4u, 4u, 4u, 4u, 4u, 4u, 2u, 2u, 4u, 2u, 4u, 2u, 14u, 2u, 4u, 4u, 4u, 4u,
+   2u, 2u, 4u, 4u, 4u, 4u, 4u, 4u, 2u, 2u, 4u, 2u, 6u, 14u, 2u, 4u, 4u, 4u, 4u,
 };
 
-constexpr std::uint16_t kIscii57004Trail[135u] = {
+constexpr std::uint16_t kIscii57004Trail[134u] = {
    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
-   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
 };
 
-constexpr std::uint32_t kIscii57004Cp[135u] = {
+constexpr std::uint32_t kIscii57004Cp[134u] = {
    0u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 5576u, 6u, 4u, 4u, 12u, 0u, 2u, 4u, 4u, 0u, 2u,
    0u, 0u, 8u, 2u, 4u, 0u, 4u, 2u, 0u, 0u, 8u, 2u, 0u, 0u, 8u, 4u, 0u, 0u, 0u, 8u, 2u, 4u, 4u,
-   4u, 4u, 0u, 4u, 10u, 4u, 4u, 8u, 4u, 0u, 4u, 4u, 0u, 10370u, 16317u, 4u, 5998u, 4u, 4u, 4u,
-   4u,
+   4u, 4u, 0u, 4u, 10u, 4u, 4u, 8u, 4u, 0u, 4u, 4u, 0u, 5947u, 4u, 5998u, 4u, 4u, 4u, 4u,
 };
 
-constexpr std::uint16_t kIscii57004Len[135u] = {
+constexpr std::uint16_t kIscii57004Len[134u] = {
    2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
    2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
    2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
    2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 2u, 1u, 2u, 1u, 2u, 1u, 1u,
    1u, 2u, 1u, 1u, 1u, 2u, 1u, 1u, 1u, 2u, 1u, 1u, 1u, 2u, 1u, 1u, 1u, 1u, 2u, 2u, 2u, 2u, 1u,
-   1u, 2u, 1u, 2u, 2u, 1u, 2u, 1u, 1u, 2u, 1u, 2u, 1u, 1u, 1u, 2u, 2u, 2u, 2u, 1u,
+   1u, 2u, 1u, 2u, 2u, 1u, 2u, 1u, 1u, 2u, 1u, 2u, 1u, 1u, 2u, 2u, 2u, 2u, 1u,
 };
 
-constexpr std::uint8_t kIscii57004Width[135u] = {
+constexpr std::uint8_t kIscii57004Width[134u] = {
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
-   1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+   1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
 };
 
-// cp 57005 ISCII (.NET byte-plane, 129 runs over 242 mapped bytes, 14 unmapped slots)
-constexpr std::uint16_t kIscii57005Lead[129u] = {
+// cp 57005 ISCII (.NET byte-plane, 128 runs over 241 mapped bytes, 15 unmapped slots)
+constexpr std::uint16_t kIscii57005Lead[128u] = {
    0u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 6u, 4u, 2u, 4u, 4u, 4u, 2u, 4u, 2u, 2u, 4u, 2u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 2u, 2u, 4u, 4u, 4u, 4u, 4u, 2u, 2u, 4u, 4u, 4u, 4u,
-   4u, 4u, 4u, 2u, 2u, 4u, 2u, 4u, 2u, 14u, 4u, 4u, 4u, 4u,
+   4u, 4u, 4u, 2u, 2u, 4u, 2u, 6u, 14u, 4u, 4u, 4u, 4u,
 };
 
-constexpr std::uint16_t kIscii57005Trail[129u] = {
+constexpr std::uint16_t kIscii57005Trail[128u] = {
    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
-   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
 };
 
-constexpr std::uint32_t kIscii57005Cp[129u] = {
+constexpr std::uint32_t kIscii57005Cp[128u] = {
    0u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 5830u, 4u, 4u, 4u, 4u, 4u, 6u, 4u, 0u, 4u, 4u,
    0u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 0u, 4u, 4u, 4u, 2u, 4u, 4u, 0u, 4u, 4u, 4u, 10u,
-   4u, 4u, 8u, 4u, 0u, 4u, 4u, 0u, 10114u, 16317u, 6256u, 4u, 4u, 4u, 4u,
+   4u, 4u, 8u, 4u, 0u, 4u, 4u, 0u, 6203u, 6256u, 4u, 4u, 4u, 4u,
 };
 
-constexpr std::uint16_t kIscii57005Len[129u] = {
+constexpr std::uint16_t kIscii57005Len[128u] = {
    2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
    2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
    2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
    2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 2u, 2u, 2u, 1u, 2u, 1u, 1u, 2u, 1u, 2u,
    2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 1u, 2u, 2u, 2u, 2u, 2u, 1u, 1u, 2u, 2u, 1u, 2u, 2u,
-   2u, 2u, 1u, 1u, 2u, 1u, 2u, 1u, 1u, 2u, 2u, 2u, 2u, 2u,
+   2u, 2u, 1u, 1u, 2u, 1u, 2u, 1u, 2u, 2u, 2u, 2u, 2u,
 };
 
-constexpr std::uint8_t kIscii57005Width[129u] = {
+constexpr std::uint8_t kIscii57005Width[128u] = {
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
-   1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+   1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
 };
 
 // cp 57006 ISCII (.NET byte-plane, 131 runs over 242 mapped bytes, 14 unmapped slots)
@@ -1867,7 +1866,7 @@ constexpr std::uint32_t kIscii57006Cp[131u] = {
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4550u, 4u, 4u, 4u, 4u, 4u, 8u, 0u, 2u, 6u, 0u,
    2u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 0u, 4u, 4u, 4u, 98u, 93u, 0u, 4u, 0u, 0u, 11u,
-   20u, 4u, 12u, 4u, 4u, 10u, 0u, 2u, 6u, 0u, 2u, 11394u, 16317u, 4976u, 4u, 4u, 4u, 4u,
+   20u, 4u, 12u, 4u, 4u, 10u, 0u, 2u, 6u, 0u, 2u, 31u, 4891u, 4976u, 4u, 4u, 4u, 4u,
 };
 
 constexpr std::uint16_t kIscii57006Len[131u] = {
@@ -1913,7 +1912,7 @@ constexpr std::uint32_t kIscii57007Cp[130u] = {
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 5318u, 4u, 4u, 4u, 4u, 4u, 8u, 0u, 2u, 0u, 6u,
    2u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 0u, 4u, 4u, 4u, 98u, 93u, 0u, 4u, 2u, 13u, 20u,
-   4u, 12u, 4u, 4u, 10u, 0u, 2u, 6u, 0u, 2u, 10626u, 16317u, 5744u, 4u, 4u, 4u, 4u,
+   4u, 12u, 4u, 4u, 10u, 0u, 2u, 6u, 0u, 2u, 31u, 5659u, 5744u, 4u, 4u, 4u, 4u,
 };
 
 constexpr std::uint16_t kIscii57007Len[130u] = {
@@ -1934,63 +1933,17 @@ constexpr std::uint8_t kIscii57007Width[130u] = {
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
 };
 
-// cp 57008 ISCII (.NET byte-plane, 128 runs over 241 mapped bytes, 15 unmapped slots)
-constexpr std::uint16_t kIscii57008Lead[128u] = {
+// cp 57008 ISCII (.NET byte-plane, 127 runs over 240 mapped bytes, 16 unmapped slots)
+constexpr std::uint16_t kIscii57008Lead[127u] = {
    0u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 8u, 4u, 4u, 4u, 4u, 2u, 4u, 2u, 2u, 4u, 2u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 2u, 2u, 4u, 4u, 4u, 4u, 4u, 2u, 2u, 4u, 4u, 4u, 4u, 4u,
-   4u, 4u, 2u, 2u, 4u, 2u, 4u, 2u, 14u, 4u, 4u, 4u, 4u,
+   4u, 4u, 2u, 2u, 4u, 2u, 6u, 14u, 4u, 4u, 4u, 4u,
 };
 
-constexpr std::uint16_t kIscii57008Trail[128u] = {
-   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
-   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
-   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
-   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
-   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
-   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
-};
-
-constexpr std::uint32_t kIscii57008Cp[128u] = {
-   0u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
-   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
-   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
-   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 6088u, 6u, 4u, 4u, 4u, 6u, 4u, 0u, 4u, 4u, 0u,
-   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 0u, 4u, 4u, 4u, 2u, 4u, 4u, 0u, 4u, 4u, 4u, 10u, 4u,
-   4u, 8u, 4u, 0u, 4u, 4u, 0u, 9858u, 16317u, 6512u, 4u, 4u, 4u, 4u,
-};
-
-constexpr std::uint16_t kIscii57008Len[128u] = {
-   2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
-   2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
-   2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
-   2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 2u, 1u, 1u, 2u, 1u, 2u, 2u,
-   2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 1u, 2u, 2u, 2u, 2u, 2u, 1u, 1u, 2u, 2u, 1u, 2u, 2u, 2u,
-   2u, 1u, 1u, 2u, 1u, 2u, 1u, 1u, 2u, 2u, 2u, 2u, 2u,
-};
-
-constexpr std::uint8_t kIscii57008Width[128u] = {
-   1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
-   1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
-   1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
-   1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
-   1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
-   1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
-};
-
-// cp 57009 ISCII (.NET byte-plane, 127 runs over 241 mapped bytes, 15 unmapped slots)
-constexpr std::uint16_t kIscii57009Lead[127u] = {
-   0u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
-   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
-   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
-   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 8u, 4u, 4u, 4u, 4u, 2u, 4u, 2u, 2u, 4u, 2u, 4u,
-   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 2u, 2u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
-   4u, 2u, 2u, 4u, 2u, 4u, 2u, 14u, 4u, 4u, 4u, 4u,
-};
-
-constexpr std::uint16_t kIscii57009Trail[127u] = {
+constexpr std::uint16_t kIscii57008Trail[127u] = {
    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
@@ -1999,31 +1952,77 @@ constexpr std::uint16_t kIscii57009Trail[127u] = {
    0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
 };
 
-constexpr std::uint32_t kIscii57009Cp[127u] = {
+constexpr std::uint32_t kIscii57008Cp[127u] = {
    0u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
-   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 6344u, 6u, 4u, 4u, 4u, 6u, 4u, 0u, 4u, 4u, 0u,
-   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 0u, 4u, 4u, 4u, 2u, 4u, 4u, 4u, 4u, 4u, 10u, 4u, 4u,
-   8u, 4u, 0u, 4u, 4u, 0u, 9602u, 16317u, 6768u, 4u, 4u, 4u, 4u,
+   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 6088u, 6u, 4u, 4u, 4u, 6u, 4u, 0u, 4u, 4u, 0u,
+   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 0u, 4u, 4u, 4u, 2u, 4u, 4u, 0u, 4u, 4u, 4u, 10u, 4u,
+   4u, 8u, 4u, 0u, 4u, 4u, 0u, 6459u, 6512u, 4u, 4u, 4u, 4u,
 };
 
-constexpr std::uint16_t kIscii57009Len[127u] = {
+constexpr std::uint16_t kIscii57008Len[127u] = {
    2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
    2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
    2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
    2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 2u, 1u, 1u, 2u, 1u, 2u, 2u,
-   2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 1u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 2u, 2u, 2u, 2u,
-   1u, 1u, 2u, 1u, 2u, 1u, 1u, 2u, 2u, 2u, 2u, 2u,
+   2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 1u, 2u, 2u, 2u, 2u, 2u, 1u, 1u, 2u, 2u, 1u, 2u, 2u, 2u,
+   2u, 1u, 1u, 2u, 1u, 2u, 1u, 2u, 2u, 2u, 2u, 2u,
 };
 
-constexpr std::uint8_t kIscii57009Width[127u] = {
+constexpr std::uint8_t kIscii57008Width[127u] = {
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+};
+
+// cp 57009 ISCII (.NET byte-plane, 126 runs over 240 mapped bytes, 16 unmapped slots)
+constexpr std::uint16_t kIscii57009Lead[126u] = {
+   0u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
+   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
+   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
+   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 8u, 4u, 4u, 4u, 4u, 2u, 4u, 2u, 2u, 4u, 2u, 4u,
+   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 2u, 2u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
+   4u, 2u, 2u, 4u, 2u, 6u, 14u, 4u, 4u, 4u, 4u,
+};
+
+constexpr std::uint16_t kIscii57009Trail[126u] = {
+   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+   0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+};
+
+constexpr std::uint32_t kIscii57009Cp[126u] = {
+   0u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
+   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
+   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
+   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 6344u, 6u, 4u, 4u, 4u, 6u, 4u, 0u, 4u, 4u, 0u,
+   4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 0u, 4u, 4u, 4u, 2u, 4u, 4u, 4u, 4u, 4u, 10u, 4u, 4u,
+   8u, 4u, 0u, 4u, 4u, 0u, 6715u, 6768u, 4u, 4u, 4u, 4u,
+};
+
+constexpr std::uint16_t kIscii57009Len[126u] = {
+   2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
+   2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
+   2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u,
+   2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 2u, 1u, 1u, 2u, 1u, 2u, 2u,
+   2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 1u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u, 1u, 2u, 2u, 2u, 2u,
+   1u, 1u, 2u, 1u, 2u, 1u, 2u, 2u, 2u, 2u, 2u,
+};
+
+constexpr std::uint8_t kIscii57009Width[126u] = {
+   1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+   1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+   1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+   1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+   1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
+   1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
 };
 
 // cp 57010 ISCII (.NET byte-plane, 130 runs over 242 mapped bytes, 14 unmapped slots)
@@ -2051,7 +2050,7 @@ constexpr std::uint32_t kIscii57010Cp[130u] = {
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 5062u, 4u, 4u, 4u, 4u, 4u, 8u, 0u, 3u, 0u, 12u,
    3u, 8u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 2u, 4u, 4u, 4u, 2u, 2u, 4u, 2u, 4u, 4u, 4u, 10u,
-   4u, 4u, 10u, 0u, 3u, 12u, 0u, 3u, 8u, 10880u, 16317u, 5488u, 4u, 4u, 4u, 4u,
+   4u, 4u, 10u, 0u, 3u, 12u, 0u, 3u, 8u, 33u, 5403u, 5488u, 4u, 4u, 4u, 4u,
 };
 
 constexpr std::uint16_t kIscii57010Len[130u] = {
@@ -2097,7 +2096,7 @@ constexpr std::uint32_t kIscii57011Cp[127u] = {
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4808u, 6u, 4u, 4u, 12u, 0u, 2u, 0u, 6u, 2u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 0u, 4u, 4u, 4u, 2u, 2u, 4u, 2u, 4u, 2u, 4u, 12u, 4u, 4u,
-   10u, 0u, 2u, 6u, 0u, 2u, 11138u, 16317u, 5232u, 4u, 4u, 4u, 4u,
+   10u, 0u, 2u, 6u, 0u, 2u, 31u, 5147u, 5232u, 4u, 4u, 4u, 4u,
 };
 
 constexpr std::uint16_t kIscii57011Len[127u] = {
