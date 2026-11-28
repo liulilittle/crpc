@@ -959,7 +959,7 @@ constexpr std::uint8_t kIso88599Width[132u] = {
    1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u,
 };
 
-// ISO-8859-10 (single_byte, code page 28601), 157 runs covering 256 byte pairs
+// ISO-8859-10 (single_byte, code page 28600), 157 runs covering 256 byte pairs
 constexpr std::uint16_t kIso885910Lead[157u] = {
    0u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
    4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u, 4u,
@@ -12793,7 +12793,7 @@ constexpr std::uint8_t kGb2312Width[6926u] = {
 // ---- registry descriptors --------------------------------------
 constexpr std::uint16_t kCodepageIds[28u] = {
    1250u, 1251u, 1252u, 1253u, 1254u, 1255u, 1256u, 1257u, 1258u, 28591u, 28592u, 28593u,
-   28594u, 28595u, 28596u, 28597u, 28598u, 28599u, 28601u, 28603u, 28604u, 28605u, 28606u,
+   28594u, 28595u, 28596u, 28597u, 28598u, 28599u, 28600u, 28603u, 28604u, 28605u, 28606u,
    950u, 932u, 20932u, 51949u, 936u,
 };
 constexpr std::uint8_t kCodepageKind[28u] = {

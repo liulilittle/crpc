@@ -1561,6 +1561,38 @@ CRPC_TEST(charset_iso8859_1_to_utf8_and_back) {
                   std::string(reinterpret_cast<const char*>(in), sizeof(in)));
 }
 
+CRPC_TEST(charset_iso8859_10_is_code_page_28600_not_28601) {
+    // ISO-8859-10 (Latin-6 / Nordic) is Windows code page 28600; 28601 is
+    // ISO-8859-11 (Latin/Thai) and is not one of the pages this library
+    // implements. Registering the Nordic table under 28601 makes the page
+    // unreachable by its documented number and silently returns Nordic text
+    // for a Thai code page id.
+    const auto nordic = crpc::text::find_charset(28600u);
+    CRPC_CHECK(nordic != nullptr);
+    if (!nordic) return;
+    CRPC_CHECK_EQ(static_cast<std::uint32_t>(enc::codepage_id::iso_8859_10),
+                  static_cast<std::uint32_t>(nordic->id));
+    CRPC_CHECK(crpc::text::find_charset(28601u) == nullptr);
+
+    const auto view = crpc::text::open(28600u);
+    CRPC_CHECK(view.ok());
+    if (!view.ok()) return;
+    const std::uint8_t in[] = {0xA1};
+    const auto utf8 = crpc::text::codec_to_utf8(
+        view.value(),
+        crpc::span<const std::byte>(reinterpret_cast<const std::byte*>(in),
+                                    sizeof(in)));
+    CRPC_CHECK(utf8.ok());
+    if (!utf8.ok()) return;
+    CRPC_CHECK_EQ(std::string("\xC4\x84"), utf8.value());
+    const auto back = crpc::text::utf8_to_codec(view.value(), utf8.value());
+    CRPC_CHECK(back.ok());
+    if (!back.ok()) return;
+    CRPC_CHECK_EQ(std::size_t(1), back.value().size());
+    if (back.value().size() != 1) return;
+    CRPC_CHECK_EQ(0xA1, std::to_integer<int>(back.value()[0]));
+}
+
 // --- T2 double-byte CJK round trips -----------------------------------------
 
 CRPC_TEST(charset_gb2312_to_utf8_and_back) {

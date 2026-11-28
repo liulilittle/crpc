@@ -444,7 +444,7 @@ const charset_table& table_for(std::uint32_t code_page) {
         {codepage_kind::single_byte, 28599u, kIso88599Lead, kIso88599Trail,
          nullptr, kIso88599Cp, kIso88599Len, kIso88599Width,
          sizeof(kIso88599Lead) / sizeof(kIso88599Lead[0])},
-        {codepage_kind::single_byte, 28601u, kIso885910Lead, kIso885910Trail,
+        {codepage_kind::single_byte, 28600u, kIso885910Lead, kIso885910Trail,
          nullptr, kIso885910Cp, kIso885910Len, kIso885910Width,
          sizeof(kIso885910Lead) / sizeof(kIso885910Lead[0])},
         {codepage_kind::single_byte, 28603u, kIso885913Lead, kIso885913Trail,
