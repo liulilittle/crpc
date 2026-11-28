@@ -2167,6 +2167,42 @@ CRPC_TEST(charset_iso2022cn_rejects_raw_gb_bytes) {
                                    std::string_view("\xD6\xD0\xCE\xC4", 4)));
 }
 
+// ISO-2022-CN: RFC 1922's own worked example, which uses two SOdesignations.
+// "exchange" twice: simplified through GB 2312, then traditional through CNS
+// 11643 plane 1. The spec prints the bytes below; both halves must decode.
+CRPC_TEST(charset_iso2022cn_rfc_example_two_designations) {
+    const std::string_view in(
+        "\x1B\x24\x29\x41\x0E\x3D\x3B\x3B\x3B"
+        "\x1B\x24\x29\x47\x47\x28\x5F\x50\x0F", 18);
+    // 交换 (GB 2312) then 交換 (CNS 11643-1)
+    CRPC_CHECK_EQ(std::string("\xE4\xBA\xA4\xE6\x8D\xA2"
+                              "\xE4\xBA\xA4\xE6\x8F\x9B", 12),
+                  decode_page(50227u, in));
+}
+
+// ISO-2022-CN: SS2 (ESC N) carries exactly one CNS 11643 plane-2 character and
+// then restores the previous SO/SI state.
+CRPC_TEST(charset_iso2022cn_ss2_carries_plane_two) {
+    // ESC$*H ESC$)A SO 2121 (U+3000) SS2 2121 (U+4E42) SI
+    const std::string_view in(
+        "\x1B\x24\x2A\x48\x1B\x24\x29\x41\x0E\x21\x21"
+        "\x1B\x4E\x21\x21\x0F", 16);
+    CRPC_CHECK_EQ(std::string("\xE3\x80\x80\xE4\xB9\x82", 6),
+                  decode_page(50227u, in));
+}
+
+// ISO-2022-CN: a CNS 11643 plane-2 character round trips through SS2.
+CRPC_TEST(charset_iso2022cn_ss2_roundtrip) {
+    const std::string text("\xE4\xB9\x82", 3);  // U+4E42, plane 2 cell 2121
+    const auto enc = encode_page(50227u, text);
+    CRPC_CHECK(!enc.empty());
+    if (!enc.empty()) {
+        CRPC_CHECK_EQ(text, decode_page(50227u, std::string_view(
+                                               reinterpret_cast<const char*>(enc.data()),
+                                               enc.size())));
+    }
+}
+
 // HZ-GB-2312 (52936): decode "A中文B".
 CRPC_TEST(charset_hz_decode_real_chinese) {
     const std::string_view in("\x41\x7E\x7B\x56\x50\x4E\x44\x7E\x7D\x42", 10);

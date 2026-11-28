@@ -20,6 +20,7 @@
 
 #include "codepages_table.inc"
 #include "charset_t34.inc"
+#include "charset_cns.inc"
 
 namespace crpc {
 namespace text {
@@ -1092,6 +1093,300 @@ result<std::vector<std::byte>> utf8_to_so_si(
     return out;
 }
 
+// --- ISO-2022-CN (RFC 1922) ---------------------------------------------------
+
+// One 94x94 plane stored the same way as the double-byte pages: cumulative
+// zigzag deltas over maximal runs. CNS tables are 7-bit (0x21..0x7E) because
+// RFC 1922 carries them through SO/SS2 rather than as 8-bit bytes.
+struct cns_runset {
+    const std::uint16_t* lead;
+    const std::uint16_t* trail;
+    const std::uint32_t* cp;
+    const std::uint16_t* len;
+    std::size_t count;
+};
+
+constexpr cns_runset kCnsP1 = {kCns11643P1Lead, kCns11643P1Trail,
+                               kCns11643P1Cp, kCns11643P1Len,
+                               kCns11643P1Count};
+constexpr cns_runset kCnsP2 = {kCns11643P2Lead, kCns11643P2Trail,
+                               kCns11643P2Cp, kCns11643P2Len,
+                               kCns11643P2Count};
+
+bool cns_lookup(const cns_runset& t, std::uint8_t lead, std::uint8_t trail,
+                std::uint32_t* cp) noexcept {
+    if (lead < 0x21u || lead > 0x7Eu || trail < 0x21u || trail > 0x7Eu) {
+        return false;
+    }
+    std::int32_t pl = 0, pt = 0, pcp = 0;
+    for (std::size_t i = 0; i < t.count; ++i) {
+        pl += zigzag_decode(t.lead[i]);
+        pt += zigzag_decode(t.trail[i]);
+        pcp += zigzag_decode(t.cp[i]);
+        if (static_cast<std::int32_t>(lead) != pl) {
+            continue;
+        }
+        const std::int32_t index = static_cast<std::int32_t>(trail) - pt;
+        if (index < 0 || index >= static_cast<std::int32_t>(t.len[i])) {
+            continue;
+        }
+        *cp = static_cast<std::uint32_t>(pcp + index);
+        return true;
+    }
+    return false;
+}
+
+bool cns_find(const cns_runset& t, std::uint32_t cp, std::uint8_t* lead,
+              std::uint8_t* trail) noexcept {
+    std::int32_t pl = 0, pt = 0, pcp = 0;
+    for (std::size_t i = 0; i < t.count; ++i) {
+        pl += zigzag_decode(t.lead[i]);
+        pt += zigzag_decode(t.trail[i]);
+        pcp += zigzag_decode(t.cp[i]);
+        const std::int32_t length = t.len[i];
+        if (static_cast<std::int32_t>(cp) < pcp ||
+            static_cast<std::int32_t>(cp) >= pcp + length) {
+            continue;
+        }
+        *lead = static_cast<std::uint8_t>(pl);
+        *trail = static_cast<std::uint8_t>(
+            pt + (static_cast<std::int32_t>(cp) - pcp));
+        return true;
+    }
+    return false;
+}
+
+// Decodes RFC 1922 ISO-2022-CN: SI for ASCII, SO for the current SOdesignation
+// (GB 2312 by default, or CNS 11643 plane 1 after ESC $ ) G), and SS2
+// (ESC N) for exactly two bytes of CNS 11643 plane 2.
+result<std::string> cn_to_utf8(crpc::span<const std::byte> data) {
+    std::string out;
+    out.reserve(data.size() + data.size() / 2 + 4);
+    const std::uint8_t* const begin =
+        reinterpret_cast<const std::uint8_t*>(data.data());
+    const std::uint8_t* p = begin;
+    const std::uint8_t* const end = begin + data.size();
+    enum class so_charset { gb2312, cns1 };
+    so_charset so_sel = so_charset::gb2312;
+    bool in_so = false;
+    std::uint8_t pending = 0;
+    while (p < end) {
+        const std::uint8_t b = *p;
+        if (b == 0x0E) {  // SO
+            in_so = true;
+            pending = 0;
+            ++p;
+            continue;
+        }
+        if (b == 0x0F) {  // SI
+            in_so = false;
+            pending = 0;
+            ++p;
+            continue;
+        }
+        if (b == 0x1B) {
+            if (end - p < 2) {
+                return decode_error("charset: incomplete ISO-2022-CN escape",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            if (pending != 0) {
+                return decode_error("charset: escape inside a cell",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            if (p[1] == 0x4E) {  // SS2: the next two bytes are CNS plane 2
+                if (end - p < 4) {
+                    return decode_error("charset: incomplete ISO-2022-CN SS2",
+                                        static_cast<std::size_t>(p - begin));
+                }
+                std::uint32_t cp = 0;
+                if (!cns_lookup(kCnsP2, p[2], p[3], &cp)) {
+                    return decode_error("charset: unmapped SS2 cell",
+                                        static_cast<std::size_t>(p - begin));
+                }
+                append_utf8(out, cp);
+                p += 4;
+                continue;
+            }
+            if (p[1] == 0x24) {  // ESC $ ) <F> / ESC $ * <F>
+                if (end - p < 4) {
+                    return decode_error(
+                        "charset: incomplete ISO-2022-CN designation",
+                        static_cast<std::size_t>(p - begin));
+                }
+                const std::uint8_t scope = p[2];
+                const std::uint8_t final_char = p[3];
+                if (scope == 0x29) {  // SOdesignation
+                    if (final_char == 0x41) {
+                        so_sel = so_charset::gb2312;
+                    } else if (final_char == 0x47) {
+                        so_sel = so_charset::cns1;
+                    } else {
+                        return decode_error(
+                            "charset: unsupported SO designation",
+                            static_cast<std::size_t>(p - begin));
+                    }
+                } else if (scope == 0x2A) {  // SS2designation
+                    if (final_char != 0x48) {
+                        return decode_error(
+                            "charset: unsupported SS2 designation",
+                            static_cast<std::size_t>(p - begin));
+                    }
+                } else {
+                    return decode_error("charset: unsupported designation",
+                                        static_cast<std::size_t>(p - begin));
+                }
+                p += 4;
+                continue;
+            }
+            return decode_error("charset: unsupported ISO-2022-CN escape",
+                                static_cast<std::size_t>(p - begin));
+        }
+        if (!in_so) {
+            if (b >= 0x80u) {
+                return decode_error("charset: non-ASCII outside shift",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            append_utf8(out, b);
+            ++p;
+            continue;
+        }
+        if (pending == 0) {
+            if (b < 0x21u || b > 0x7Eu) {
+                return decode_error("charset: invalid double-byte lead",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            pending = b;
+            ++p;
+            continue;
+        }
+        const std::uint8_t lead = pending;
+        pending = 0;
+        if (b < 0x21u || b > 0x7Eu) {
+            return decode_error("charset: invalid double-byte trail",
+                                static_cast<std::size_t>(p - begin));
+        }
+        std::uint32_t cp = 0;
+        const bool found =
+            so_sel == so_charset::gb2312
+                ? lookup_pair(table_for(936u),
+                              static_cast<std::uint8_t>(lead + 0x80u),
+                              static_cast<std::uint8_t>(b + 0x80u), &cp)
+                : cns_lookup(kCnsP1, lead, b, &cp);
+        if (!found) {
+            return decode_error("charset: unmapped double-byte cell",
+                                static_cast<std::size_t>(p - begin - 1));
+        }
+        append_utf8(out, cp);
+        ++p;
+    }
+    if (in_so && pending != 0) {
+        return decode_error("charset: incomplete cell at end of input",
+                            static_cast<std::size_t>(end - begin - 1));
+    }
+    out.shrink_to_fit();
+    return out;
+}
+
+// Encodes UTF-8 as ISO-2022-CN. SOdesignation is emitted lazily the first time
+// the run's charset changes; SS2 carries plane 2 characters one at a time.
+result<std::vector<std::byte>> utf8_to_cn(std::string_view utf8_text) {
+    const auto decoded = utf8_to_code_points(utf8_text);
+    if (!decoded.ok()) {
+        return decoded.error();
+    }
+    std::vector<std::byte> out;
+    out.reserve(utf8_text.size() * 2 + 8);
+    std::size_t offset = 0;
+    enum class so_charset { gb2312, cns1 };
+    bool in_so = false;
+    bool so_designated = false;
+    bool ss2_designated = false;
+    so_charset so_sel = so_charset::gb2312;
+    const auto emit_so_designation = [&out](std::uint8_t final_char) {
+        out.push_back(static_cast<std::byte>(0x1B));
+        out.push_back(static_cast<std::byte>(0x24));
+        out.push_back(static_cast<std::byte>(0x29));
+        out.push_back(static_cast<std::byte>(final_char));
+    };
+    for (const std::uint32_t code_point : decoded.value()) {
+        const std::size_t utf8_len =
+            code_point < 0x80u   ? 1u
+            : code_point < 0x800u ? 2u
+            : code_point < 0x10000u ? 3u : 4u;
+        if (code_point < 0x80u) {
+            if (in_so) {
+                out.push_back(static_cast<std::byte>(0x0F));
+                in_so = false;
+            }
+            out.push_back(static_cast<std::byte>(code_point));
+            offset += utf8_len;
+            continue;
+        }
+        std::uint8_t lead = 0, trail = 0;
+        // GB 2312 first: it is the charset SO carries by default.
+        bool gb_ok = false;
+        {
+            std::uint8_t gb_lead = 0, gb_trail = 0;
+            if (find_cell(table_for(936u), code_point, &gb_lead, &gb_trail)) {
+                gb_ok = true;
+                lead = static_cast<std::uint8_t>(gb_lead - 0x80u);
+                trail = static_cast<std::uint8_t>(gb_trail - 0x80u);
+            }
+        }
+        if (gb_ok) {
+            if (!so_designated || so_sel != so_charset::gb2312) {
+                emit_so_designation(0x41);  // ESC $ ) A
+                so_designated = true;
+                so_sel = so_charset::gb2312;
+            }
+            if (!in_so) {
+                out.push_back(static_cast<std::byte>(0x0E));
+                in_so = true;
+            }
+            out.push_back(static_cast<std::byte>(lead));
+            out.push_back(static_cast<std::byte>(trail));
+            offset += utf8_len;
+            continue;
+        }
+        if (cns_find(kCnsP1, code_point, &lead, &trail)) {
+            if (!so_designated || so_sel != so_charset::cns1) {
+                emit_so_designation(0x47);  // ESC $ ) G
+                so_designated = true;
+                so_sel = so_charset::cns1;
+            }
+            if (!in_so) {
+                out.push_back(static_cast<std::byte>(0x0E));
+                in_so = true;
+            }
+            out.push_back(static_cast<std::byte>(lead));
+            out.push_back(static_cast<std::byte>(trail));
+            offset += utf8_len;
+            continue;
+        }
+        if (cns_find(kCnsP2, code_point, &lead, &trail)) {
+            if (!ss2_designated) {
+                out.push_back(static_cast<std::byte>(0x1B));
+                out.push_back(static_cast<std::byte>(0x24));
+                out.push_back(static_cast<std::byte>(0x2A));
+                out.push_back(static_cast<std::byte>(0x48));  // ESC $ * H
+                ss2_designated = true;
+            }
+            out.push_back(static_cast<std::byte>(0x1B));
+            out.push_back(static_cast<std::byte>(0x4E));  // SS2
+            out.push_back(static_cast<std::byte>(lead));
+            out.push_back(static_cast<std::byte>(trail));
+            offset += utf8_len;
+            continue;
+        }
+        return encode_error("charset: code point has no ISO-2022-CN form",
+                            offset);
+    }
+    if (in_so) {
+        out.push_back(static_cast<std::byte>(0x0F));
+    }
+    return out;
+}
+
 // --- HZ-GB-2312 ----------------------------------------------------------------
 
 // Decodes RFC 1843 HZ: ~{ shifts to GB2312 (7-bit cells), ~} returns, ~~ is a
@@ -1274,7 +1569,7 @@ result<std::string> codec_to_utf8_stateful(const codec_view& view,
     case t3::page_kind::iso2022kr:
         return t3::so_si_to_utf8(data, table_for(51949u), 0x43);
     case t3::page_kind::iso2022cn:
-        return t3::so_si_to_utf8(data, table_for(936u), 0x41);
+        return t3::cn_to_utf8(data);
     case t3::page_kind::hz:
         return t3::hz_to_utf8(data);
     case t3::page_kind::utf7:
@@ -1300,7 +1595,7 @@ result<std::vector<std::byte>> utf8_to_codec_stateful(const codec_view& view,
     case t3::page_kind::iso2022kr:
         return t3::utf8_to_so_si(utf8_text, table_for(51949u), 0x43);
     case t3::page_kind::iso2022cn:
-        return t3::utf8_to_so_si(utf8_text, table_for(936u), 0x41);
+        return t3::utf8_to_cn(utf8_text);
     case t3::page_kind::hz:
         return t3::utf8_to_hz(utf8_text);
     case t3::page_kind::utf7:
