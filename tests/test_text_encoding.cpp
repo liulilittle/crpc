@@ -23,6 +23,7 @@
 #include <crpc/text/charset.hpp>
 #include <crpc/text/encoding.hpp>
 #include <crpc/text/t2s.hpp>
+#include <crpc/text/zhuyin.hpp>
 
 #include "test_framework.hpp"
 
@@ -2068,6 +2069,104 @@ CRPC_TEST(t2s_prefix_collision_longest_wins) {
     if (r2.ok()) {
         CRPC_CHECK_EQ(std::string("\xE4\xB8\x80\xE7\xBD\x88\xE7\xBD\x88"), r2.value());
     }
+}
+
+// --- zhuyin (Bopomofo) transcription ---------------
+
+// ㄓㄨㄥ = E3 84 93 E3 84 A8 E3 84 A5 (table's own bytes, yin ping, no mark).
+CRPC_TEST(zhuyin_transcribe_zhong) {
+    const auto r = crpc::text::to_zhuyin("中");
+    CRPC_CHECK(r.ok());
+    if (r.ok()) {
+        CRPC_CHECK_EQ(std::string("\xE3\x84\x93\xE3\x84\xA8\xE3\x84\xA5"),
+                      r.value());
+    }
+}
+
+// 國 -> ㄍㄨㄛˊ (tone 2 mark is written; yin ping default applies to 中).
+CRPC_TEST(zhuyin_transcribe_guo) {
+    const auto r = crpc::text::to_zhuyin("国");
+    CRPC_CHECK(r.ok());
+    if (r.ok()) {
+        CRPC_CHECK_EQ(std::string("\xE3\x84\x8D\xE3\x84\xA8\xE3\x84\x9B"
+                                  "\xCB\x8A"),
+                      r.value());
+    }
+}
+
+// Non-Chinese preserved verbatim; separators go between syllables only.
+CRPC_TEST(zhuyin_transcribe_mixed) {
+    const auto r = crpc::text::to_zhuyin("中A国");
+    CRPC_CHECK(r.ok());
+    if (r.ok()) {
+        CRPC_CHECK_EQ(std::string("\xE3\x84\x93\xE3\x84\xA8\xE3\x84\xA5"
+                                  "A"
+                                  "\xE3\x84\x8D\xE3\x84\xA8\xE3\x84\x9B"
+                                  "\xCB\x8A"),
+                      r.value());
+    }
+}
+
+// Empty input yields empty output.
+CRPC_TEST(zhuyin_transcribe_empty) {
+    const auto r = crpc::text::to_zhuyin("");
+    CRPC_CHECK(r.ok());
+    if (r.ok()) {
+        CRPC_CHECK(r.value().empty());
+    }
+}
+
+// Malformed UTF-8 is decode_error naming the byte offset.
+CRPC_TEST(zhuyin_malformed_is_decode_error) {
+    const auto r = crpc::text::to_zhuyin("\xC3");
+    CRPC_CHECK(!r.ok());
+    CRPC_CHECK_EQ(crpc::rpc_code::decode_error, r.code());
+}
+
+// zhuyin_variants: 中 has two readings (ㄓㄨㄥ yin ping no-mark, and
+// ㄓㄨㄥˋ yang ping tone-4 mark).
+CRPC_TEST(zhuyin_variants_zhong) {
+    const auto v = crpc::text::zhuyin_variants(0x4E2DU);
+    CRPC_CHECK(v.ok());
+    if (v.ok()) {
+        CRPC_CHECK_EQ(std::size_t(2), v.value().size());
+        CRPC_CHECK_EQ(std::string("\xE3\x84\x93\xE3\x84\xA8\xE3\x84\xA5"),
+                      v.value()[0]);
+        CRPC_CHECK_EQ(std::string("\xE3\x84\x93\xE3\x84\xA8\xE3\x84\xA5"
+                                  "\xCB\x8B"),
+                      v.value()[1]);
+    }
+}
+
+// zhuyin_variants on non-Chinese yields empty vector.
+CRPC_TEST(zhuyin_variants_non_chinese_is_empty) {
+    const auto v = crpc::text::zhuyin_variants('A');
+    CRPC_CHECK(v.ok());
+    if (v.ok()) {
+        CRPC_CHECK(v.value().empty());
+    }
+}
+
+// zhuyin_variants on surrogate half is invalid_argument.
+CRPC_TEST(zhuyin_variants_surrogate_is_invalid_argument) {
+    const auto v = crpc::text::zhuyin_variants(0xD800U);
+    CRPC_CHECK(!v.ok());
+    CRPC_CHECK_EQ(crpc::rpc_code::invalid_argument, v.code());
+}
+
+// zhuyin_options::tone must be 1..5; 6 is invalid_argument.
+CRPC_TEST(zhuyin_tone_out_of_range_is_invalid_argument) {
+    crpc::text::zhuyin_options opts{crpc::text::zhuyin_style::tone_number,
+                                    6};
+    const auto r = crpc::text::to_zhuyin("中", opts);
+    CRPC_CHECK(!r.ok());
+    CRPC_CHECK_EQ(crpc::rpc_code::invalid_argument, r.code());
+}
+
+// has_zhuyin: 中 carries a reading, 'A' does not.
+CRPC_TEST(zhuyin_has_reading) {
+    CRPC_CHECK(crpc::text::has_zhuyin(0x4E2DU));
+    CRPC_CHECK_FALSE(crpc::text::has_zhuyin('A'));
 }
 
 // --- T3 real stateful conversion (ISO-2022-JP/KR/CN, HZ, UTF-7) ---------------
