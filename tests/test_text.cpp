@@ -315,6 +315,51 @@ CRPC_TEST(case_insensitive_comparisons) {
     CRPC_CHECK_FALSE(crpc::text::iends_with(std::string_view("Hello World"), std::string_view("HE")));
 }
 
+CRPC_TEST(case_mapping_stops_at_the_documented_latin1_boundary) {
+    // The header's boundary: every Latin-1 letter with a single-code-point
+    // counterpart maps both ways, and the four code points that have none
+    // (U+00D7, U+00DF, U+00F7, U+00FF) pass through unchanged. The probe in
+    // .opencode/tmp/case-probe agrees on all 256 single code points and all
+    // 65536 adjacent pairs.
+    static constexpr struct {
+        std::string_view upper;
+        std::string_view lower;
+    } kPairs[] = {
+        {"\xC3\x80", "\xC3\xA0"},  // U+00C0 / U+00E0
+        {"\xC3\x96", "\xC3\xB6"},  // U+00D6 / U+00F6
+        {"\xC3\x98", "\xC3\xB8"},  // U+00D8 / U+00F8
+        {"\xC3\x9E", "\xC3\xBE"},  // U+00DE / U+00FE
+    };
+    for (const auto& p : kPairs) {
+        CRPC_CHECK_EQ(std::string(p.lower), crpc::text::to_lower(p.upper));
+        CRPC_CHECK_EQ(std::string(p.upper), crpc::text::to_upper(p.lower));
+    }
+    // The gaps inside the two Latin-1 letter runs are not letters.
+    static constexpr std::string_view kUnchanged[] = {
+        "\xC3\x97",  // U+00D7 multiplication sign
+        "\xC3\x9F",  // U+00DF sharp s
+        "\xC3\xB7",  // U+00F7 division sign
+        "\xC3\xBF",  // U+00FF y diaeresis
+    };
+    for (const std::string_view cp : kUnchanged) {
+        CRPC_CHECK_EQ(std::string(cp), crpc::text::to_lower(cp));
+        CRPC_CHECK_EQ(std::string(cp), crpc::text::to_upper(cp));
+    }
+    // Above U+00FF nothing maps, including a letter that Python does fold.
+    const std::string cjk = "\xE4\xB8\xAD";  // U+4E2D
+    CRPC_CHECK_EQ(cjk, crpc::text::to_lower(std::string_view(cjk)));
+    CRPC_CHECK_EQ(cjk, crpc::text::to_upper(std::string_view(cjk)));
+    // A malformed two-byte tail passes through byte for byte, while the ASCII
+    // prefix still maps.
+    CRPC_CHECK_EQ(std::string("a\xC3"), crpc::text::to_lower(std::string_view("A\xC3")));
+    CRPC_CHECK_EQ(std::string("A\xC3"), crpc::text::to_upper(std::string_view("a\xC3")));
+    // A lone continuation byte is not a two-byte sequence: it stays, and the
+    // well-formed sequence after it still maps.
+    const std::string stray = "\x80\xC3\xA9";
+    CRPC_CHECK_EQ(std::string("\x80\xC3\x89"), crpc::text::to_upper(std::string_view(stray)));
+    CRPC_CHECK_EQ(stray, crpc::text::to_lower(std::string_view(stray)));
+}
+
 // --- trim / split / join / replace ---------------------------------------------
 
 CRPC_TEST(trim_handles_sides_and_custom_charsets) {

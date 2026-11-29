@@ -334,6 +334,60 @@ CRPC_TEST(graphemes_follow_uax29_extended_clusters) {
     CRPC_CHECK_EQ(crpc::rpc_code::decode_error, malformed.code());
 }
 
+// The title rule is stated in unicode.hpp: a word is a maximal run of letters
+// and combining marks, and only the first cased letter of a word is title-cased.
+// Two consequences are pinned here because they differ from Python's str.title()
+// (which uses the wider Unicode "cased" property):
+//   - Nl/So characters such as U+2170 or U+24D0 are cased but not letters, so
+//     they END a word instead of taking the title slot;
+//   - a combining mark alone therefore also ends a word, and the letter after
+//     it starts a new one.
+// The library is not wrong here; the rule is narrower than Python's by design,
+// and a silent drift either way would be a behaviour change.
+CRPC_TEST(title_case_word_rule_is_letters_and_marks) {
+    struct case_t {
+        const char* label;
+        std::string in;
+        std::string want;
+    };
+    const case_t kCases[] = {
+        // Baseline: the reachable path.
+        {"ascii", "hello world", "Hello World"},
+        // Apostrophe is punctuation, so it ends the word (Python agrees).
+        {"apostrophe", "don't", "Don'T"},
+        // A combining mark stays inside the word: the 'b' is still the second
+        // letter, so it is lower-cased rather than title-cased.
+        {"combining-mark", "a\xCC\x81" "b", "A\xCC\x81" "b"},
+        // Nl ends the word, so 'a' opens a new word and is title-cased. Python
+        // instead treats U+2170 as cased and leaves 'a' alone.
+        {"nl-then-letter", "\xE2\x85\xB0" "a", "\xE2\x85\xB0" "A"},
+        // A lone Nl is not a cased letter, so it is passed through untouched.
+        {"lone-nl", "\xE2\x85\xB0", "\xE2\x85\xB0"},
+        // So behaves like Nl here.
+        {"so-then-letter", "\xE2\x93\x90" "a", "\xE2\x93\x90" "A"},
+        // A lone combining mark has no cased letter to title-case.
+        {"lone-mn", "\xCD\x85", "\xCD\x85"},
+        // Lm is a letter but has no case, so it holds the word open and the
+        // following letter is the second one -> lower-cased.
+        {"lm-then-letter", "\xC9\xB0" "a", "\xC9\xB0" "a"},
+        // Digits and hyphens end a word.
+        {"digit-splits", "a7b", "A7B"},
+        {"hyphen-splits", "a-b", "A-B"},
+    };
+    for (const case_t& c : kCases) {
+        const auto r = crpc::text::to_case(c.in, crpc::text::case_mode::title);
+        if (!r.ok()) {
+            CRPC_CHECK(false);
+            continue;
+        }
+        if (r.value() != c.want) {
+            std::printf("  title case %s: got %s want %s\n", c.label,
+                        r.value().c_str(), c.want.c_str());
+        }
+        CRPC_CHECK_EQ(c.want, r.value());
+    }
+}
+
 CRPC_TEST(unicode_version_reports_the_table_revision) {
     CRPC_CHECK_EQ(std::string("16.0.0"), std::string(crpc::text::unicode_version()));
 }

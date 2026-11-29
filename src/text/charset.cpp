@@ -344,11 +344,58 @@ bool lookup_pair(const charset_table& t, std::uint8_t lead, std::uint8_t trail,
                 return true;
             }
         } else {
-            // Three-byte run (EUC-JP JIS X 0212): a 3-byte lead is not
-            // recognized by this stage. Skip the run so an earlier 3-byte
-            // group cannot shadow a later double-byte group (EUC-JP's JIS X
-            // 0212 rows sort before the 2-byte rows it shares).
+            // Three-byte run (EUC-JP JIS X 0212). This entry point only pairs
+            // two bytes, so the run is skipped here and matched by
+            // `lookup_triple` instead; keeping it out of the pair scan is what
+            // stops the 0x8F rows from shadowing the two-byte rows that share
+            // their lead numbering.
             continue;
+        }
+    }
+    return false;
+}
+
+// Locate one three-byte unit (EUC-JP 0x8F <lead> <trail>) in a page's run
+// table. Only EUC-JP carries `third`; every other page returns false.
+bool lookup_triple(const charset_table& t, std::uint8_t lead, std::uint8_t trail,
+                   std::uint8_t third, std::uint32_t* cp) noexcept {
+    if (t.third == nullptr) {
+        return false;
+    }
+    std::int32_t pl = 0, pt = 0, pth = 0, pcp = 0;
+    for (std::size_t i = 0; i < t.count; ++i) {
+        pl += zigzag_decode(t.lead[i]);
+        pt += zigzag_decode(t.trail[i]);
+        pth += zigzag_decode(t.third[i]);
+        pcp += zigzag_decode(t.cp[i]);
+        if (t.width[i] != 3u) {
+            continue;
+        }
+        if (pl != static_cast<std::int32_t>(lead) ||
+            pth != static_cast<std::int32_t>(third)) {
+            continue;
+        }
+        const std::int32_t length = t.len[i];
+        if (static_cast<std::int32_t>(trail) >= pt &&
+            static_cast<std::int32_t>(trail) < pt + length) {
+            *cp = static_cast<std::uint32_t>(pcp) +
+                  static_cast<std::uint32_t>(trail - pt);
+            return true;
+        }
+    }
+    return false;
+}
+
+// True when `b` starts at least one multi-byte run on this page. A trailing
+// byte that is not a lead at all is an illegal byte, not a truncated pair:
+// telling the caller "you cut a character in half" when the byte never began
+// one points at the wrong repair.
+bool is_lead_byte(const charset_table& t, std::uint8_t b) noexcept {
+    std::int32_t pl = 0;
+    for (std::size_t i = 0; i < t.count; ++i) {
+        pl += zigzag_decode(t.lead[i]);
+        if (t.width[i] >= 2u && pl == static_cast<std::int32_t>(b)) {
+            return true;
         }
     }
     return false;
@@ -1666,27 +1713,64 @@ result<std::string> codec_to_utf8(const codec_view& view,
                 continue;
             }
         }
+        // Three-byte page units (EUC-JP JIS X 0212) are matched before the
+        // pair path so a 0x8F lead is never mistaken for a two-byte lead.
+        if (t.third != nullptr && p[0] == 0x8Fu) {
+            if (end - p < 3) {
+                return decode_error("charset: incomplete three-byte sequence",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            std::uint32_t triple_cp = 0;
+            if (!lookup_triple(t, p[0], p[1], p[2], &triple_cp)) {
+                return decode_error("charset: unmapped three-byte cell",
+                                    static_cast<std::size_t>(p - begin));
+            }
+            append_utf8(out, triple_cp);
+            p += 3;
+            continue;
+        }
         if (end - p < 2) {
-            return decode_error("charset: lone lead byte",
+            return decode_error(is_lead_byte(t, p[0])
+                                    ? "charset: lone lead byte"
+                                    : "charset: invalid lead byte",
                                 static_cast<std::size_t>(p - begin));
         }
         std::uint32_t cp = 0;
         if (!lookup_pair(t, p[0], p[1], &cp)) {
-            // Distinguish illegal trail byte from unmapped pair, mirroring
-            // the GBK decoder's precedence.
-            bool trail_illegal = true;
+            // Three states, not two: the lead may be unknown, the trail may be
+            // unknown for this page, or both may be fine while the pair itself
+            // has no mapping. `t.lead`/`t.trail` hold zigzag DELTAS, so the
+            // absolute run starts have to be accumulated before comparing;
+            // comparing a raw delta against the byte made every double-byte
+            // page report "invalid lead byte at offset <lead>" for what were
+            // really trail-byte or unmapped-pair complaints.
+            bool lead_known = false;
+            bool trail_known = false;
+            std::int32_t lead_start = 0;
+            std::int32_t trail_start = 0;
             for (std::size_t i = 0; i < t.count; ++i) {
-                if (static_cast<std::uint16_t>(t.lead[i]) == p[0]) {
-                    trail_illegal = false;
-                    break;
+                lead_start += zigzag_decode(t.lead[i]);
+                trail_start += zigzag_decode(t.trail[i]);
+                if (lead_start == static_cast<std::int32_t>(p[0])) {
+                    lead_known = true;
+                }
+                if (t.width[i] == 2u &&
+                    static_cast<std::int32_t>(p[1]) >= trail_start &&
+                    static_cast<std::int32_t>(p[1]) <
+                        trail_start + static_cast<std::int32_t>(t.len[i])) {
+                    trail_known = true;
                 }
             }
-            if (trail_illegal) {
+            if (!lead_known) {
                 return decode_error("charset: invalid lead byte",
                                     static_cast<std::size_t>(p - begin));
             }
-            return decode_error("charset: invalid trail byte",
-                                static_cast<std::size_t>(p - begin) + 1);
+            if (!trail_known) {
+                return decode_error("charset: invalid trail byte",
+                                    static_cast<std::size_t>(p - begin) + 1);
+            }
+            return decode_error("charset: unmapped double-byte cell",
+                                static_cast<std::size_t>(p - begin));
         }
         append_utf8(out, cp);
         p += 2;
@@ -1753,11 +1837,16 @@ result<std::vector<std::byte>> utf8_to_codec(const codec_view& view,
             const std::uint32_t index = code_point - static_cast<std::uint32_t>(run_start);
             if (width == 1u) {
                 out.push_back(static_cast<std::byte>(pl + index));
+            } else if (width == 3u) {
+                // EUC-JP JIS X 0212: the third byte is part of the character.
+                // Emitting only lead+trail produced a two-byte sequence that
+                // decodes to something else (or to nothing at all).
+                out.push_back(static_cast<std::byte>(pl));
+                out.push_back(static_cast<std::byte>(pt + index));
+                out.push_back(static_cast<std::byte>(pth));
             } else {
-                std::uint8_t lead = static_cast<std::uint8_t>(pl);
-                std::uint8_t trail = static_cast<std::uint8_t>(pt + index);
-                out.push_back(static_cast<std::byte>(lead));
-                out.push_back(static_cast<std::byte>(trail));
+                out.push_back(static_cast<std::byte>(pl));
+                out.push_back(static_cast<std::byte>(pt + index));
             }
             found = true;
             break;

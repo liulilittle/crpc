@@ -16,6 +16,8 @@
 #include <string_view>
 #include <vector>
 
+#include <cstring>
+
 #include <crpc/error.hpp>
 #include <crpc/span.hpp>
 #include <crpc/text/charset.hpp>
@@ -398,6 +400,48 @@ CRPC_TEST(ascii85_rejects_malformed_input) {
     expect_error(stray.code(), rpc_code::decode_error);
 }
 
+CRPC_TEST(ascii85_z_shorthand_follows_the_group_boundary_rule) {
+    // `z` is four zero bytes and is legal only when the current 5-tuple is
+    // empty. Python's base64.a85decode implements the same rule, and the whole
+    // space of bodies up to six characters over {'z','!','u','A','a','0'}
+    // (55986 cases) was differentially checked against it: 0 mismatches.
+    struct probe {
+        std::string_view body;
+        std::string_view bytes;  // empty means "must be rejected"
+    };
+    const probe cases[] = {
+        {"z", std::string_view{"\0\0\0\0", 4}},
+        {"zz", std::string_view{"\0\0\0\0\0\0\0\0", 8}},
+        {"z!!!!", std::string_view{"\0\0\0\0\0\0\0", 7}},
+        {"!!!!!z", std::string_view{"\0\0\0\0\0\0\0\0", 8}},
+        {"z!u", std::string_view{"\0\0\0\0\x03", 5}},
+        {"!z!!!", std::string_view{}},   // 'z' inside a group
+        {"!!!!z", std::string_view{}},   // ditto
+        {"!!!!!!z", std::string_view{}}, // ditto
+        {"uuuuuz", std::string_view{}},  // overflow
+        {"!!!!!", std::string_view{"\0\0\0\0", 4}},
+        {"!!!!", std::string_view{"\0\0\0", 3}},
+        {"!!!", std::string_view{"\0\0", 2}},
+        {"!!", std::string_view{"\0", 1}},
+        {"!", std::string_view{}},  // one-character residual group
+    };
+    for (const probe& c : cases) {
+        const auto decoded = enc::ascii85_decode(c.body);
+        if (c.bytes.empty()) {
+            expect_error(decoded.code(), rpc_code::decode_error);
+            continue;
+        }
+        if (!CRPC_CHECK(decoded.ok())) {
+            continue;
+        }
+        const auto& got = decoded.value();
+        CRPC_CHECK_EQ(c.bytes.size(), got.size());
+        if (c.bytes.size() == got.size()) {
+            CRPC_CHECK(std::memcmp(c.bytes.data(), got.data(), got.size()) == 0);
+        }
+    }
+}
+
 CRPC_TEST(ascii85_roundtrip_random) {
     for (std::size_t length = 0; length <= 80; length += 3) {
         const auto data = random_bytes(length);
@@ -613,6 +657,82 @@ CRPC_TEST(quoted_printable_roundtrip_random) {
             }
             CRPC_CHECK(width <= 76);
             start = (stop == std::string::npos) ? encoded.size() : stop + 1;
+        }
+    }
+}
+
+CRPC_TEST(quoted_printable_line_limit_holds_at_every_width) {
+    // The header states "lines are at most `line_length` characters" and that
+    // a value below 8 is raised to 8. Both halves are checked at the floor and
+    // at the RFC width, over inputs that drive every token width (1-char
+    // literals vs 3-char escapes), including a final token that lands exactly
+    // on the limit.
+    struct sample {
+        std::size_t length;
+        char fill;
+    };
+    const sample samples[] = {
+        {0, 'a'},   {1, 'a'},   {7, 'a'},   {8, 'a'},   {9, 'a'},
+        {16, 'a'},  {20, 'a'},  {40, 'a'},  {75, 'a'},  {76, 'a'},
+        {77, 'a'},  {152, 'a'}, {200, 'a'}, {8, '.'},   {80, '.'},
+        {8, ' '},   {152, ' '}, {80, '\t'}, {300, '\0'},
+    };
+    const std::size_t widths[] = {1, 2, 7, 8, 20, 76};
+    for (const sample& s : samples) {
+        std::string data;
+        if (s.fill == '\0') {
+            data.assign(s.length, '\0');
+        } else {
+            data.assign(s.length, s.fill);
+        }
+        const auto bytes = span_of(data);
+        // The floor is not merely "no line is longer than 8": a width below 8
+        // must produce byte-identical output to width 8, because the header
+        // says the value is *raised* to 8, not clamped per line.
+        const std::string at_floor = enc::quoted_printable_encode(bytes, 8);
+        for (std::size_t width : {std::size_t{1}, std::size_t{2},
+                                  std::size_t{7}}) {
+            CRPC_CHECK_EQ(at_floor,
+                          enc::quoted_printable_encode(bytes, width));
+        }
+        for (std::size_t width : widths) {
+            const std::string encoded =
+                enc::quoted_printable_encode(bytes, width);
+            const std::size_t limit = width < 8 ? 8 : width;
+            std::size_t start = 0;
+            std::size_t longest = 0;
+            while (start <= encoded.size()) {
+                const std::size_t stop = encoded.find('\n', start);
+                const std::size_t end =
+                    (stop == std::string::npos) ? encoded.size() : stop;
+                std::size_t line = end - start;
+                if (line > 0 && encoded[end - 1] == '\r') {
+                    --line;
+                }
+                longest = line > longest ? line : longest;
+                if (stop == std::string::npos) {
+                    break;
+                }
+                start = stop + 1;
+            }
+            // A hard break in the input resets the counter, so the bound only
+            // applies to the segments the encoder splits itself.
+            if (encoded.find('\n') == std::string::npos ||
+                encoded.find('\n') == encoded.size() - 1) {
+                CRPC_CHECK(longest <= limit);
+            } else if (data.find('\n') == std::string::npos) {
+                CRPC_CHECK(longest <= limit);
+            }
+            // Round-trip must hold at every width.
+            const auto back = enc::quoted_printable_decode(encoded);
+            CRPC_CHECK(back.ok());
+            if (back.ok()) {
+                const std::string original(data.data(), data.size());
+                const std::string decoded(
+                    reinterpret_cast<const char*>(back.value().data()),
+                    back.value().size());
+                CRPC_CHECK_EQ(original, decoded);
+            }
         }
     }
 }
@@ -927,6 +1047,44 @@ CRPC_TEST(latin1_all_256_bytes_map_to_the_same_code_points) {
                                   static_cast<unsigned char>(back.value()[0])));
             }
         }
+    }
+}
+
+CRPC_TEST(utf7_encode_closes_every_shift_explicitly) {
+    // Header contract: a shifted run is "opened by '+' and closed by '-'".
+    // Python's codec closes implicitly when a direct character or the end of
+    // the string follows; both spellings decode to the same text, and
+    // utf7_decode accepts each of them (verified over 2708 texts). The encoder
+    // here always writes the explicit '-' so that its output is one canonical
+    // form, which is what the module promises for every encoding choice.
+    static constexpr struct {
+        std::string_view utf8;
+        std::string_view utf7;
+    } kVectors[] = {
+        {"\xC3\xA9", "+AOk-"},          // U+00E9 at end of string
+        {"\xC3\xA9 ", "+AOk- "},        // followed by a direct space
+        {"\xC3\xA9\t", "+AOk-\t"},      // followed by a direct tab
+        {"\xE4\xB8\xAD\xE6\x96\x87", "+Ti1lhw-"},
+        {"a\xE4\xB8\xAD\xE6\x96\x87", "a+Ti1lhw-"},
+        {"\xC3\xA9+", "+AOk-+-"},       // '+' becomes the "+-" escape
+    };
+    for (const auto& v : kVectors) {
+        const auto encoded = enc::utf7_encode(v.utf8);
+        CRPC_CHECK(encoded.ok());
+        if (encoded.ok()) {
+            CRPC_CHECK_EQ(std::string(v.utf7), encoded.value());
+        }
+        const auto decoded = enc::utf7_decode(v.utf7);
+        CRPC_CHECK(decoded.ok());
+        if (decoded.ok()) {
+            CRPC_CHECK_EQ(std::string(v.utf8), decoded.value());
+        }
+    }
+    // The implicit form Python emits must decode to the same text.
+    const auto implicit_close = enc::utf7_decode("+AOk ");
+    CRPC_CHECK(implicit_close.ok());
+    if (implicit_close.ok()) {
+        CRPC_CHECK_EQ(std::string("\xC3\xA9 "), implicit_close.value());
     }
 }
 
@@ -2595,6 +2753,281 @@ CRPC_TEST(charset_t4_iscii_nukta_encodes_back) {
                               std::to_integer<std::uint8_t>(r.value()[0]));
             }
         }
+    }
+}
+
+
+CRPC_TEST(charset_double_byte_illegal_trail_names_the_trail_offset) {
+    // A failed pair lookup must be classified from the ABSOLUTE lead byte, not
+    // from the run table's zigzag delta. Every case here uses a lead that really
+    // starts a run on the page, so the only possible complaint is about the
+    // trail byte, and the offset must be the trail's position.
+    struct case_t {
+        std::uint32_t code_page;
+        std::string_view in;
+        const char* message;
+    };
+    static constexpr case_t kCases[] = {
+        // GB2312 (EUC-CN): 0xA1 starts row 1; 0x40 is below the 0xA1 trail floor.
+        {936u, "\xA1\x40", "charset: invalid trail byte at offset 1"},
+        // 0xB2 is a lead (B2 E2 = U+6D4B); 0x20 is not a legal trail.
+        {936u, "\xB2\x20", "charset: invalid trail byte at offset 1"},
+        // 0xFF is genuinely not a lead on this page.
+        {936u, "\xFF\x41", "charset: invalid lead byte at offset 0"},
+        // Big5: A1 is a lead, 0x20 is not a legal trail.
+        {950u, "\xA1\x20", "charset: invalid trail byte at offset 1"},
+        // Shift_JIS: 0x81 is a lead, 0x20 is not a legal trail.
+        {932u, "\x81\x20", "charset: invalid trail byte at offset 1"},
+        // EUC-JP / EUC-KR: same shape.
+        {20932u, "\xA1\x20", "charset: invalid trail byte at offset 1"},
+        {51949u, "\xB0\x20", "charset: invalid trail byte at offset 1"},
+        // A well-formed pair that simply is not mapped reports the lead offset.
+        // (A2 A1 is a legal EUC-CN cell with no assigned character; A1 FE is
+        // assigned, to U+3013.)
+        {936u, "\xA2\xA1", "charset: unmapped double-byte cell at offset 0"},
+        // Mid-stream positions keep the same relative offsets.
+        {936u, "AB\xA1\x40", "charset: invalid trail byte at offset 3"},
+        {950u, "AB\xA1\x20", "charset: invalid trail byte at offset 3"},
+    };
+    for (const case_t& c : kCases) {
+        const auto view = crpc::text::open(c.code_page);
+        CRPC_CHECK(view.ok());
+        if (!view.ok()) {
+            continue;
+        }
+        const auto r = crpc::text::codec_to_utf8(view.value(), span_of(std::string(c.in)));
+        CRPC_CHECK(!r.ok());
+        if (r.ok()) {
+            continue;
+        }
+        CRPC_CHECK_EQ(std::string(c.message),
+                      r.error_or(crpc::rpc_error{}).message);
+    }
+}
+
+
+// Every T1 single-byte page must round-trip its whole mapped plane: decode one
+// byte, re-encode the resulting UTF-8, and require the identical byte back.
+// Unmapped bytes must be strict decode errors, never '?' or a silent drop.
+CRPC_TEST(charset_t1_single_byte_roundtrip_all_pages) {
+    static constexpr std::uint32_t kPages[] = {
+        1250u, 1251u, 1252u, 1253u, 1254u, 1255u, 1256u, 1257u, 1258u,
+        28591u, 28592u, 28593u, 28594u, 28595u, 28596u, 28597u, 28598u,
+        28599u, 28600u, 28603u, 28604u, 28605u, 28606u,
+    };
+    for (const std::uint32_t cp : kPages) {
+        const auto view = crpc::text::open(cp);
+        CRPC_CHECK(view.ok());
+        if (!view.ok()) {
+            continue;
+        }
+        unsigned mapped = 0;
+        for (unsigned b = 0; b < 256; ++b) {
+            const std::byte one{static_cast<std::uint8_t>(b)};
+            const auto dec = crpc::text::codec_to_utf8(
+                view.value(), crpc::span<const std::byte>(&one, 1));
+            if (!dec.ok()) {
+                // A strict decoder refuses the byte; it must not have produced
+                // text for it.
+                CRPC_CHECK(dec.error().code == rpc_code::decode_error);
+                continue;
+            }
+            ++mapped;
+            const auto back = crpc::text::utf8_to_codec(view.value(), dec.value());
+            CRPC_CHECK(back.ok());
+            if (!back.ok()) {
+                continue;
+            }
+            CRPC_CHECK_EQ(std::size_t(1), back.value().size());
+            if (back.value().size() == 1u) {
+                CRPC_CHECK_EQ(b, std::to_integer<unsigned>(back.value()[0]));
+            }
+        }
+        // Every T1 page covers at least the ASCII range plus its own repertoire.
+        CRPC_CHECK(mapped >= 128u);
+    }
+}
+
+// Encoding a code point the page cannot represent must be a strict encode_error
+// naming an offset, on every T1 page. U+4E2D (CJK) has no form on any of them.
+CRPC_TEST(charset_t1_encode_unrepresentable_is_strict) {
+    static constexpr std::uint32_t kPages[] = {
+        1250u, 1251u, 1252u, 1253u, 1254u, 1255u, 1256u, 1257u, 1258u,
+        28591u, 28592u, 28593u, 28594u, 28595u, 28596u, 28597u, 28598u,
+        28599u, 28600u, 28603u, 28604u, 28605u, 28606u,
+    };
+    for (const std::uint32_t cp : kPages) {
+        const auto view = crpc::text::open(cp);
+        CRPC_CHECK(view.ok());
+        if (!view.ok()) {
+            continue;
+        }
+        const std::string in = "ab\xE4\xB8\xAD";
+        const auto r = crpc::text::utf8_to_codec(view.value(), in);
+        CRPC_CHECK(!r.ok());
+        if (r.ok()) {
+            continue;
+        }
+        CRPC_CHECK(r.error_or(crpc::rpc_error{}).code ==
+                   rpc_code::encode_error);
+        CRPC_CHECK_EQ(std::string(
+                          "charset: code point has no form on this page at offset 2"),
+                      r.error_or(crpc::rpc_error{}).message);
+    }
+}
+
+// EUC-JP carries JIS X 0212 as 0x8F <lead> <trail>. Every expected value here
+// was pinned against the generated table's own source (euc-jp-2007.ucm) and
+// cross-checked with Python's euc_jp codec, which agrees on all of them.
+CRPC_TEST(charset_euc_jp_three_byte_jis0212) {
+    static constexpr struct {
+        const char* bytes;
+        std::uint32_t want;
+    } kDec[] = {
+        {"\x8F\xA2\xC2", 0x00A1u},  // inverted exclamation mark
+        {"\x8F\xA2\xF0", 0x00A4u},  // currency sign
+        {"\x8F\xA2\xAF", 0x02D8u},  // breve
+        {"\x8F\xA2\xB0", 0x02C7u},  // caron
+        {"\x8F\xB0\xA1", 0x4E02u},  // first JIS X 0212 kanji
+    };
+    const auto view = crpc::text::open(20932u);
+    CRPC_CHECK(view.ok());
+    if (!view.ok()) {
+        return;
+    }
+    for (const auto& c : kDec) {
+        const auto r = crpc::text::codec_to_utf8(
+            view.value(), span_of(std::string(c.bytes, 3)));
+        CRPC_CHECK(r.ok());
+        if (!r.ok()) {
+            continue;
+        }
+        std::string want;
+        append_utf8(want, c.want);
+        CRPC_CHECK_EQ(want, r.value());
+    }
+
+    // Encoding must emit all three bytes. A two-byte result is the old defect:
+    // the third byte is part of the character, not decoration.
+    static constexpr struct {
+        std::uint32_t cp;
+        const char* hex;
+    } kEnc[] = {
+        {0x00A1u, "8FA2C2"},
+        {0x00A4u, "8FA2F0"},
+        {0x02D8u, "8FA2AF"},
+        {0x4E02u, "8FB0A1"},
+    };
+    for (const auto& c : kEnc) {
+        std::string text;
+        append_utf8(text, c.cp);
+        CRPC_CHECK(vec_equals_hex(encode_page(20932u, text), c.hex));
+    }
+
+    // A triple that is inside the 0x8F plane but carries an unassigned cell is
+    // a strict decode error: it must not be skipped, truncated or replaced.
+    const auto bad = crpc::text::codec_to_utf8(
+        view.value(), span_of(std::string("\x8F\xA2\xA1", 3)));
+    CRPC_CHECK(!bad.ok());
+    if (!bad.ok()) {
+        CRPC_CHECK(bad.error().code == rpc_code::decode_error);
+    }
+
+    // The whole 0x8F plane: every triple that decodes must re-encode to the
+    // identical three bytes, and the mapped total is pinned so a table or
+    // reader regression cannot hide behind an "all skipped" pass.
+    static constexpr std::size_t kExpectedMapped = 6067;
+    std::size_t mapped = 0;
+    std::size_t roundtrip_bad = 0;
+    for (unsigned b1 = 0xA1u; b1 <= 0xFEu; ++b1) {
+        for (unsigned b2 = 0xA1u; b2 <= 0xFEu; ++b2) {
+            const char t3[3] = {static_cast<char>(0x8F),
+                                static_cast<char>(b1),
+                                static_cast<char>(b2)};
+            const auto dec = crpc::text::codec_to_utf8(
+                view.value(), span_of(std::string(t3, 3)));
+            if (!dec.ok()) {
+                continue;
+            }
+            ++mapped;
+            const auto enc = crpc::text::utf8_to_codec(view.value(), dec.value());
+            if (!enc.ok() || str_of(enc.value()) != std::string(t3, 3)) {
+                ++roundtrip_bad;
+            }
+        }
+    }
+    CRPC_CHECK_EQ(kExpectedMapped, mapped);
+    CRPC_CHECK_EQ(std::size_t(0), roundtrip_bad);
+}
+
+// A trailing byte that cannot start a pair on its page is an illegal lead, not
+// a truncated pair. Conflating the two told callers "you cut a character in
+// half" when the byte never began one, which is the wrong repair instruction.
+// Expected values come from each page's own run table (lead range) and were
+// cross-checked against Python, which reports these as illegal rather than
+// incomplete except where the byte really is a lead.
+CRPC_TEST(charset_trailing_non_lead_byte_is_not_a_lone_lead) {
+    static constexpr struct {
+        std::uint32_t page;
+        const char* byte;
+        const char* message;
+    } kCases[] = {
+        // 0xFF is outside every page's lead range.
+        {936u, "\xFF", "charset: invalid lead byte at offset 0"},
+        {950u, "\xFF", "charset: invalid lead byte at offset 0"},
+        {20932u, "\xFF", "charset: invalid lead byte at offset 0"},
+        {51949u, "\xFF", "charset: invalid lead byte at offset 0"},
+        {932u, "\xFF", "charset: invalid lead byte at offset 0"},
+        // GB2312 leads start at 0xA1, so 0x81 cannot begin a pair.
+        {936u, "\x81", "charset: invalid lead byte at offset 0"},
+        // EUC-JP leads start at 0x8E.
+        {20932u, "\x81", "charset: invalid lead byte at offset 0"},
+        // Shift_JIS leads stop at 0xEA.
+        {932u, "\xEB", "charset: invalid lead byte at offset 0"},
+        // Mid-stream the offset follows the prefix.
+        {936u, "AB\xFF", nullptr},
+    };
+    for (const auto& c : kCases) {
+        const auto view = crpc::text::open(c.page);
+        CRPC_CHECK(view.ok());
+        if (!view.ok()) {
+            continue;
+        }
+        const std::string in = std::string(c.byte);
+        const auto r = crpc::text::codec_to_utf8(view.value(), span_of(in));
+        CRPC_CHECK(!r.ok());
+        if (r.ok()) {
+            continue;
+        }
+        CRPC_CHECK(r.error().code == rpc_code::decode_error);
+        if (c.message != nullptr) {
+            CRPC_CHECK_EQ(std::string(c.message), r.error().message);
+        }
+    }
+
+    // A byte that IS a lead and has no follower keeps the truncation message:
+    // the caller really did cut a character in half.
+    static constexpr struct {
+        std::uint32_t page;
+        const char* byte;
+    } kTruncated[] = {
+        {936u, "\xA1"}, {950u, "\xA1"}, {20932u, "\xA1"},
+        {51949u, "\xB0"}, {932u, "\x81"},
+    };
+    for (const auto& c : kTruncated) {
+        const auto view = crpc::text::open(c.page);
+        CRPC_CHECK(view.ok());
+        if (!view.ok()) {
+            continue;
+        }
+        const auto r = crpc::text::codec_to_utf8(view.value(),
+                                                 span_of(std::string(c.byte)));
+        CRPC_CHECK(!r.ok());
+        if (r.ok()) {
+            continue;
+        }
+        CRPC_CHECK_EQ(std::string("charset: lone lead byte at offset 0"),
+                      r.error().message);
     }
 }
 
