@@ -1,5 +1,5 @@
 // GENERATED FILE -- DO NOT EDIT BY HAND.
-// Produced by .opencode/tmp/t34-exec/gen_t34_tables.py.
+// Produced by scripts/generators/gen_t34_tables.py.
 //
 // EBCDIC 26 pages: ICU ibm-*.ucm (Unicode License V3), fixed rev from the
 // codepages gate (unicode-org/icu-data rev 6eac2f4d349d9f4a0825103bb41845d8e5ab7add),

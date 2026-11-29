@@ -1,5 +1,5 @@
 // GENERATED FILE -- DO NOT EDIT BY HAND.
-// Produced by .opencode/tmp/zhuyin/gen_zhuyin.py.
+// Produced by scripts/generators/gen_zhuyin.py.
 //
 // Source of truth (frozen local copies, digests re-verified on every run):
 //   word.csv      DA55B8E599C1389BC486453554F3410CF9C621D0FFFF0CE38855698D26B3892A  https://github.com/chewing/libchewing-data  (LGPL-2.1-or-later)

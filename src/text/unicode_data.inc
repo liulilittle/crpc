@@ -1,5 +1,5 @@
 // GENERATED FILE -- DO NOT EDIT BY HAND.
-// Produced by .opencode/tmp/unicode/gen_unicode.py from the Unicode 16.0.0
+// Produced by scripts/generators/gen_unicode.py from the Unicode 16.0.0
 // Character Database and UTS #51 emoji data:
 //   UnicodeData.txt, SpecialCasing.txt, CaseFolding.txt, PropList.txt,
 //   DerivedCoreProperties.txt, DerivedNormalizationProps.txt,

@@ -1,5 +1,5 @@
 // GENERATED FILE -- DO NOT EDIT BY HAND.
-// Produced by .opencode/tmp/t2s/gen_t2s.py.
+// Produced by scripts/generators/gen_t2s.py.
 //
 // Source of truth: the OpenCC dictionary, js-opencc 1.3.6 `data/official/`
 // mirror of https://github.com/BYVoid/OpenCC (data/dictionary/).

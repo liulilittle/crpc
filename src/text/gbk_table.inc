@@ -1,5 +1,5 @@
 // GENERATED FILE -- DO NOT EDIT BY HAND.
-// Produced by .opencode/tmp/encoding/gen_gbk.py.
+// Produced by scripts/generators/gen_gbk.py.
 //
 // Source of truth: the GBK double-byte mapping implemented by
 // Python's `gbk` codec (CP936 without its private-use extensions).
