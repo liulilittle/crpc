@@ -11,9 +11,11 @@ Output format mirrors codepages_table.inc: zigzag-delta run arrays.
 import io
 import pathlib
 import re
-from paths import DATA, REPO, SRC_TEXT  # noqa: E402
+from paths import DATA, REPO, SRC_TEXT, require_digest  # noqa: E402
 
 SRC = str(pathlib.Path(DATA) / "reverify4" / "cns11643_raw.txt")
+CNS_DIGEST = "5974d5f4991da3cf4c0dbd81a49e0fc5a1df781f30ed776403e79e7c8d73ba0c"
+require_digest(pathlib.Path(DATA) / "reverify4" / "cns11643_raw.txt", CNS_DIGEST)
 OUT = str(SRC_TEXT / "charset_cns.inc")
 
 def zigzag(v):

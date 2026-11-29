@@ -41,6 +41,24 @@ crpc::span<const std::byte> span_of(const std::vector<std::byte>& v) {
     return crpc::span<const std::byte>(v.data(), v.size());
 }
 
+std::vector<std::byte> hex_bytes(std::string_view h) {
+    std::vector<std::byte> out;
+    out.reserve(h.size() / 2);
+    for (std::size_t i = 0; i + 1 < h.size(); i += 2) {
+        unsigned char v = 0;
+        for (char c : std::string_view(h.data() + i, 2)) {
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= static_cast<unsigned char>(c - '0');
+            else if (c >= 'A' && c <= 'F')
+                v |= static_cast<unsigned char>(c - 'A' + 10);
+            else if (c >= 'a' && c <= 'f')
+                v |= static_cast<unsigned char>(c - 'a' + 10);
+        }
+        out.push_back(static_cast<std::byte>(v));
+    }
+    return out;
+}
+
 std::string str_of(const std::vector<std::byte>& v) {
     return std::string(reinterpret_cast<const char*>(v.data()), v.size());
 }
@@ -3028,6 +3046,136 @@ CRPC_TEST(charset_trailing_non_lead_byte_is_not_a_lone_lead) {
         }
         CRPC_CHECK_EQ(std::string("charset: lone lead byte at offset 0"),
                       r.error().message);
+    }
+}
+
+// Offset contract: 68 cases distilled from the independent probe
+// (.opencode/tmp/offset-probe/emit_hex.cpp, run against HEAD). Each row is
+// <page, culprit bytes as hex, expected offset, expected message family,
+// prefix bytes as hex, prefix-checked, is_encode>. The prefix column is an
+// independent anchor: when set, the bytes *before* the culprit must decode or
+// encode cleanly, which rules out a "right message, wrong offset" false pass.
+CRPC_TEST(charset_offset_contract_68_cases) {
+    static constexpr struct {
+        std::uint32_t code_page;
+        const char* hex;
+        std::size_t offset;
+        const char* message;
+        const char* prefix_hex;
+        bool prefix_checked;
+        bool is_encode;
+    } kCases[] = {
+        {28593u, "4142A5", 2, "charset: unmapped byte at offset 2", "4142", true, false},
+        {28593u, "A5", 0, "charset: unmapped byte at offset 0", "", false, false},
+        {28593u, "414243BE", 3, "charset: unmapped byte at offset 3", "414243", true, false},
+        {28597u, "4142AE", 2, "charset: unmapped byte at offset 2", "4142", true, false},
+        {28598u, "4142A1", 2, "charset: unmapped byte at offset 2", "4142", true, false},
+        {1252u, "4142E4B8AD", 2, "charset: code point has no form on this page at offset 2", "4142", true, true},
+        {936u, "81", 0, "charset: invalid lead byte at offset 0", "", false, false},
+        {936u, "414281", 2, "charset: invalid lead byte at offset 2", "4142", true, false},
+        {936u, "4142FF", 2, "charset: invalid lead byte at offset 2", "4142", true, false},
+        {936u, "4142A1", 2, "charset: lone lead byte at offset 2", "4142", true, false},
+        {936u, "B2E2A140", 3, "charset: invalid trail byte at offset 3", "B2E2", true, false},
+        {936u, "B2E2A2A1", 2, "charset: unmapped double-byte cell at offset 2", "B2E2", true, false},
+        {936u, "B2E2A17F", 3, "charset: invalid trail byte at offset 3", "B2E2", true, false},
+        {936u, "6162F09F9880", 2, "charset: code point has no form on this page at offset 2", "6162", true, true},
+        {950u, "A140FF", 2, "charset: invalid lead byte at offset 2", "A140", true, false},
+        {932u, "8140FD", 2, "charset: invalid lead byte at offset 2", "8140", true, false},
+        {20932u, "A1A1FF", 2, "charset: invalid lead byte at offset 2", "A1A1", true, false},
+        {20932u, "8FA2", 0, "charset: incomplete three-byte sequence at offset 0", "", false, false},
+        {20932u, "A1A18FA2", 2, "charset: incomplete three-byte sequence at offset 2", "A1A1", true, false},
+        {20932u, "8FA2A1", 0, "charset: unmapped three-byte cell at offset 0", "", false, false},
+        {20932u, "A1A18FA2A1", 2, "charset: unmapped three-byte cell at offset 2", "A1A1", true, false},
+        {51949u, "B0A1FF", 2, "charset: invalid lead byte at offset 2", "B0A1", true, false},
+        {50225u, "1B", 0, "charset: invalid designation escape at offset 0", "", false, false},
+        {50225u, "1B24", 0, "charset: invalid designation escape at offset 0", "", false, false},
+        {50225u, "411B2429", 1, "charset: invalid designation escape at offset 1", "41", true, false},
+        {50225u, "1B2529", 0, "charset: invalid designation escape at offset 0", "", false, false},
+        {50225u, "1B242941", 0, "charset: unsupported designation final at offset 0", "", false, false},
+        {57002u, "41FF", 1, "charset: unmapped byte at offset 1", "41", true, false},
+        {37u, "4142E4B8AD", 2, "charset: code point has no form on this page at offset 2", "4142", true, true},
+        {50220u, "1B", 0, "charset: incomplete ISO-2022-JP escape at offset 0", "", false, false},
+        {50220u, "1B24", 0, "charset: incomplete ISO-2022-JP escape at offset 0", "", false, false},
+        {50220u, "61621B", 2, "charset: incomplete ISO-2022-JP escape at offset 2", "6162", true, false},
+        {50220u, "61621B2858", 2, "charset: unsupported ISO-2022-JP escape at offset 2", "6162", true, false},
+        {50220u, "1B244220", 3, "charset: invalid JIS lead byte at offset 3", "1B2442", true, false},
+        {50220u, "1B24422120", 4, "charset: invalid JIS trail byte at offset 4", "", false, false},
+        {50220u, "1B2442222F", 3, "charset: unmapped JIS cell at offset 3", "", false, false},
+        {50220u, "1B244221", 3, "charset: incomplete JIS cell at end of input at offset 3", "", false, false},
+        {50220u, "616280", 2, "charset: non-ASCII outside ISO-2022-JP mode at offset 2", "6162", true, false},
+        {50220u, "6162F09F9880", 2, "charset: code point has no ISO-2022-JP form at offset 2", "6162", true, true},
+        {50220u, "6162EFBDB1", 2, "charset: code point has no ISO-2022-JP form at offset 2", "6162", true, true},
+        {50227u, "1B", 0, "charset: incomplete ISO-2022-CN escape at offset 0", "", false, false},
+        {50227u, "61621B", 2, "charset: incomplete ISO-2022-CN escape at offset 2", "6162", true, false},
+        {50227u, "1B2429410E211B4E", 6, "charset: escape inside a cell at offset 6", "", false, false},
+        {50227u, "1B4E", 0, "charset: incomplete ISO-2022-CN SS2 at offset 0", "", false, false},
+        {50227u, "1B4E7245", 0, "charset: unmapped SS2 cell at offset 0", "", false, false},
+        {50227u, "1B2429", 0, "charset: incomplete ISO-2022-CN designation at offset 0", "", false, false},
+        {50227u, "1B242942", 0, "charset: unsupported SO designation at offset 0", "", false, false},
+        {50227u, "1B242A41", 0, "charset: unsupported SS2 designation at offset 0", "", false, false},
+        {50227u, "1B242B41", 0, "charset: unsupported designation at offset 0", "", false, false},
+        {50227u, "1B2841", 0, "charset: unsupported ISO-2022-CN escape at offset 0", "", false, false},
+        {50227u, "616280", 2, "charset: non-ASCII outside shift at offset 2", "6162", true, false},
+        {50227u, "1B2429410E20", 5, "charset: invalid double-byte lead at offset 5", "1B2429410E", true, false},
+        {50227u, "1B2429410E2120", 6, "charset: invalid double-byte trail at offset 6", "", false, false},
+        {50227u, "1B2429410E222F", 5, "charset: unmapped double-byte cell at offset 5", "1B2429410E", true, false},
+        {50227u, "1B2429410E21", 5, "charset: incomplete cell at end of input at offset 5", "", false, false},
+        {50227u, "6162F09F9880", 2, "charset: code point has no ISO-2022-CN form at offset 2", "6162", true, true},
+        {52936u, "61627E", 2, "charset: lone tilde in HZ at offset 2", "6162", true, false},
+        {52936u, "61627E7D", 2, "charset: ~} while in ASCII mode at offset 2", "6162", true, false},
+        {52936u, "61627E21", 2, "charset: ~ followed by an illegal byte at offset 2", "6162", true, false},
+        {52936u, "616280", 2, "charset: non-ASCII in HZ ASCII mode at offset 2", "6162", true, false},
+        {52936u, "7E7B7E", 2, "charset: incomplete HZ GB sequence at offset 2", "", false, false},
+        {52936u, "7E7B7E21", 2, "charset: illegal byte after ~ in GB mode at offset 2", "", false, false},
+        {52936u, "7E7B20", 2, "charset: invalid GB lead cell at offset 2", "", false, false},
+        {52936u, "7E7B2120", 3, "charset: invalid GB trail cell at offset 3", "", false, false},
+        {52936u, "7E7B222F", 2, "charset: unmapped GB cell at offset 2", "", false, false},
+        {52936u, "7E7B21", 2, "charset: incomplete GB cell at end of input at offset 2", "", false, false},
+        {52936u, "6162F09F9880", 2, "charset: code point has no HZ form at offset 2", "6162", true, true},
+        {65000u, "616280", 2, "utf-7: raw byte above ASCII at offset 2", "6162", true, false},
+
+    };
+    for (const auto& c : kCases) {
+        const auto view = crpc::text::open(c.code_page);
+        CRPC_CHECK(view.ok());
+        if (!view.ok()) {
+            continue;
+        }
+        const std::vector<std::byte> input = hex_bytes(c.hex);
+        if (c.is_encode) {
+            const auto r = crpc::text::utf8_to_codec(
+                view.value(),
+                std::string_view(reinterpret_cast<const char*>(input.data()),
+                                 input.size()));
+            CRPC_CHECK(!r.ok());
+            if (!r.ok()) {
+                CRPC_CHECK(std::string(c.message) == r.error().message);
+                const std::string& m = r.error().message;
+                const std::string tag = " at offset ";
+                const std::size_t at = m.rfind(tag);
+                CRPC_CHECK(at != std::string::npos);
+                const std::size_t off =
+                    std::stoull(m.substr(at + tag.size()));
+                CRPC_CHECK(c.offset == off);
+            }
+        } else {
+            const auto r = crpc::text::codec_to_utf8(
+                view.value(),
+                crpc::span<const std::byte>(
+                    reinterpret_cast<const std::byte*>(input.data()),
+                    input.size()));
+            CRPC_CHECK(!r.ok());
+            if (!r.ok()) {
+                CRPC_CHECK(std::string(c.message) == r.error().message);
+                const std::string& m = r.error().message;
+                const std::string tag = " at offset ";
+                const std::size_t at = m.rfind(tag);
+                CRPC_CHECK(at != std::string::npos);
+                const std::size_t off =
+                    std::stoull(m.substr(at + tag.size()));
+                CRPC_CHECK(c.offset == off);
+            }
+        }
     }
 }
 

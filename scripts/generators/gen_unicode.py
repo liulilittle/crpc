@@ -16,7 +16,7 @@ import io
 import os
 import pathlib
 import unicodedata
-from paths import DATA, REPO, SRC_TEXT  # noqa: E402
+from paths import DATA, REPO, SRC_TEXT, require_digest  # noqa: E402
 
 UCD = str(pathlib.Path(DATA) / "unicode-replay" / "ucd")
 OUT = str(SRC_TEXT / "unicode_data.inc")
@@ -121,6 +121,21 @@ def emit_data(name, values, per_line):
 
 
 def main():
+    # Pinned source-data digests.  Regenerating from tampered or truncated
+    # input must fail loud rather than emit a silently-wrong table.
+    UNICODE_DIGESTS = {
+        "UnicodeData.txt":           "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f",
+        "SpecialCasing.txt":         "8d5de354eef79f2395a54c9c7dcebbaf3d30fc962d0f85611ea97aa973a0c451",
+        "CaseFolding.txt":           "6f1f9c588eb4a5c718d9e8f93b782685e5c7fec872cf05e8e6878053599e09bb",
+        "PropList.txt":              "53d614508e2a0b2305a8aa21cd60d993de9326cdf65993660dfcce4503548583",
+        "DerivedCoreProperties.txt": "39d35161f2954497f69e08bdb9e701493f476a3d30222de20028feda36c1dabd",
+        "DerivedNormalizationProps.txt": "4d4c03892dea9146d674b686e495df2d55a28d071ac474041d73518f887abddc",
+        "auxiliary/GraphemeBreakProperty.txt": "c29360bd6f7132811d701d29069541e827eb44bfc4c8fbde8c370d6982689dc1",
+        "emoji/emoji-data.txt":      "f1365a5173eee18e1f98b240cdc492e84a25f1ce7e0c9d1094eb29c41a22696a",
+    }
+    for rel, digest in UNICODE_DIGESTS.items():
+        require_digest(pathlib.Path(UCD) / rel, digest)
+
     # ---- UnicodeData.txt: categories, ccc, simple case maps ----------------
     cat_points = {}
     ccc_points = {}

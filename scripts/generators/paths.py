@@ -6,7 +6,7 @@ DATA holds the third-party source files (Unicode Character Database, ICU
 .ucm tables, OpenCC dictionaries, pypinyin data, ..). It defaults to the
 historical <repo>/.opencode/tmp layout and can be overridden:
 
-    set CRPC_GEN_DATA=D:\gen-data
+    set CRPC_GEN_DATA=D:\\gen-data
     python scripts/generators/gen_codepages.py
 
 See scripts/generators/README.md for what each generator needs.
@@ -26,4 +26,27 @@ def require(path):
             "missing source data: %s\n"
             "run scripts/generators/fetch_sources.py or set CRPC_GEN_DATA"
             % path)
+    return path
+
+
+def require_digest(path, expected_sha256):
+    """Fail loudly if the source data's sha256 does not match the pinned
+    digest.  A generator must never silently emit a table from tampered or
+    truncated source data."""
+    import hashlib
+    p = pathlib.Path(path)
+    if not p.exists():
+        raise SystemExit(
+            "missing source data: %s\n"
+            "run scripts/generators/fetch_sources.py or set CRPC_GEN_DATA"
+            % path)
+    actual = hashlib.sha256(p.read_bytes()).hexdigest()
+    if actual != expected_sha256:
+        raise SystemExit(
+            "source data digest mismatch for %s:\n"
+            "  expected %s\n"
+            "  actual   %s\n"
+            "refuse to regenerate from possibly-tampered input" % (path,
+                                                                  expected_sha256,
+                                                                  actual))
     return path

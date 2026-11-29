@@ -190,6 +190,42 @@ def main():
     out = []
     stats = []
 
+    # Pinned source-data digests.  Regenerating from tampered or truncated
+    # input must fail loud rather than emit a silently-wrong table.
+    from paths import require_digest
+    T34_UCM = {
+        37:   ("ibm-37_P100-1999.ucm",   "8ec1b7019dfdab88bc1b607486d928f2de0ace9fa7b5726056fe46c0ce167e15"),
+        273:  ("ibm-273_P100-1999.ucm",   "0a8fb7cc194d50daccc4b5b73af0892341854233865574d0f53b09567a56be49"),
+        277:  ("ibm-277_P100-1999.ucm",   "8f212969d38fa5a685a85daffb2187f27dc82d10872d79908a0eadc7a5021db3"),
+        278:  ("ibm-278_P100-1999.ucm",   "17ca20985ba3e18bf71c392cbbf44ec5412b54d319b1f4ae8378c6a6b3dae9dd"),
+        280:  ("ibm-280_P100-1999.ucm",   "88d76b3adaf20abcb45b1b66d41bb43d3eeee7126284102afd3aefb7851376fc"),
+        284:  ("ibm-284_P100-1999.ucm",   "a19fc6ff58a98ad4f656312384ef99f6c4bd9792a4b26b6496aa9c711a41c5dd"),
+        285:  ("ibm-285_P100-1999.ucm",   "823ae6a766081b952757823367aee64c2376650e9d3160e19513745eac6e82fe"),
+        297:  ("ibm-297_P100-1999.ucm",   "b597986b401c21cf7365a4d3801f6bb31894a4e67396a74bb17d67512e519c80"),
+        420:  ("ibm-420_X110-1999.ucm",   "bda13a3422a0d53aebc76a3d48ef28d5bdc447339deeae873c3e8d95f217ff40"),
+        424:  ("ibm-424_P100-1995.ucm",   "7813d646109b201edce7629f0026b53e0091bc4ffa7147ab81afa760afd0b237"),
+        500:  ("ibm-500_P100-1999.ucm",   "1370a76b4a7f6e1d85e404e1bc29be49367312c6bc5eea5d707a9dfe3626c0df"),
+        838:  ("ibm-838_P100-1995.ucm",   "c8b075f2a78c8b0aecb406ff98f1709a05352c1c0ef5349028ba314cd0235261"),
+        870:  ("ibm-870_P100-1999.ucm",   "b75f0ab1f64ce37d69d51d62fdf357116b1b1f6ae67d164f5ff4af3bba86adc5"),
+        871:  ("ibm-871_P100-1999.ucm",   "05ac7ae91ac8e3edcb4877d17ab0d1e2cb9a2ca4f30575ba1db951b01e4ac095"),
+        875:  ("ibm-875_P100-1995.ucm",   "c77699ab4daffc76b16f7201c2204b64703180073d0efcf2dab696fb8a3b4a3d"),
+        1047: ("ibm-1047_P100-1995.ucm", "f6de10bcf4f3316a05e9bba055999c1062a0a0c1968d937a724ed0a72e0f1e55"),
+        1140: ("ibm-1140_P100-1997.ucm", "8f95b217dc6eec1bf0c694b29e952098922e09184a8956d35b3d2061f9e82e24"),
+        1141: ("ibm-1141_P100-1997.ucm", "20f4a0d39aac9d4533b63e01d7cb3c8a2745415218a11008cb65e21dafcb29db"),
+        1142: ("ibm-1142_P100-1997.ucm", "7cc8cb357d427480d20e02995013bae08501fd1f88cc9d6a17c26ad1c3a35ccc"),
+        1143: ("ibm-1143_P100-1997.ucm", "15f34e47ba48e5037e65077bae4d894c7032ff2ff9667e5390bf1dd3d239c9c6"),
+        1144: ("ibm-1144_P100-1997.ucm", "05f90508a3ef58d322ce0f723b6b6d55b004ea4ffdb920e765fb267b93b3c811"),
+        1145: ("ibm-1145_P100-1997.ucm", "19214813c8cda58eb02d17b3d33a9c3681265ec33be0d3f0fb884019f6ab34ca"),
+        1146: ("ibm-1146_P100-1997.ucm", "47cdab6c14ff793a3d0b611c78a5298ed9bf9b79431ad2a4086b9537a1775fe3"),
+        1147: ("ibm-1147_P100-1997.ucm", "a0ff0dc559e6ccc00fa1c461be3eb458b4fe23a6c2d66a13ac62eeaaeb9f54d0"),
+        1148: ("ibm-1148_P100-1997.ucm", "f0f393fa3274ce5e1a966a3ccfb7416051427b98194f19bbb5efc79938007e9e"),
+        1149: ("ibm-1149_P100-1997.ucm", "a9cd03b4d79ef568c8674d2dd24c7920cd33e06cb27bd84a950c9136ae460448"),
+    }
+    BYTEPLANE_DIGEST = "337208ddbd3543be76ca6ebd5e0f4bebbf9f6548f15decb36bb530075eecfd9e"
+    for cp, (name, digest) in sorted(T34_UCM.items()):
+        require_digest(UCM_DIR / name, digest)
+    require_digest(BYTEPLANE, BYTEPLANE_DIGEST)
+
     # ---- EBCDIC ----
     for cp in sorted(EBCDIC_FILES):
         name = EBCDIC_FILES[cp]
