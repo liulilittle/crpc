@@ -487,13 +487,23 @@ inline int run_all(int argc, char** argv) {
         ++ran;
         // A skipped case counts as passed; skip() already printed the visible
         // "SKIP <case>: <reason>" line, so the per-case stream stays uniform.
+        //
+        // The flush is deliberate and load-bearing for diagnosis: a test process
+        // killed by an external timeout (ctest TIMEOUT sends a hard kill) never
+        // reaches the summary printf below, and stdout is block-buffered when it
+        // is a redirected file. Without this flush the log ends with the *previous*
+        // case and the case that actually hung is invisible -- which is exactly
+        // how a 120 s docs_lint timeout stayed unattributed. One line per case is
+        // cheap; the alternative is guessing.
         std::printf("%s %s\n", failure_count().load() == before ? "PASS" : "FAIL",
                     entry.name);
+        std::fflush(stdout);
     }
     // std::atomic<int> is not copyable, so it cannot be passed through a
     // variadic printf; load each counter once.
     std::printf("\n%d case(s), %d check(s), %d failure(s), %d skipped\n", ran,
                 check_count().load(), failure_count().load(), skip_count());
+    std::fflush(stdout);
     return failure_count().load() == 0 ? 0 : 1;
 }
 

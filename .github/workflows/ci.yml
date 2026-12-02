@@ -190,6 +190,74 @@ jobs:
         shell: pwsh
         run: ./scripts/test.ps1 -Config ${{ matrix.config }} -Arch ${{ matrix.arch }}
 
+      # x86 Debug only: build the controlled source snapshot and its provenance
+      # chain, then require the fail-closed gate to accept it and launch the
+      # guarded stub. The bounded builder emits a canonical 21-field manifest;
+      # the runner re-verifies every artifact, member, archive, map anchor and
+      # EXE hash before Start-Process. x64 and x86 Release do not run this step
+      # (the Debug map anchor contract does not cover Release/LTCG - W5).
+      #
+      # Both scripts call `exit`, so each is launched as a child process: an
+      # in-session call would terminate the whole run block at the first exit.
+      - name: x86 mutation provenance gate
+        if: ${{ matrix.arch == 'x86' && matrix.config == 'Debug' }}
+        shell: pwsh
+        timeout-minutes: 30
+        run: |
+          $root = Join-Path (Get-Location) '.build-x86-mutation-gate'
+          $chain = Join-Path (Get-Location) 'scripts\ci\build_x86_mutation_chain.ps1'
+          $gate = Join-Path (Get-Location) 'scripts\ci\run_x86_mutation.ps1'
+
+          $chainOut = Join-Path $root 'chain.stdout.txt'
+          $chainErr = Join-Path $root 'chain.stderr.txt'
+          $chainProc = Start-Process -FilePath 'powershell.exe' -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $chain,
+            '-State', 'both', '-Arch', 'x86', '-Config', 'Debug',
+            '-BuildRoot', $root, '-SourceRoot', (Get-Location).Path) `
+            -RedirectStandardOutput $chainOut -RedirectStandardError $chainErr -PassThru -WindowStyle Hidden
+          $null = $chainProc.Handle
+          if (-not $chainProc.WaitForExit(1800000)) {
+            Stop-Process -Id $chainProc.Id -Force -ErrorAction SilentlyContinue
+            throw 'x86 mutation chain timed out'
+          }
+          $chainProc.WaitForExit()
+          if ($chainProc.ExitCode -ne 0) {
+            Get-Content -LiteralPath $chainErr -ErrorAction SilentlyContinue
+            throw "x86 mutation chain exited $($chainProc.ExitCode)"
+          }
+
+          foreach ($state in @('mutant', 'restored-control')) {
+            $manifest = Join-Path $root "mutation\$state\provenance.meta.txt"
+            if (-not (Test-Path -LiteralPath $manifest)) { throw "missing ready manifest: $manifest" }
+            $marker = Join-Path $root "mutation\$state\ci-stub-marker.txt"
+            Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+            $env:CRPC_X86_STUB_MARKER = $marker
+            $gateOut = Join-Path $root "gate-$state.stdout.txt"
+            $gateErr = Join-Path $root "gate-$state.stderr.txt"
+            try {
+              $gateProc = Start-Process -FilePath 'powershell.exe' -ArgumentList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $gate,
+                '-ManifestPath', $manifest, '-BuildRoot', $root, '-TimeoutMs', '180000') `
+                -RedirectStandardOutput $gateOut -RedirectStandardError $gateErr -PassThru -WindowStyle Hidden
+              $null = $gateProc.Handle
+              if (-not $gateProc.WaitForExit(300000)) {
+                Stop-Process -Id $gateProc.Id -Force -ErrorAction SilentlyContinue
+                throw "x86 mutation gate timed out for $state"
+              }
+              $gateProc.WaitForExit()
+            } finally {
+              Remove-Item Env:\CRPC_X86_STUB_MARKER -ErrorAction SilentlyContinue
+            }
+            if ($gateProc.ExitCode -ne 0) {
+              Get-Content -LiteralPath $gateErr -ErrorAction SilentlyContinue
+              throw "x86 mutation gate rejected $state (exit $($gateProc.ExitCode))"
+            }
+            if (-not (Test-Path -LiteralPath $marker)) { throw "guarded stub did not run for $state" }
+            if (-not (Select-String -LiteralPath $marker -Pattern 'STUB_EXECUTED=True' -SimpleMatch -Quiet)) {
+              throw "guarded stub marker wrong for $state"
+            }
+          }
+
       - name: Logs
         if: always()
         uses: actions/upload-artifact@v4
