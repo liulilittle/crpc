@@ -1941,16 +1941,29 @@ std::size_t count_tree_translation_units(const fs::path& root) {
 } // namespace
 
 CRPC_TEST(docs_lint_documented_header_and_tu_counts_match_the_tree) {
+    // Stage markers. This case scans the live tree, and the only signal a
+    // timeout leaves behind is the harness' per-case PASS line, which is
+    // printed after the body returns. Naming each phase here turns a killed
+    // run into a pointer at the phase that was running, instead of a silent
+    // gap between two PASS lines.
     const fs::path root = repo_root();
+    std::printf("  stage=repo_root root=%s\n", root.string().c_str());
+    std::fflush(stdout);
     CRPC_CHECK(!root.empty());
     if (root.empty()) {
         return;
     }
     const std::vector<DocFile> docs = collect_docs(root);
+    std::printf("  stage=collect_docs docs=%zu\n", docs.size());
+    std::fflush(stdout);
     CRPC_CHECK(!docs.empty());
 
     const std::size_t tree_headers = count_tree_headers(root);
+    std::printf("  stage=count_headers headers=%zu\n", tree_headers);
+    std::fflush(stdout);
     const std::size_t tree_tus = count_tree_translation_units(root);
+    std::printf("  stage=count_tus tus=%zu\n", tree_tus);
+    std::fflush(stdout);
     // Meta-assertions: a scan that found nothing would make every comparison
     // below vacuous, exactly like the emptied-tree case the older checks guard.
     CRPC_CHECK(tree_headers > 100);

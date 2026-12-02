@@ -48,10 +48,6 @@ rpc_error encode_error(const char* what, std::size_t offset) {
                      std::string(what) + " at offset " + std::to_string(offset)};
 }
 
-constexpr std::uint8_t to_byte(std::byte value) noexcept {
-    return std::to_integer<std::uint8_t>(value);
-}
-
 // Decode strict UTF-8 into code points. Mirrors encoding.cpp's file-local
 // helper so this translation unit stays self-contained; the strict UTF-8
 // validation itself lives in crpc/text/utf.hpp.
