@@ -1938,6 +1938,205 @@ std::size_t count_tree_translation_units(const fs::path& root) {
     return total;
 }
 
+// --- Deterministic scanners for the two "N public headers" / "N src/ TUs"
+// claims.
+//
+// These were std::regex expressions. They describe the same language below
+// but are matched by hand, because std::regex is a backtracking engine whose
+// cost on a near-miss depends on the library implementation: the same 42
+// documents take milliseconds on one MSVC toolset and did not finish inside
+// the ctest window on another, which turned a lint into an environment
+// lottery. A left-to-right scan with a fixed number of candidate shapes per
+// position has the same accepted language and a bounded cost.
+
+bool word_boundary_at(const std::string& s, std::size_t i) {
+    if (i >= s.size()) {
+        return true;
+    }
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    const bool word = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                      (c >= 'a' && c <= 'z') || c == '_';
+    return !word;
+}
+
+// Skips `[0-9]+`. Returns the count through `digits`, or 0 when absent; the
+// returned position is the end of the run either way.
+std::size_t take_digits(const std::string& s, std::size_t i, std::size_t* digits) {
+    std::size_t j = i;
+    while (j < s.size() && s[j] >= '0' && s[j] <= '9') {
+        ++j;
+    }
+    *digits = j - i;
+    return j;
+}
+
+// Skips `\s*` or `\s+`. Returns false for the `+` form when no space is there.
+std::size_t take_space(const std::string& s, std::size_t i, bool at_least_one,
+                       bool* ok) {
+    std::size_t j = i;
+    while (j < s.size() && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' ||
+                            s[j] == '\n' || s[j] == '\f' || s[j] == '\v')) {
+        ++j;
+    }
+    *ok = !at_least_one || j > i;
+    return j;
+}
+
+bool take_literal(const std::string& s, std::size_t i, const char* text,
+                  std::size_t len, std::size_t* next) {
+    if (i + len > s.size() || std::memcmp(s.data() + i, text, len) != 0) {
+        return false;
+    }
+    *next = i + len;
+    return true;
+}
+
+// `(\d+)\s+public\s+headers?\b` or `(\d+)\s*个公共头`. On success `digits` is
+// the claimed number and `end` is one past the match.
+bool match_header_claim(const std::string& s, std::size_t i,
+                        std::string* digits, std::size_t* end) {
+    std::size_t n = 0;
+    const std::size_t after_digits = take_digits(s, i, &n);
+    if (n == 0) {
+        return false;
+    }
+    const std::string number = s.substr(i, n);
+
+    // Latin spelling.
+    {
+        bool ok = false;
+        std::size_t p = take_space(s, after_digits, true, &ok);
+        std::size_t q = 0;
+        if (ok && take_literal(s, p, "public", 6, &q)) {
+            p = take_space(s, q, true, &ok);
+            if (ok && take_literal(s, p, "header", 6, &q)) {
+                // `headers?` then `\b`: prefer the longer form, fall back.
+                if (q < s.size() && s[q] == 's' && word_boundary_at(s, q + 1)) {
+                    *digits = number;
+                    *end = q + 1;
+                    return true;
+                }
+                if (word_boundary_at(s, q)) {
+                    *digits = number;
+                    *end = q;
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Chinese spelling: 个公共头.
+    {
+        bool ok = false;
+        const std::size_t p = take_space(s, after_digits, false, &ok);
+        static const char kHead[] =
+            "\xE4\xB8\xAA\xE5\x85\xAC\xE5\x85\xB1\xE5\xA4\xB4";
+        std::size_t q = 0;
+        if (take_literal(s, p, kHead, sizeof(kHead) - 1, &q)) {
+            *digits = number;
+            *end = q;
+            return true;
+        }
+    }
+    return false;
+}
+
+// `(?:of\s+|the\s+)?(\d+)\s+`?src/`?\s+TUs?\b` or
+// `` `?src/`?\s*的\s*(\d+)\s*个\s*TU ``.
+bool match_tu_claim(const std::string& s, std::size_t i, std::string* digits,
+                    std::size_t* end) {
+    // Latin spelling.
+    {
+        std::size_t p = i;
+        bool ok = false;
+        std::size_t q = 0;
+        std::size_t pref = 0;
+        if (take_literal(s, p, "of", 2, &q)) {
+            pref = take_space(s, q, true, &ok);
+            if (!ok) {
+                pref = 0;
+            }
+        }
+        if (pref == 0 && take_literal(s, p, "the", 3, &q)) {
+            pref = take_space(s, q, true, &ok);
+            if (!ok) {
+                pref = 0;
+            }
+        }
+        if (pref != 0) {
+            p = pref;
+        }
+        std::size_t n = 0;
+        const std::size_t after_digits = take_digits(s, p, &n);
+        if (n != 0) {
+            const std::string number = s.substr(p, n);
+            std::size_t r = take_space(s, after_digits, true, &ok);
+            if (ok) {
+                if (r < s.size() && s[r] == '`') {
+                    ++r;
+                }
+                if (take_literal(s, r, "src/", 4, &q)) {
+                    r = q;
+                    if (r < s.size() && s[r] == '`') {
+                        ++r;
+                    }
+                    r = take_space(s, r, true, &ok);
+                    if (ok && take_literal(s, r, "TU", 2, &q)) {
+                        if (q < s.size() && s[q] == 's' &&
+                            word_boundary_at(s, q + 1)) {
+                            *digits = number;
+                            *end = q + 1;
+                            return true;
+                        }
+                        if (word_boundary_at(s, q)) {
+                            *digits = number;
+                            *end = q;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Chinese spelling: `src/` 的 N 个 TU.
+    {
+        std::size_t p = i;
+        bool ok = false;
+        std::size_t q = 0;
+        if (p < s.size() && s[p] == '`') {
+            ++p;
+        }
+        if (take_literal(s, p, "src/", 4, &q)) {
+            p = q;
+            if (p < s.size() && s[p] == '`') {
+                ++p;
+            }
+            p = take_space(s, p, false, &ok);
+            static const char kDe[] = "\xE7\x9A\x84";
+            if (take_literal(s, p, kDe, sizeof(kDe) - 1, &q)) {
+                p = take_space(s, q, false, &ok);
+                std::size_t n = 0;
+                const std::size_t after_digits = take_digits(s, p, &n);
+                if (n != 0) {
+                    const std::string number = s.substr(p, n);
+                    std::size_t r = take_space(s, after_digits, false, &ok);
+                    static const char kGe[] = "\xE4\xB8\xAA";
+                    if (take_literal(s, r, kGe, sizeof(kGe) - 1, &q)) {
+                        r = take_space(s, q, false, &ok);
+                        if (take_literal(s, r, "TU", 2, &q)) {
+                            *digits = number;
+                            *end = q;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 CRPC_TEST(docs_lint_documented_header_and_tu_counts_match_the_tree) {
@@ -1969,7 +2168,6 @@ CRPC_TEST(docs_lint_documented_header_and_tu_counts_match_the_tree) {
     CRPC_CHECK(tree_headers > 100);
     CRPC_CHECK(tree_tus > 100);
 
-    std::smatch m;
     std::size_t header_claims = 0;
     std::size_t tu_claims = 0;
     bool bad = false;
@@ -1982,37 +2180,41 @@ CRPC_TEST(docs_lint_documented_header_and_tu_counts_match_the_tree) {
         // "all 52 public headers compile" / "52 个公共头都可用". The Chinese
         // plural is optional, so the numeral is required to stand next to the
         // noun in every spelling.
-        static const std::regex header_re(
-            R"((?:(\d+)\s+public\s+headers?\b)|(?:(\d+)\s*个公共头))");
-        for (std::string body = text; std::regex_search(body, m, header_re);
-             body = m.suffix()) {
+        for (std::size_t i = 0; i < text.size();) {
+            std::string digits;
+            std::size_t end = 0;
+            if (!match_header_claim(text, i, &digits, &end)) {
+                ++i;
+                continue;
+            }
             ++header_claims;
-            const std::string digits =
-                m[1].matched ? m[1].str() : m[2].str();
             const std::size_t claimed = count_decimal(digits);
             if (claimed != tree_headers) {
                 std::printf("  %s claims %zu public headers; the tree has %zu\n",
                             doc.rel.c_str(), claimed, tree_headers);
                 bad = true;
             }
+            i = end;
         }
 
         // "13 of the 46 `src/` TUs" / "`src/` 的 46 个 TU 中有 13 个". Both
         // spellings put the numeral immediately before `src/`'s TU noun, which
         // is what makes them a claim about the tree rather than about a subset.
-        static const std::regex tu_re(
-            R"(((?:of\s+|the\s+)?(\d+)\s+`?src/`?\s+TUs?\b)|(?:`?src/`?\s*的\s*(\d+)\s*个\s*TU))");
-        for (std::string body = text; std::regex_search(body, m, tu_re);
-             body = m.suffix()) {
+        for (std::size_t i = 0; i < text.size();) {
+            std::string digits;
+            std::size_t end = 0;
+            if (!match_tu_claim(text, i, &digits, &end)) {
+                ++i;
+                continue;
+            }
             ++tu_claims;
-            const std::string digits =
-                m[2].matched ? m[2].str() : m[3].str();
             const std::size_t claimed = count_decimal(digits);
             if (claimed != tree_tus) {
                 std::printf("  %s claims %zu src/ TUs; the tree has %zu\n",
                             doc.rel.c_str(), claimed, tree_tus);
                 bad = true;
             }
+            i = end;
         }
     }
     // Both spellings occur in both language versions today: each prose sentence
