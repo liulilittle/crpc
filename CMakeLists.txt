@@ -268,6 +268,21 @@ file(GLOB_RECURSE CRPC_CORE_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 target_sources(crpc PRIVATE ${CRPC_CORE_SOURCES})
 
+# t2s.cpp includes a generated table whose two phrase blobs are 308 KB and
+# 503 KB of data written as adjacent string literals. Clang reports those as
+# -Woverlength-strings ("exceeds maximum length 65536 that C++ compilers are
+# required to support") and -Werror turns it into a build failure; GCC does
+# not diagnose the case at all, and MSVC accepts it. Splitting the literals
+# does not help, because adjacent literals are concatenated into a single
+# object before the limit applies. The warning is about a portability
+# ceiling on compiler support, not about a defect in the data, so it is
+# disabled for this one translation unit rather than weakening the policy
+# for the whole target.
+if(NOT MSVC)
+    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/text/t2s.cpp"
+        PROPERTIES COMPILE_OPTIONS "-Wno-overlength-strings")
+endif()
+
 # The alias keeps test and consumer targets independent of the library type.
 add_library(crpc::crpc ALIAS crpc)
 add_library(crpc_core ALIAS crpc)
