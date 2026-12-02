@@ -208,6 +208,11 @@ jobs:
           $chain = Join-Path (Get-Location) 'scripts\ci\build_x86_mutation_chain.ps1'
           $gate = Join-Path (Get-Location) 'scripts\ci\run_x86_mutation.ps1'
 
+          # Start-Process -RedirectStandardOutput creates the file, not the
+          # directory: on a clean runner the tree does not exist yet and the
+          # redirect fails before the chain ever runs.
+          New-Item -ItemType Directory -Path $root -Force | Out-Null
+
           $chainOut = Join-Path $root 'chain.stdout.txt'
           $chainErr = Join-Path $root 'chain.stderr.txt'
           $chainProc = Start-Process -FilePath 'powershell.exe' -ArgumentList @(

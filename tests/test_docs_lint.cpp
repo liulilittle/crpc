@@ -2456,6 +2456,12 @@ CRPC_TEST(docs_lint_markdown_relative_links_resolve) {
     CRPC_CHECK(markdown_target_resolves(probe_dir, "probe.md", "README.md"));
     CRPC_CHECK(occurrences > 0);
     CRPC_CHECK(resolved > 0);
+    // The exemption list must actually fire: if `markdown_link_exempt` started
+    // returning false for everything, every URL and anchor in the corpus would
+    // be pushed through fs::exists, and the gate would be checking a different
+    // set of links than it claims to.
+    CRPC_CHECK(exempted > 0);
+    CRPC_CHECK(occurrences > exempted);
     CRPC_CHECK_FALSE(bad);
 }
 
