@@ -316,13 +316,10 @@ bool lookup_pair(const charset_table& t, std::uint8_t lead, std::uint8_t trail,
     if (lead < 0x81u || lead > 0xFEu) {
         return false;
     }
-    std::int32_t pl = 0, pt = 0, pth = 0, pcp = 0;
+    std::int32_t pl = 0, pt = 0, pcp = 0;
     for (std::size_t i = 0; i < t.count; ++i) {
         pl += zigzag_decode(t.lead[i]);
         pt += zigzag_decode(t.trail[i]);
-        if (t.third) {
-            pth += zigzag_decode(t.third[i]);
-        }
         pcp += zigzag_decode(t.cp[i]);
         const std::uint16_t width = t.width[i];
         const std::uint16_t length = t.len[i];

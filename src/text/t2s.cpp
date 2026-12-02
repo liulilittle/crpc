@@ -164,19 +164,6 @@ void append_utf8(std::string& out, char32_t code_point) {
     }
 }
 
-std::size_t utf8_width(std::uint32_t code_point) noexcept {
-    if (code_point < 0x80U) {
-        return 1;
-    }
-    if (code_point < 0x800U) {
-        return 2;
-    }
-    if (code_point < 0x10000U) {
-        return 3;
-    }
-    return 4;
-}
-
 // Walks the delta-coded key blob once, handing every decoded key to `sink`.
 // Returning false from the sink stops the walk, so matching stays linear in
 // the number of keys visited rather than in the size of the whole table.

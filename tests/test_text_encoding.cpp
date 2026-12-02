@@ -3253,7 +3253,7 @@ CRPC_TEST(charset_offset_contract_68_cases) {
                 const std::string tag = " at offset ";
                 const std::size_t at = m.rfind(tag);
                 CRPC_CHECK(at != std::string::npos);
-                const std::size_t off =
+                const auto off =
                     std::stoull(m.substr(at + tag.size()));
                 CRPC_CHECK(c.offset == off);
             }
@@ -3270,7 +3270,7 @@ CRPC_TEST(charset_offset_contract_68_cases) {
                 const std::string tag = " at offset ";
                 const std::size_t at = m.rfind(tag);
                 CRPC_CHECK(at != std::string::npos);
-                const std::size_t off =
+                const auto off =
                     std::stoull(m.substr(at + tag.size()));
                 CRPC_CHECK(c.offset == off);
             }
