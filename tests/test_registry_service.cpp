@@ -2562,7 +2562,6 @@ CRPC_TEST(server_stop_does_not_destroy_listeners_before_drain) {
     b.set_stale_retries(0);
 
     std::atomic<bool> stop{false};
-    std::atomic<int> calls{0};
     const auto worker = [&](cl::registry_client& c, int base) {
         for (int i = 0; i < 40 && !stop.load(std::memory_order_relaxed); ++i) {
             cl::service_instance instance;
@@ -2570,10 +2569,7 @@ CRPC_TEST(server_stop_does_not_destroy_listeners_before_drain) {
             instance.node_id = "node-A";
             instance.address.host = "127.0.0.1";
             instance.address.port = static_cast<crpc::u16>(10000 + base + i);
-            const auto r = c.register_instance(instance, 1, 7);
-            if (r.ok()) {
-                calls.fetch_add(1, std::memory_order_relaxed);
-            }
+            (void)c.register_instance(instance, 1, 7);
         }
     };
 
@@ -2588,7 +2584,6 @@ CRPC_TEST(server_stop_does_not_destroy_listeners_before_drain) {
     t1.join();
     t2.join();
 
-    CRPC_CHECK(calls.load(std::memory_order_relaxed) >= 0);
     CRPC_CHECK_FALSE(n.service->running());
 
     (void)fs::remove_all(dir);

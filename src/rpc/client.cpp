@@ -896,7 +896,6 @@ void client::flush_write() {
         if (write_error_) {
             const std::error_code ec = write_ec_;
             write_error_ = false;
-            closed_.store(true, std::memory_order_release);
             // Record the failure; the outermost write-lock holder reports it
             // after releasing the lock (see write_lock), so no completion lock
             // is ever taken under the write lock.
