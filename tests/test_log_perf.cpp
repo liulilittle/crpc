@@ -93,7 +93,10 @@ constexpr double kMaxAbsoluteNsPerCall = 1000.0;
 constexpr double kMaxRatio = 400.0;
 constexpr double kMinRecordsPerSecond = 1.0e6;
 #else
-constexpr double kMaxAbsoluteNsPerCall = 5000.0;
+// The absolute ceiling only guards release builds; an instrumented debug or
+// TSan clock read dominates the measurement there, so the variable is unused
+// in this configuration and marked accordingly.
+[[maybe_unused]] constexpr double kMaxAbsoluteNsPerCall = 5000.0;
 constexpr double kMaxRatio = 2000.0;
 constexpr double kMinRecordsPerSecond = 1.0e5;
 #endif
