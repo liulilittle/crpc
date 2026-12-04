@@ -30,6 +30,29 @@
 
 namespace {
 
+// The case below deliberately dereferences null to prove the SEH/signal handler
+// catches a real access violation. UBSan reports "store to null pointer" for
+// exactly that statement, and with -fno-sanitize-recover=all it would abort the
+// sanitizer run; the test is the intended input, not a defect, so the store
+// lives in a helper that opts out of the undefined sanitizer only. MSVC has no
+// such attribute and needs none (it does not implement UBSan).
+#if defined(__clang__)
+#define CRPC_DELIBERATE_FAULT __attribute__((noinline, no_sanitize("undefined")))
+#elif defined(__GNUC__)
+#define CRPC_DELIBERATE_FAULT __attribute__((noinline, no_sanitize_undefined))
+#elif defined(_MSC_VER)
+#define CRPC_DELIBERATE_FAULT __declspec(noinline)
+#else
+#define CRPC_DELIBERATE_FAULT
+#endif
+
+// 本处刻意触发访问违例(向空指针写入),由 SEH/信号处理器捕获;UBSan 必须豁免。
+CRPC_DELIBERATE_FAULT int deliberate_null_store() {
+    volatile int* invalid = nullptr;
+    *invalid = 1; // access violation: 0xC0000005
+    return 0;
+}
+
 // `_CrtDbgReport` returns 1 when it displayed a dialog, 0 when the report was
 // written and the caller continues, -1 when the report was suppressed. Any
 // value other than 1 proves the dialog path is not taken. The distinction that
@@ -64,11 +87,7 @@ CRPC_TEST(seh_guard_crt_assertion_reports_and_returns) {
 CRPC_TEST(seh_guard_standalone_run_guarded_catches_structured_exception) {
     crpc::test::install_crash_guards();
 
-    const int exit_code = crpc::test::run_guarded([] {
-        volatile int* invalid = nullptr;
-        *invalid = 1; // access violation: 0xC0000005
-        return 0;
-    });
+    const int exit_code = crpc::test::run_guarded([] { return deliberate_null_store(); });
 
     // A caught structured exception must become a distinct failure code, never
     // 0. The dialog, had it been allowed, would not have returned at all, so a

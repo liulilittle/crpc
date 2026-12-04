@@ -63,18 +63,40 @@ done
 [[ -z "$BUILD_ROOT" ]] && BUILD_ROOT="$SOURCE_DIR/.opencode/tmp/out"
 LOG_DIR="$BUILD_ROOT/logs"
 mkdir -p "$LOG_DIR"
-LOG="$LOG_DIR/test-$ARCH-$CONFIG-$SANITIZER-$(date +%Y%m%d-%H%M%S).log"
+# The per-round log is selected inside the `for san` loop so a report from one
+# sanitizer cannot leak into the next one's check. Until then (argument and
+# toolchain errors) messages go to a single early log.
+LOG=""
+EARLY_LOG="$LOG_DIR/early-$(date +%Y%m%d-%H%M%S).log"
 
 log() {
   local level="$1"; shift
   local line="[$(date '+%Y-%m-%d %H:%M:%S')] [$level] $*"
-  printf '%s\n' "$line" | tee -a "$LOG"
+  printf '%s\n' "$line" | tee -a "${LOG:-$EARLY_LOG}"
 }
 
 CMAKE="$(command -v cmake || true)"
 CTEST="$(command -v ctest || true)"
 [[ -z "$CMAKE" ]] && { log ERROR "cmake not found"; exit 2; }
 [[ -z "$CTEST" ]] && { log ERROR "ctest not found"; exit 2; }
+
+# `--no-tests=<action>` only exists in ctest >= 3.26, but CMakeLists.txt (and the
+# documented requirement) still accepts 3.16. Probe instead of raising the floor:
+# on an older ctest the flag would make the script itself fail to start, while
+# silently dropping it would turn "the filter matched nothing" into a pass.
+CTEST_VERSION_TEXT="$("$CTEST" --version 2>/dev/null || true)"
+CTEST_MAJOR=0
+CTEST_MINOR=0
+if [[ "$CTEST_VERSION_TEXT" =~ ([0-9]+)\.([0-9]+) ]]; then
+  CTEST_MAJOR="${BASH_REMATCH[1]}"
+  CTEST_MINOR="${BASH_REMATCH[2]}"
+fi
+CTEST_NO_TESTS=0
+if (( CTEST_MAJOR > 3 || (CTEST_MAJOR == 3 && CTEST_MINOR >= 26) )); then
+  CTEST_NO_TESTS=1
+else
+  log WARN "ctest $CTEST_MAJOR.$CTEST_MINOR < 3.26: --no-tests=error is unavailable, so a run that matches zero tests will not fail on this machine"
+fi
 
 BUILD_SH="$SCRIPT_DIR/build.sh"
 FAILURES=0
@@ -100,6 +122,9 @@ EXTRA_ARGS=()
 [[ $TESTS -eq 0 ]] && EXTRA_ARGS+=(--no-tests)
 
 for san in "${SAN_LIST[@]}"; do
+  # One log per sanitizer round. The sanitizer check below greps a log, and a
+  # shared file made an early round's report fail every later 100%-clean round.
+  LOG="$LOG_DIR/test-$ARCH-$CONFIG-$san-$(date +%Y%m%d-%H%M%S).log"
   for cfg in "${CFG_LIST[@]}"; do
     log INFO "=== build $ARCH/$cfg/$san shared=$SHARED ==="
     # Invoke through bash rather than relying on the executable bit. Git stores the
@@ -124,7 +149,8 @@ for san in "${SAN_LIST[@]}"; do
 
     for ((r = 1; r <= REPEAT; ++r)); do
       log INFO "--- ctest $ARCH/$cfg/$san run $r/$REPEAT ---"
-      CTEST_ARGS=(--test-dir "$BUILD_DIR" --output-on-failure --no-tests=error)
+      CTEST_ARGS=(--test-dir "$BUILD_DIR" --output-on-failure)
+      [[ $CTEST_NO_TESTS -eq 1 ]] && CTEST_ARGS+=(--no-tests=error)
       [[ -n "$FILTER" ]] && CTEST_ARGS+=(-R "$FILTER")
       # A test may deliberately request an impossible allocation to prove the
       # failure is reported as an error instead of crashing
@@ -149,7 +175,12 @@ for san in "${SAN_LIST[@]}"; do
       case "$san" in
         tsan|all) export TSAN_OPTIONS="${TSAN_OPTIONS:-}:die_after_fork=0" ;;
       esac
-      if ! "$CTEST" "${CTEST_ARGS[@]}" 2>&1 | tee -a "$LOG"; then
+      # Also keep this run's output in its own file: the log above is per
+      # sanitizer, and with --config Both or --repeat N a second round would
+      # otherwise inherit the first round's report. The sanitizer check reads
+      # only this file.
+      ROUND_LOG="$LOG_DIR/round-$ARCH-$CONFIG-$san-run$r-$(date +%Y%m%d-%H%M%S).log"
+      if ! "$CTEST" "${CTEST_ARGS[@]}" 2>&1 | tee -a "$LOG" "$ROUND_LOG"; then
         log ERROR "ctest failed $ARCH/$cfg/$san run $r"
         FAILURES=$((FAILURES + 1))
       fi
@@ -221,7 +252,7 @@ for san in "${SAN_LIST[@]}"; do
           log WARN "export gate selftest skipped: no python interpreter on PATH"
         fi
       fi
-      if grep -qE 'ERROR: (AddressSanitizer|LeakSanitizer|UndefinedBehaviorSanitizer|ThreadSanitizer)|runtime error:|SUMMARY: (AddressSanitizer|ThreadSanitizer|LeakSanitizer)' "$LOG"; then
+      if grep -qE 'ERROR: (AddressSanitizer|LeakSanitizer|UndefinedBehaviorSanitizer|ThreadSanitizer)|runtime error:|SUMMARY: (AddressSanitizer|ThreadSanitizer|LeakSanitizer)' "$ROUND_LOG"; then
         log ERROR "sanitizer report detected"
         FAILURES=$((FAILURES + 1))
       fi

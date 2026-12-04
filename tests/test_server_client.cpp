@@ -86,6 +86,10 @@ struct service_state {
     // test raises `blocking_gate`. Used to hold a bulkhead slot.
     std::atomic<int> blocking_calls{0};
     std::atomic<int> blocking_gate{0};
+    // Executions of `raw_return_code`. The retry-classification regression
+    // asserts that a retried attempt really re-ran the handler, so the count
+    // is the side-effect evidence, not just the facade's attempt counter.
+    std::atomic<int> return_code_calls{0};
 
     int echo(const int& value) {
         echo_calls.fetch_add(1, std::memory_order_relaxed);
@@ -132,9 +136,11 @@ struct service_state {
 
     // Returns whatever rpc_code the request carries, so one handler can
     // exercise every server-side breaker classification branch.
-    static crpc::status raw_return_code(void*, const crpc::call_envelope&,
+    static crpc::status raw_return_code(void* self, const crpc::call_envelope&,
                                         crpc::span<const std::byte> body, crpc::buffer&,
                                         crpc::rpc::call_context&) {
+        static_cast<service_state*>(self)->return_code_calls.fetch_add(
+            1, std::memory_order_relaxed);
         int code = 0;
         const crpc::status decoded = crpc::rpc::call_codec<int>::decode(body, code);
         if (!decoded.ok() || code == 0) {
@@ -1660,6 +1666,93 @@ CRPC_TEST(retry_idempotent_only) {
     CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::unavailable), non_idempotent_code);
     CRPC_CHECK_EQ(1, non_idempotent_attempts);
     CRPC_CHECK_EQ(1, f.service.flaky_calls.load());
+}
+
+// B-07 permanent regression: the facade retry classifier must classify the
+// failure code through the idempotency-aware `default_retryable` policy while
+// keeping the blanket guard that refuses to retry a request that may already
+// have been executed.
+//
+// The server reports the scripted code (so the client sees a `remote`
+// origin). Four combinations of (idempotent, terminal code) are pinned, and
+// every scenario also counts real handler executions: the side effect, not
+// just the facade's attempt counter, must match.
+//
+//   A idempotent     + unknown_side_effect -> 3 attempts (policy says retry)
+//   B non-idempotent + unknown_side_effect -> 1 attempt  (policy says no)
+//   C non-idempotent + unavailable         -> 1 attempt  (blanket guard)
+//   D idempotent     + unavailable         -> 3 attempts (static table says yes)
+//
+// A goes red if the facade classifies with the static `is_retryable(code)`
+// table: that table has no idempotency context and answers false for
+// `unknown_side_effect`, so the policy rule becomes unreachable. C goes red if
+// the `!core.idempotent ||` guard is dropped: an already-sent non-idempotent
+// request would be retried after a server-reported failure. B and D keep both
+// defect variants from being masked by an over-broad rewrite.
+CRPC_TEST(client_retry_classification_respects_idempotency_and_side_effect) {
+    fixture f;
+    fixture_config cfg;
+    cfg.default_deadline = 5s;
+    cfg.configure_retry = true;
+    cfg.retry.max_attempts = 3;
+    cfg.retry.initial_backoff = 1ms;
+    cfg.retry.max_backoff = 1ms;
+    cfg.retry.jitter_ratio = 0.0;
+    cfg.retry.retry_budget = 10.0;
+    CRPC_CHECK(start_inproc(f, cfg));
+
+    struct scenario_outcome {
+        int code = -1;
+        crpc::u32 attempts = 0;
+        int handler_calls = 0;
+    };
+    const auto run_scenario = [&f](bool idempotent, crpc::rpc_code scripted) {
+        scenario_outcome outcome;
+        f.service.return_code_calls.store(0, std::memory_order_release);
+        const bool ran = run_on_shard(
+            *f.shard,
+            [&] {
+                auto stub = f.cli->service<int, int>(kService, kReturnCode);
+                crpc::rpc::call_context ctx;
+                ctx.idempotent = idempotent;
+                auto started = stub.call(static_cast<int>(scripted), ctx);
+                if (!started.ok()) {
+                    outcome.code = static_cast<int>(started.code());
+                    return;
+                }
+                auto handle = std::move(started).value();
+                auto reply = handle.get();
+                outcome.code = reply.ok() ? 0 : static_cast<int>(reply.code());
+                outcome.attempts = handle.attempts();
+            },
+            15000);
+        CRPC_CHECK(ran);
+        outcome.handler_calls =
+            f.service.return_code_calls.load(std::memory_order_acquire);
+        return outcome;
+    };
+
+    const scenario_outcome a =
+        run_scenario(true, crpc::rpc_code::unknown_side_effect);
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::unknown_side_effect), a.code);
+    CRPC_CHECK_EQ(static_cast<crpc::u32>(3), a.attempts);
+    CRPC_CHECK_EQ(3, a.handler_calls);
+
+    const scenario_outcome b =
+        run_scenario(false, crpc::rpc_code::unknown_side_effect);
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::unknown_side_effect), b.code);
+    CRPC_CHECK_EQ(static_cast<crpc::u32>(1), b.attempts);
+    CRPC_CHECK_EQ(1, b.handler_calls);
+
+    const scenario_outcome c = run_scenario(false, crpc::rpc_code::unavailable);
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::unavailable), c.code);
+    CRPC_CHECK_EQ(static_cast<crpc::u32>(1), c.attempts);
+    CRPC_CHECK_EQ(1, c.handler_calls);
+
+    const scenario_outcome d = run_scenario(true, crpc::rpc_code::unavailable);
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::unavailable), d.code);
+    CRPC_CHECK_EQ(static_cast<crpc::u32>(3), d.attempts);
+    CRPC_CHECK_EQ(3, d.handler_calls);
 }
 
 CRPC_TEST(breaker_opens_after_five_failures) {

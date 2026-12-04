@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <thread>
@@ -180,7 +181,7 @@ CRPC_TEST(pool_perf_vs_new_delete_1m) {
     }
     t1 = std::chrono::steady_clock::now();
 
-    int sink = 0;
+    std::int64_t sink = 0;
     t2 = std::chrono::steady_clock::now();
     for (int i = 0; i < N; ++i) {
         int* p = new int(i);
@@ -203,7 +204,7 @@ CRPC_TEST(pool_perf_vs_new_delete_1m) {
 
     // The sink must be observed so the compiler cannot elide the new/delete
     // loop entirely.
-    std::printf("PERF sink=%d\n", sink);
+    std::printf("PERF sink=%" PRId64 "\n", sink);
     std::fflush(stdout);
 
     CRPC_CHECK_EQ(static_cast<std::size_t>(0), pool.in_use());

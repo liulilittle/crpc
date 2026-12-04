@@ -299,8 +299,23 @@ constexpr std::int64_t floor_div(std::int64_t value, std::int64_t divisor) noexc
     return quotient;
 }
 
+// Remainder form. Computing `value - floor_div(value, divisor) * divisor`
+// overflows the int64 product for values near the ends of the range (UBSan:
+// 1000000000 * -9223372037 cannot be represented). `value % divisor` already
+// carries the sign of `value`; when it differs from the divisor's sign the
+// magnitude is below |divisor|, so adding the divisor once cannot overflow and
+// yields the floor-mod remainder (the sign of the divisor).
 constexpr std::int64_t floor_mod(std::int64_t value, std::int64_t divisor) noexcept {
-    return value - floor_div(value, divisor) * divisor;
+    // INT64_MIN % -1 overflows the quotient and is undefined, and the floor
+    // result of any integer modulo -1 is 0, so answer it without dividing.
+    if (divisor == -1) {
+        return 0;
+    }
+    std::int64_t remainder = value % divisor;
+    if (remainder != 0 && ((remainder < 0) != (divisor < 0))) {
+        remainder += divisor;
+    }
+    return remainder;
 }
 
 } // namespace detail
