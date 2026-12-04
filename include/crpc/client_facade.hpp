@@ -2369,7 +2369,7 @@ status client::issue(
     // the flush re-enters the client's reader, whose completion path takes
     // `completion_mutex_`. Holding the facade slot lock across that would invert
     // against a handle destructor that holds `completion_mutex_` and waits on the
-    // slot lock (cycle 2 in `.opencode/sdd/lock-order-analysis.md`).
+    // slot lock (cycle 2 in `.opencode/sdd/lock-order-analysis.md`). (historical evidence, not shipped)
     slot->conn->flush_pending();
     return status{};
 }

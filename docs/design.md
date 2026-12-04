@@ -1,7 +1,7 @@
 # CRPC Design (English)
 [简体中文](design.zh-CN.md) | **English**
 
-Version 1.0 / 2026-10-19
+Version 2.0 / 2026-10-24
 
 This document is the consolidated design record. It reconciles two independent design reviews that preceded it, cited in the text as **A** and **B**; neither is shipped with the repository, so a citation such as "A §3.5" records where a decision came from and is not a link. The §-numbered sections of this document are the authoritative statement of the design; [Architecture](architecture.md) records what the code implements today. Where this document and the code disagree, the code and its tests are authoritative. Decision identifiers such as R1, R5 or R6 tag numbered rules of that review record; the section that carries the tag is where the rule is stated in full.
 
@@ -927,7 +927,7 @@ public:
 ```
 A stream maps to `DATA` frames plus `END_STREAM`; HTTP/1.1 maps it to chunked or Content-Length; HTTP/2 maps it to DATA plus flow-control windows. `RST_STREAM` cancels, and cancellation releases the stream slot, the subscription, and any temporary file.
 ## 9. Error model <a id="s9"></a>
-### 9.1 `rpc_code` (exactly R6)
+### 9.1 `rpc_code` (R6 plus the later `application` and `permission_denied`)
 ```cpp
 enum class rpc_code : std::uint16_t {
     ok = 0, canceled = 1, deadline_exceeded = 2, unavailable = 3,
@@ -935,10 +935,11 @@ enum class rpc_code : std::uint16_t {
     overload = 8, not_found = 9, no_such_method = 10, invalid_argument = 11,
     failed_precondition = 12, resource_exhausted = 13, protocol_error = 14,
     decode_error = 15, encode_error = 16, not_acknowledged = 17,
-    unknown_side_effect = 18, internal = 19, shutting_down = 20
+    unknown_side_effect = 18, internal = 19, shutting_down = 20,
+    application = 21, permission_denied = 22
 };
 ```
-Numeric values are the declaration order and are stable forever. The larger table in B §14.1 is superseded by R6; no code may be added, renamed, or renumbered without a new design decision.
+Numeric values are the declaration order and are stable forever. The larger table in B §14.1 is superseded by R6; `application` (21) and `permission_denied` (22) were added later and are recorded in `include/crpc/error.hpp`. No code may be added, renamed, or renumbered without a new design decision.
 ### 9.2 `rpc_error` and `rpc_result`
 ```cpp
 using metadata_map = std::vector<std::pair<std::string, std::string>>;
@@ -1778,7 +1779,7 @@ Release gates (R11): zero errors and zero warnings on x86 and x64; ASan/LSan/UBS
 ## 22. Open issues and risks <a id="s22"></a>
 | # | Issue | Impact | Blocking point / plan |
 |---|---|---|---|
-| O1 | R6 has no `permission_denied`, `unauthenticated`, `already_exists`, `out_of_range`, `unimplemented`, `data_loss`, or `not_leader` | HTTP 401/403/409/422/501 and registry leader hints cannot be expressed as `rpc_code` | Bridge: HTTP layer sets the status directly and records `metadata["http.status"]`; registry returns `unavailable` plus `metadata["leader"]`. Requires ruling confirmation before M3/M5 freeze. |
+| O1 | R6 has no `unauthenticated`, `already_exists`, `out_of_range`, `unimplemented`, `data_loss`, or `not_leader`; `permission_denied` has since been added (see `include/crpc/error.hpp`) | HTTP 401/403/409/422/501 and registry leader hints cannot all be expressed as `rpc_code` | Bridge: HTTP layer sets the status directly and records `metadata["http.status"]`; registry returns `unavailable` plus `metadata["leader"]`. Requires ruling confirmation before M3/M5 freeze. |
 | O2 | R1 defines `source::on_data` returning a credit but names no resume entry point | Without a resume path, ET retains a tail forever | `connection::resume_read()` sits outside `source`/`sink`, which keeps the two-interface rule intact. |
 | O3 | A §30.1 flags differ from B §4.2.1 flags | Reusing B's constants would corrupt the wire | A is adopted; B's bit assignment is superseded. Any existing B-based code must be rewritten. |
 | O4 | A §31.1 puts the compression algorithm in flags bits 5-7; B §21.6 puts it in the first payload byte | Interoperability break | A is adopted; B's layout is superseded. |

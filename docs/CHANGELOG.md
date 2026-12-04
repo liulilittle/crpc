@@ -4,11 +4,11 @@
 
 ## Unreleased
 
-### Text: compile-time checked `format` / `append_to` plus fail-closed runtime path (轮97)
+### Text: compile-time checked `format` / `append_to` plus fail-closed runtime path (round 97)
 
 - **MINOR (new symbols, no layout change).** New public header `include/crpc/text/fmt.hpp` adds `crpc::text::format<S>(args...)` and `crpc::text::append_to(out, S, args...)` whose format string is validated at compile time through the `CRPC_FMT(...)` literal wrapper (rejects a runtime buffer), and `crpc::text::format_runtime(runtime_format{...}, args)` / `append_to_runtime(out, ...)` for text only known at run time (errors are reported, never half-printed). Types: `fmt_arg` (builders for i64/u64/f64/str/bool/char/currency), `currency_value`, `runtime_format`. Specifiers `{n}`, `{n:D/X}`, `{n:F/E/N/P/C<p>}`, `{n,w}` / `{n,-w}`. No existing type changes layout or size; nothing is removed or resignatured.
 
-### IO: lazy IOCP receive buffer (轮97)
+### IO: lazy IOCP receive buffer (round 97)
 
 - **MINOR (behaviour only, no ABI change).** `make_connection` in `src/io/iocp_backend.cpp` now allocates only a 256 B seed receive buffer at accept and grows on demand when the buffer fills, capped by `iocp_options.recv_buffer_bytes` (default 64 KiB). `SO_RCVBUF` is unchanged so active-connection throughput is unaffected. Measured (Release x64, loopback): idle committed per client+server pair fell from ~69,716 B (68.1 KiB, 34x over the 2 KiB budget) to ~1.8 KiB total (~906 B per crpc connection).
 

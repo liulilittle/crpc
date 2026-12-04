@@ -53,7 +53,7 @@ CRPC_TEST(string_order_ordinal_byte_order) {
 
 CRPC_TEST(string_order_ordinal_utf8_order) {
     // UTF-8 preserves code point order, so this is also Unicode code point
-    // order for the BMP: U+00E9 (茅, C3 A9) < U+4E2D (涓? E4 B8 AD) < U+1F600
+    // order for the BMP: U+00E9 (é, C3 A9) < U+4E2D (中, E4 B8 AD) < U+1F600
     // (emoji, F0 9F 98 80).
     const string_order order = string_order::ordinal();
     CRPC_CHECK_EQ(-1, sign(order.compare("\xC3\xA9", "\xE4\xB8\xAD")));
@@ -74,7 +74,7 @@ CRPC_TEST(string_order_ordinal_ignore_case_ascii) {
 
     // Non-ASCII bytes are NOT folded: the mode is ASCII-only (see the file
     // comment; a real OrdinalIgnoreCase would also fold U+00C4/U+00E4).
-    // "脛" = C3 84, "盲" = C3 A4; the second byte differs (0x84 vs 0xA4).
+    // "Ä" = C3 84, "ä" = C3 A4; the second byte differs (0x84 vs 0xA4).
     CRPC_CHECK_FALSE(order.equals("\xC3\x84", "\xC3\xA4"));
     CRPC_CHECK_EQ(-1, sign(order.compare("\xC3\x84", "\xC3\xA4")));
 

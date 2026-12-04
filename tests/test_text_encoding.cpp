@@ -1125,10 +1125,10 @@ CRPC_TEST(gbk_known_vectors) {
         std::string_view gbk;
         std::string_view utf8;
     } kPairs[] = {
-        {"\xD6\xD0\xCE\xC4", "\xE4\xB8\xAD\xE6\x96\x87"},             // 涓枃
-        {"\xC4\xE3\xBA\xC3", "\xE4\xBD\xA0\xE5\xA5\xBD"},             // 浣犲ソ
-        {"\xB2\xE2\xCA\xD4\x61\x62\x63", "\xE6\xB5\x8B\xE8\xAF\x95""abc"}, // 娴嬭瘯abc
-        {"\x9D\x68\xD7\xD6", "\xE6\xBC\xA2\xE5\xAD\x97"},             // 婕㈠瓧
+        {"\xD6\xD0\xCE\xC4", "\xE4\xB8\xAD\xE6\x96\x87"},             // 中文
+        {"\xC4\xE3\xBA\xC3", "\xE4\xBD\xA0\xE5\xA5\xBD"},             // 你好
+        {"\xB2\xE2\xCA\xD4\x61\x62\x63", "\xE6\xB5\x8B\xE8\xAF\x95""abc"}, // 测试abc
+        {"\x9D\x68\xD7\xD6", "\xE6\xBC\xA2\xE5\xAD\x97"},             // 漢字
         {"\xA1\xA1", "\xE3\x80\x80"},                                  // U+3000
         {"\x81\x40", "\xE4\xB8\x82"},                                  // U+4E02
         {"\x80", "\xE2\x82\xAC"},                                      // euro
@@ -2053,21 +2053,47 @@ CRPC_TEST(t2s_variants_surrogate_is_invalid_argument) {
 
 // 前缀碰撞：同一前缀存在多长度词条，断言词级最长优先，
 // 用于区分"首个命中即胜"/"取最短"等错误策略。
+//
+// 词条选择：`一发之差` 是 STPhrases 中确实存在的四字词条（count=1），整词
+// 转换得到 `一髮之差`；逐字转换则得到 `一發之差`（`发` 的字符表首候选是
+// `發`）。两者不同，所以本用例同时钉住"词级优先于逐字"与"最长词条优先"。
+//
+// 变异方法（实测）：把 `match_phrase` 在设置 `best` 之后的 `return true`
+// 改成 `return false`（首个命中即停止扫描），本用例必须变红；恢复后变绿。
+// 注意：仅删除 `length <= best_length` 这一谓词对当前表是不可观测的——表
+// 严格按码点排序，前缀键必在其扩展键之前，因此"取最后命中"与"取最长"等价；
+// 真正能区分的是"首个命中即胜"，这也是本用例钉住的回归。
 CRPC_TEST(t2s_prefix_collision_longest_wins) {
-    // `一发` 与 `一发之?` 都是 STPhrases 词条；必须选长词 `一髮？`，
-    // 而非“首个命中即胜”导致的 `一發之?`。
-    const auto r1 = crpc::text::to_traditional("\xE4\xB8\x80\xE5\x8F\x91\xE4\xB9\x8B\xE5\x9B\xAE");
+    crpc::text::t2s_options by_char{};
+    by_char.phrase_aware = false;
+
+    // `一发之差` 整词 -> `一髮之差`，逐字 -> `一發之差`。
+    const auto r1 = crpc::text::to_traditional("\xE4\xB8\x80\xE5\x8F\x91\xE4\xB9\x8B\xE5\xB7\xAE");
     CRPC_CHECK(r1.ok());
     if (r1.ok()) {
-        CRPC_CHECK_EQ(std::string("\xE4\xB8\x80\xE7\x99\xBC\xE4\xB9\x8B\xE5\x9B\xAE"), r1.value());
+        CRPC_CHECK_EQ(std::string("\xE4\xB8\x80\xE9\xAB\xAE\xE4\xB9\x8B\xE5\xB7\xAE"), r1.value());
+    }
+    const auto r1_char =
+        crpc::text::to_traditional("\xE4\xB8\x80\xE5\x8F\x91\xE4\xB9\x8B\xE5\xB7\xAE", by_char);
+    CRPC_CHECK(r1_char.ok());
+    if (r1.ok() && r1_char.ok()) {
+        CRPC_CHECK_EQ(std::string("\xE4\xB8\x80\xE7\x99\xBC\xE4\xB9\x8B\xE5\xB7\xAE"), r1_char.value());
+        CRPC_CHECK(r1.value() != r1_char.value());
     }
 
     // `一坛` 与 `一坛坛` 都是 STPhrases 词条；必须选长词 `一罈罈`，
-    // 而非“取最短/首个命中即胜”导致的 `一罈壇`。
+    // 而非“首个命中即胜”导致的 `一罈壇`。
     const auto r2 = crpc::text::to_traditional("\xE4\xB8\x80\xE5\x9D\x9B\xE5\x9D\x9B");
     CRPC_CHECK(r2.ok());
     if (r2.ok()) {
         CRPC_CHECK_EQ(std::string("\xE4\xB8\x80\xE7\xBD\x88\xE7\xBD\x88"), r2.value());
+    }
+    const auto r2_char =
+        crpc::text::to_traditional("\xE4\xB8\x80\xE5\x9D\x9B\xE5\x9D\x9B", by_char);
+    CRPC_CHECK(r2_char.ok());
+    if (r2.ok() && r2_char.ok()) {
+        CRPC_CHECK_EQ(std::string("\xE4\xB8\x80\xE5\xA3\x87\xE5\xA3\x87"), r2_char.value());
+        CRPC_CHECK(r2.value() != r2_char.value());
     }
 }
 
@@ -3149,7 +3175,7 @@ CRPC_TEST(charset_trailing_non_lead_byte_is_not_a_lone_lead) {
 }
 
 // Offset contract: 68 cases distilled from the independent probe
-// (.opencode/tmp/offset-probe/emit_hex.cpp, run against HEAD). Each row is
+// (`.opencode/tmp/offset-probe/emit_hex.cpp`, run against HEAD; historical evidence, not shipped). Each row is
 // <page, culprit bytes as hex, expected offset, expected message family,
 // prefix bytes as hex, prefix-checked, is_encode>. The prefix column is an
 // independent anchor: when set, the bytes *before* the culprit must decode or

@@ -2,7 +2,7 @@
 //
 // Reference values were produced independently by CPython 3.14.7 with
 // `zoneinfo` and the system tzdata (2026e) under WSL; the exact script and its
-// raw output live in .opencode/tmp/datetime/final_expectations.py and
+// raw output live in .opencode/tmp/datetime/final_expectations.py and (historical evidence, not shipped)
 // more_expectations.py. The tests that need a real transition database skip
 // (with a printed reason) when the machine has no tzdata, and the skip is
 // visible in the runner's "skipped" count.

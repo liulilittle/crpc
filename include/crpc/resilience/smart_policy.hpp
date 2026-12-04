@@ -27,7 +27,7 @@
 // properties of the dependency, not of a single call: `call_traits` is a
 // per-call input and the derivation rules in this task take no endpoint
 // argument. A caller that knows its endpoint capacity overrides the returned
-// `rate`/`bulkhead` fields after the call (the "可覆盖" requirement).
+// `rate`/`bulkhead` fields after the call (the "overridable" requirement).
 //
 // Thread safety: `call_traits` and `smart_policy` are plain value types; copy
 // them before sharing between threads.

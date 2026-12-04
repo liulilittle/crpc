@@ -196,9 +196,15 @@ foreach ($san in $sanList) {
             continue
         }
 
+        # The suffix order must match Get-BuildDirName in build.ps1 exactly
+        # (`...$suffix$kind$std`: sanitizer, then shared, then language
+        # standard). It used to append -cxx before -shared, so a
+        # `-Shared -CxxStandard 20` run looked for `...-cxx20-shared` while
+        # the build had created `...-shared-cxx20` and reported "build dir
+        # missing" on a tree that was built correctly.
         $dirName = if ($san -eq 'none') { "build/$Arch-$cfg" } else { "build/$Arch-$cfg-$san" }
-        if ($CxxStandard -ne '17') { $dirName = "$dirName-cxx$CxxStandard" }
         if ($Shared) { $dirName = "$dirName-shared" }
+        if ($CxxStandard -ne '17') { $dirName = "$dirName-cxx$CxxStandard" }
         $buildDir = Join-Path $BuildRoot $dirName
         if (-not (Test-Path -LiteralPath $buildDir)) {
             Write-Log "build dir missing: $buildDir" 'ERROR'

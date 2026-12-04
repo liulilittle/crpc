@@ -6,7 +6,7 @@
 // DerivedNormalizationProps.txt, auxiliary/GraphemeBreakProperty.txt) plus the
 // UTS #51 emoji data for Extended_Pictographic. The tables live in
 // `src/text/unicode_data.inc` and are produced by
-// `.opencode/tmp/unicode/gen_unicode.py`; that generator runs the official
+// `scripts/generators/gen_unicode.py`; that generator runs the official
 // NormalizationTest.txt (19965 lines) and GraphemeBreakTest.txt (1093 lines)
 // conformance files against the parsed data and refuses to emit anything when
 // a single line disagrees.

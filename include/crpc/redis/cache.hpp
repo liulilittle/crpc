@@ -1,6 +1,6 @@
 // CRPC Redis -- client-side caching over RESP3 invalidation tracking.
 //
-// This is the P6 plan item (`.opencode/sdd/redis-completeness-plan.md`):
+// This is the P6 plan item (`.opencode/sdd/redis-completeness-plan.md`): (historical evidence, not shipped)
 // CLIENT TRACKING, a bounded invalidation map, monotonic versioning and
 // reconnect resync. It is built on `message_channel` (a connection that can
 // receive server pushes) and the existing RESP3 push decoder; this header adds

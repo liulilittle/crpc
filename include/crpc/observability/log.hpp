@@ -50,7 +50,7 @@
 
 // MXCSR is the authoritative rounding-direction register for the SSE2 double
 // arithmetic on x86/x64; the intrinsic is one instruction, while UCRT's
-// fegetround() costs ~12 ns per call (measured: .opencode/tmp/opt-float2).
+// fegetround() costs ~12 ns per call (measured: .opencode/tmp/opt-float2). (historical evidence, not shipped)
 #if (defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__)) &&                   \
     (defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) ||                     \
      (defined(__i386__) && defined(__SSE__)))
@@ -124,7 +124,7 @@ constexpr bool compile_enabled(int level_number) noexcept {
 //
 // The %f/%e selection uses the exponent AFTER rounding (C %g rule: X in
 // [-4, P-1] selects %f; 999999.5 -> 1e+06, 9.999995e-5 -> 0.0001). The
-// platform probe (.opencode/tmp/opt-float/probe_snprintf.cpp) pins the
+// platform probe (.opencode/tmp/opt-float/probe_snprintf.cpp) pins the (historical evidence, not shipped)
 // remaining syntax: at least two exponent digits ("1e-05", "1e+06", three
 // from |X| >= 100), trailing fractional zeros trimmed, "-0" for negative
 // zero.

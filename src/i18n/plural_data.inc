@@ -1,5 +1,5 @@
 // GENERATED FILE -- DO NOT EDIT BY HAND.
-// Produced by .opencode/tmp/unicode/gen_plural.py from CLDR 49
+// Produced by .opencode/tmp/unicode/gen_plural.py from CLDR 49 (the generator is not shipped; this file is the authoritative artifact).
 // (Unicode 16.0.0) supplemental/plurals.json. Every rule set below was
 // checked against the @integer samples CLDR publishes beside it:
 // 5715 samples, zero disagreements before this file was written.

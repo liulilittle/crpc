@@ -7,7 +7,7 @@
 // https://github.com/BYVoid/OpenCC (Apache-2.0). Provenance, the four source
 // sha256 digests and the table layout are recorded in the generated file
 // itself (`src/text/t2s_table.inc`), produced by
-// `.opencode/tmp/t2s/gen_t2s.py`.
+// `scripts/generators/gen_t2s.py`.
 //
 // Direction is explicit
 // ---------------------

@@ -4,7 +4,7 @@
 // implementation, never by the code under test:
 //   * CPython 3.14.7 `datetime` (run under WSL, which has tzdata 2026e);
 //   * the exact reproduction script and its raw output are stored in
-//     .opencode/tmp/datetime/final_expectations.py and more_expectations.py.
+//     .opencode/tmp/datetime/final_expectations.py and more_expectations.py. (historical evidence, not shipped)
 // The comment next to a group of values names the exact expression that was
 // evaluated. Months are added with the System.DateTime clamp rule, which the
 // Python script reproduces explicitly with calendar.monthrange.

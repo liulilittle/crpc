@@ -6648,7 +6648,7 @@ constexpr std::uint32_t kGbkEncode[kGbkEncodeCount] = {
 };
 
 // kGbkEncodeDirect is mechanically derived from kGbkEncode by
-// .opencode/tmp/opt-gbk/gen_direct.py (2026-11-06):
+// .opencode/tmp/opt-gbk/gen_direct.py (2026-11-06; the generator is not shipped, this file is the authoritative artifact):
 // direct[code point] = GBK code, 0 meaning unmapped. 0 is not a
 // representable GBK code (leads run 0x81..0xFE, the single-byte range
 // is 0x01..0x7F plus 0x80 for the euro sign), so it is a safe sentinel.

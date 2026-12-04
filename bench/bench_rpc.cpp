@@ -348,7 +348,7 @@ void bench_throughput(environment& env, std::size_t payload_bytes,
     // Every successfully started call handle is kept alive until the end of the
     // case. Destroying the last handle immediately after get() returns races
     // with the completion callback still finishing call_core::signal() on
-    // another thread (see .opencode/verify-round.md, defect CF-1); keeping the
+    // another thread (see .opencode/verify-round.md, defect CF-1); keeping the (historical evidence, not shipped)
     // handles alive removes the harness-induced use-after-free while measuring
     // the same real calls.
     std::vector<crpc::client::call<std::string>> all;

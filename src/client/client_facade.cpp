@@ -1743,7 +1743,14 @@ bool client::should_retry(client_detail::call_core& core, const rpc_error& error
         break;
     case client_detail::failure_origin::endpoint_sent:
     case client_detail::failure_origin::remote:
-        if (!core.idempotent || !is_retryable(code)) {
+        // The blanket idempotency guard stays: a server-reported failure after
+        // the request was sent may be retried only for an idempotent call.
+        // The code classification must come from `default_retryable`, not the
+        // static `is_retryable` table: the table answers false for
+        // `unknown_side_effect` (it has no context), while the policy says it
+        // is retryable when the call is idempotent. Calling `is_retryable`
+        // here made that rule unreachable inside `retry_sequence::next`.
+        if (!core.idempotent || !resilience::default_retryable(code, core.idempotent)) {
             return false;
         }
         break;

@@ -1364,8 +1364,8 @@ void bench_pipeline_oneway(std::size_t payload, std::size_t concurrency,
 // --- cross-shard batch handoff -----------------------------------------------
 //
 // Directly measures runtime::post (single enqueue + doorbell) versus
-// runtime::post_batch (multi enqueue + a single doorbell), reporting ns/条.
-// Each case runs `rounds` timed iterations and reports the median ns/条.
+// runtime::post_batch (multi enqueue + a single doorbell), reporting ns/call.
+// Each case runs `rounds` timed iterations and reports the median ns/call.
 
 void bench_post_batch(std::size_t batch, std::size_t concurrency,
                       std::size_t total, int rounds) {

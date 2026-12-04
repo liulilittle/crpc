@@ -1024,7 +1024,7 @@ result<std::vector<std::string>> client::list_tables() {
             }
             if (!reader.consume(']')) {
                 for (;;) {
-                    // The gateway answers `{"table":[{"name":"t"}]}` 鈥?an object per table,
+                    // The gateway answers `{"table":[{"name":"t"}]}` — an object per table,
                     // not a bare string. A parser that expects a string fails with a decode
                     // error on a perfectly good reply, which is what happened first.
                     if (reader.peek('{')) {
@@ -1200,7 +1200,7 @@ status client::delete_table(std::string_view table) {
         return status{map_http_status(code), "the gateway refused to delete the table"};
     }
     // HBase deletes asynchronously. Returning before the table is gone makes the obvious
-    // next call 鈥?create it again 鈥?fail against a table that is still being removed.
+    // next call — create it again — fail against a table that is still being removed.
     return wait_for_table(table, false);
 }
 

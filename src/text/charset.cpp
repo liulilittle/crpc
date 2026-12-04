@@ -1,7 +1,7 @@
 // CRPC -- character set registry: code page numbers, names and aliases.
 //
 // The per-code-page records are generated (see
-// `.opencode/tmp/codepages/gen_codepages.py` and `codepages_registry.inc`).
+// `scripts/generators/gen_codepages.py` and `codepages_registry.inc`).
 // Everything here is lookup logic only; no byte conversion happens in this
 // translation unit.
 
@@ -1871,7 +1871,7 @@ result<codec_view> open(std::uint32_t code_page) {
     if (t.count != 0u) {
         return codec_view{cs, nullptr};
     }
-    // Conversion is a later stage; see report.md "未满足项".
+    // Conversion is a later stage; see report.md, "unmet items" (historical evidence, not shipped).
     return rpc_code::failed_precondition;
 }
 

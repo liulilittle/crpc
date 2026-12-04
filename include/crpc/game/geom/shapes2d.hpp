@@ -27,7 +27,7 @@
 // canopy sector; with `half_angle == 0` it is the shaft plus the axis ray.
 // The apex itself is always inside (it is the shared vertex of canopy and
 // shaft). The canopy is a filled sector, not a ring: the user asked for
-// "弧形/扇形", and a hitbox needs the filled area.
+// "arc/sector", and a hitbox needs the filled area.
 //
 // `direction` is normalised on use; a zero direction is treated as +x for the
 // shaft angle.

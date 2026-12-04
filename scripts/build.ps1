@@ -269,13 +269,35 @@ foreach ($cfg in $configs) {
         $argLine = ($configureArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
         $cmd = "call `"$vcvars`" >nul && `"$cmake`" $argLine"
         Write-Log "configure: $cmd"
-        $out = cmd /c $cmd 2>&1
+        # `2>&1` turns each stderr line into an ErrorRecord, and with
+        # $ErrorActionPreference='Stop' (set at the top of this script) the
+        # first one becomes a terminating error before $LASTEXITCODE and the
+        # failure branch below can run. cmake 4.4 prints policy warnings
+        # (CMP0194) to stderr during a perfectly successful configure, so a
+        # working build died with NativeCommandError. `Continue` is scoped to
+        # this block only, and $LASTEXITCODE is read inside `try`: a later
+        # pipeline would overwrite it.
+        $savedPreferenceConfigure = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $out = cmd /c $cmd 2>&1
+            $configureExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $savedPreferenceConfigure
+        }
     } else {
         Write-Log "configure: $cmake $($configureArgs -join ' ')"
-        $out = & $cmake @configureArgs 2>&1
+        $savedPreferenceConfigure = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $out = & $cmake @configureArgs 2>&1
+            $configureExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $savedPreferenceConfigure
+        }
     }
     $out | ForEach-Object { [System.IO.File]::AppendAllText($script:LogPath, "$_`r`n", [System.Text.UTF8Encoding]::new($false)) }
-    if ($LASTEXITCODE -ne 0) {
+    if ($configureExit -ne 0) {
         Write-Log "configure FAILED ($cfg)" 'ERROR'
         $out | Select-Object -Last 25 | ForEach-Object { Write-Host $_ }
         $script:Failures++
@@ -287,10 +309,29 @@ foreach ($cfg in $configs) {
         $argLine = ($buildArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
         $cmd = "call `"$vcvars`" >nul && `"$cmake`" $argLine"
         Write-Log "build: $cmd"
-        $out = cmd /c $cmd 2>&1
+        # Same guard as the configure call: compiler diagnostics on stderr
+        # become ErrorRecords under 'Stop', so the build aborted before the
+        # exit code and the warning accounting below could run. `Continue` is
+        # scoped here, and $LASTEXITCODE is captured inside `try` because the
+        # log/pipeline work below overwrites it.
+        $savedPreferenceBuild = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $out = cmd /c $cmd 2>&1
+            $buildExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $savedPreferenceBuild
+        }
     } else {
         Write-Log "build: $cmake --build $buildDir --parallel $Jobs"
-        $out = & $cmake --build $buildDir --parallel $Jobs 2>&1
+        $savedPreferenceBuild = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $out = & $cmake --build $buildDir --parallel $Jobs 2>&1
+            $buildExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $savedPreferenceBuild
+        }
     }
     $out | ForEach-Object { [System.IO.File]::AppendAllText($script:LogPath, "$_`r`n", [System.Text.UTF8Encoding]::new($false)) }
 
@@ -298,7 +339,7 @@ foreach ($cfg in $configs) {
     $errCount = ($out | Select-String -Pattern 'error[: ]' -SimpleMatch:$false).Count
     $script:Warnings += $warnCount
 
-    if ($LASTEXITCODE -ne 0 -or $errCount -gt 0) {
+    if ($buildExit -ne 0 -or $errCount -gt 0) {
         Write-Log "build FAILED ($cfg): errors=$errCount warnings=$warnCount" 'ERROR'
         $out | Select-Object -Last 30 | ForEach-Object { Write-Host $_ }
         $script:Failures++

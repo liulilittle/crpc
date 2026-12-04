@@ -10,7 +10,7 @@
 // The romanisation pivot is the existing `src/text/pinyin_table.inc`
 // (MIT/Unihan-derived), read at generation time and never copied here. The
 // generator and its provenance header live in the generated file itself
-// (`src/text/zhuyin_table.inc`) and in `.opencode/tmp/zhuyin/gen_zhuyin.py`.
+// (`src/text/zhuyin_table.inc`) and in `scripts/generators/gen_zhuyin.py`.
 //
 // Coverage
 // --------

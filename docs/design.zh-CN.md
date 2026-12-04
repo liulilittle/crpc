@@ -1,7 +1,7 @@
 # CRPC 设计（中文版）
 [English](design.md) | **简体中文**
 
-版本 1.0 / 2026-10-19
+版本 2.0 / 2026-10-24
 
 本文档是设计结论的汇总记录：它整合了此前两份独立的设计评审，正文中以 **A** 与 **B** 指代；这两份评审都不随仓库发布，因此"A §3.5"这类引用只是说明该决定的来源，不是链接。本文档中带 § 编号的章节是设计的权威陈述；[架构](architecture.zh-CN.md)记录代码今天实现了什么。若本文档与代码不一致，以代码及其测试为准。R1、R5、R6 这类编号指代该评审记录中的编号规则；带有该编号的章节即该规则的完整陈述处。
 
@@ -927,7 +927,7 @@ public:
 ```
 流映射为 `DATA` 帧加 `END_STREAM`；HTTP/1.1 映射为 chunked 或 Content-Length；HTTP/2 映射为 DATA 加流控窗口。`RST_STREAM` 取消，取消时释放流槽、订阅与任何临时文件。
 ## 9. 错误模型 <a id="s9"></a>
-### 9.1 `rpc_code`（严格采用 R6）
+### 9.1 `rpc_code`（R6 加上后补的 `application` 与 `permission_denied`）
 ```cpp
 enum class rpc_code : std::uint16_t {
     ok = 0, canceled = 1, deadline_exceeded = 2, unavailable = 3,
@@ -935,10 +935,11 @@ enum class rpc_code : std::uint16_t {
     overload = 8, not_found = 9, no_such_method = 10, invalid_argument = 11,
     failed_precondition = 12, resource_exhausted = 13, protocol_error = 14,
     decode_error = 15, encode_error = 16, not_acknowledged = 17,
-    unknown_side_effect = 18, internal = 19, shutting_down = 20
+    unknown_side_effect = 18, internal = 19, shutting_down = 20,
+    application = 21, permission_denied = 22
 };
 ```
-数值即声明顺序，永久稳定。B §14.1 的更大表被 R6 取代；不得在没有新设计决定的情况下增加、改名或重排任何码。
+数值即声明顺序，永久稳定。B §14.1 的更大表被 R6 取代；`application`（21）与 `permission_denied`（22）是后来补入的码值，记录在 `include/crpc/error.hpp`。不得在没有新设计决定的情况下增加、改名或重排任何码。
 ### 9.2 `rpc_error` 与 `rpc_result`
 ```cpp
 using metadata_map = std::vector<std::pair<std::string, std::string>>;
@@ -1775,7 +1776,7 @@ gossip/Raft 强一致、动态策略下发、io_uring/shm/RDMA、ARM64/大端/An
 ## 22. 未决问题与风险 <a id="s22"></a>
 | # | 问题 | 影响 | 阻塞点 / 计划 |
 |---|---|---|---|
-| O1 | R6 没有 `permission_denied`、`unauthenticated`、`already_exists`、`out_of_range`、`unimplemented`、`data_loss`、`not_leader` | HTTP 401/403/409/422/501 与注册中心 leader 提示无法用 `rpc_code` 表达 | 桥接：HTTP 层直接设置状态并记录 `metadata["http.status"]`；注册中心返回 `unavailable` 加 `metadata["leader"]`。M3/M5 冻结前需裁决确认。 |
+| O1 | R6 没有 `unauthenticated`、`already_exists`、`out_of_range`、`unimplemented`、`data_loss`、`not_leader`；`permission_denied` 已补入（见 `include/crpc/error.hpp`） | HTTP 401/403/409/422/501 与注册中心 leader 提示无法全部用 `rpc_code` 表达 | 桥接：HTTP 层直接设置状态并记录 `metadata["http.status"]`；注册中心返回 `unavailable` 加 `metadata["leader"]`。M3/M5 冻结前需裁决确认。 |
 | O2 | R1 定义 `source::on_data` 返回信用，但未命名恢复入口 | 没有恢复路径时，ET 会永久保留尾部 | `connection::resume_read()` 位于 `source`/`sink` 之外，两接口约束因此保持完整。 |
 | O3 | A §30.1 的 flags 与 B §4.2.1 不同 | 复用 B 的常量会破坏 wire | 采用 A；B 的位分配被取代。任何基于 B 的代码必须重写。 |
 | O4 | A §31.1 把压缩算法放在 flags bit5-7；B §21.6 放在 payload 首字节 | 互操作破坏 | 采用 A；B 的布局被取代。 |

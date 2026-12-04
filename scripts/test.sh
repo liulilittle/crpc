@@ -124,7 +124,7 @@ for san in "${SAN_LIST[@]}"; do
 
     for ((r = 1; r <= REPEAT; ++r)); do
       log INFO "--- ctest $ARCH/$cfg/$san run $r/$REPEAT ---"
-      CTEST_ARGS=(--test-dir "$BUILD_DIR" --output-on-failure)
+      CTEST_ARGS=(--test-dir "$BUILD_DIR" --output-on-failure --no-tests=error)
       [[ -n "$FILTER" ]] && CTEST_ARGS+=(-R "$FILTER")
       # A test may deliberately request an impossible allocation to prove the
       # failure is reported as an error instead of crashing

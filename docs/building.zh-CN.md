@@ -87,7 +87,7 @@ export CRPC_COROCC_DIR=/path/to/corocc
 **异常。** 公共头可在无异常下构建；库本身不行。
 
 - *使用预编译库、`CRPC_HAVE_RTTI=0`：* 所有公共头（写作时为 251 个）都可用 `-fno-exceptions` 与 MSVC `/EHs-c-` 编译。库本身必须是默认的启用异常构建；只有消费方关闭异常。
-- *在无异常下重建库不受支持：* `src/` 的 205 个 TU 中有 13 个含 `try`/`catch` 语句（例如 `src/observability/log.cpp` catch `:270` / try `:268`、`src/rpc/dispatcher.cpp` catch `:368` / try `:366`、`src/c_api.cpp` catch `:291` / try `:248`；MSVC 报的是 `try` 所在行）。失败数按目标不同：Linux GCC 203 个中 11 个、MinGW GCC 12 个、MSVC 13 个。算式：`src/io/iocp_backend.cpp` 只在**非 Windows** GCC 上是空 TU；MinGW GCC 会编译它，并在 `:1257` 的 `try`/`catch` 处失败，因此 MinGW GCC 在 203 个中失败 12 个。相对 Linux GCC，MSVC 多出 `src/http2/connection.cpp`——它自身没有 `try`/`catch`，但会触发 MSVC `<vector>(1224)` 里的 C4530，在 `/WX` 下失败；同时少了 `src/io/tls_openssl.cpp`——没有 OpenSSL 时其 `catch` 被预处理掉：11 + 1 + 1 = 13。CMake 没有移除异常处理的开关。
+- *在无异常下重建库不受支持：* `src/` 的 205 个 TU 中有 30 个同时含 `try` 语句与 `catch (` 处理器（计数口径：剥掉注释与字符串字面量后统计；例如 `src/observability/log.cpp` try `:291` / catch `:293`、`src/rpc/dispatcher.cpp` try `:417` / catch `:597`、`src/c_api.cpp` try `:248` / catch `:291`、`src/io/iocp_backend.cpp` try `:1388` / catch `:1391`；MSVC 报的是 `try` 所在行）。逐目标的失败数单独测量，取决于工具链：`src/io/iocp_backend.cpp` 只在**非 Windows** GCC 上是空 TU，`src/io/tls_openssl.cpp` 的 `catch` 在没有 OpenSSL 时被预处理掉。CMake 没有移除异常处理的开关。
 - *`CRPC_RTTI_DIR` + `-fno-exceptions`：* 在**头阶段**失败（早于任何 `src/` 文件）：MSVC 在 `rtti/convert.hpp:2597` 的 `try` 报 C4530（`/WX` 下为 C2220），GCC 在 `:2599` 的 `catch` 报 "exception handling disabled"。
 
 各边界上抛出的语义见[架构 §15](architecture.zh-CN.md#s15)；这些开关只决定什么能编译，不决定异常如何被恢复。
@@ -117,7 +117,7 @@ find include -name '*.hpp' -o -name '*.h' | while read -r f; do
   g++ -std=c++17 -fsyntax-only -Wall -Wextra -Wpedantic -Werror \
       -fno-exceptions -I include "$f" || echo "FAIL $f"
 done
-# 重建库在无异常下必须失败（GCC 上 203 个 TU 中 11 个）：
+# 重建库在无异常下必须失败（该 TU 含 try/catch）：
 g++ -std=c++17 -I include -fno-exceptions -c src/observability/log.cpp -o /tmp/log.o
 ```
 

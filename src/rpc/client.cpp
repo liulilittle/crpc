@@ -91,7 +91,7 @@ struct public_ping_registry {
 };
 
 // Kept out of `rpc::client` on purpose: the class layout is ABI-pinned
-// (docs/abi.md 搂4), and a probe that does not use flow control must not force
+// (docs/abi.md §4), and a probe that does not use flow control must not force
 // a member on every connection. A token is unique per process, so the registry
 // needs no client key.
 public_ping_registry& public_pings() {
@@ -1770,7 +1770,7 @@ void client::release_slot_under_lock(call_slot* slot) noexcept {
     // Taking the map lock first here was the second half of an ABBA cycle with
     // `handle_response`: a response thread held `completion_mutex_` and wanted
     // `map_mutex_`, while a handle destructor held `map_mutex_` and wanted
-    // `completion_mutex_` (live hang, `.opencode/tmp/pd-live-stack.txt`).
+    // `completion_mutex_` (live hang, `.opencode/tmp/pd-live-stack.txt`). (historical evidence, not shipped)
     // Taking `completion_mutex_` here also synchronizes with any callback still
     // running for this slot (CF-1), and the in-flight removal happens under the
     // map lock so a response thread's claim cannot race the reset in

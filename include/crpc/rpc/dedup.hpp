@@ -63,7 +63,7 @@
 // ------------------------
 //   * After eviction or TTL expiry a replay re-executes: the exactly-once
 //     guarantee holds only inside the window `min(TTL, LRU lifetime)`. This is
-//     the固有限制 of any bounded table and is why the client's retry budget
+//     the inherent limit of any bounded table and is why the client's retry budget
 //     (requirement 16) and the server window must be sized together.
 //   * `client_epoch` changes (client restart) create fresh keys; old-epoch
 //     entries can never shadow a new-epoch call (the epoch is part of the key)
@@ -262,6 +262,9 @@ private:
     // scan found none (the table stays full and the caller must bypass).
     [[nodiscard]] bool evict_one_lru();
     void erase_entry(entry& e) noexcept;
+    // Frees a node that `erase_entry` unlinked while waiters were suspended,
+    // once the last of those waiters has left `claim_impl`.
+    void reap_unlinked(entry& e) noexcept;
 
     dedup_options options_;
     // Monotonic counters; `stats()` reads them with relaxed loads.
@@ -298,6 +301,10 @@ private:
         // True only when `payload` is kept for later replays (success within
         // the cache bound).
         bool retained = false;
+        // Set when the node was unlinked from `index_` while suspended
+        // duplicates still reference it. The last waiter erases the node (see
+        // `reap_unlinked`), so the condition variable outlives every wait.
+        bool pending_erase = false;
         // The encoded RESPONSE payload. For a retained entry it lives until
         // the entry is evicted; for an uncached one it is released as soon as
         // every duplicate suspended at completion has taken its copy.

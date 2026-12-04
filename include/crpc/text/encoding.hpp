@@ -195,7 +195,7 @@ utf8_to_latin1(std::string_view utf8_text);
 // The GBK double-byte set: ASCII is single-byte, 0x80 is the euro sign (as in
 // CP936), and 0x81..0xFE followed by 0x40..0xFE (except 0x7F) is one Han or
 // symbol code point. The mapping table is generated (see
-// `.opencode/tmp/encoding/gen_gbk.py` and `src/text/gbk_table.inc`) from the
+// `scripts/generators/gen_gbk.py` and `src/text/gbk_table.inc`) from the
 // GBK mapping shared by glibc's iconv and Python's `gbk` codec; the two agree
 // on all 21791 double-byte mappings. Microsoft's CP936 private-use
 // extensions (U+E000..U+E864 and the 81 code points it maps to private-use

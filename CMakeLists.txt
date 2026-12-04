@@ -128,6 +128,15 @@ if(CRPC_SANITIZER)
         set(CRPC_SANITIZER_OPTIONS /fsanitize=${CRPC_SANITIZER})
     else()
         set(CRPC_SANITIZER_OPTIONS -fsanitize=${CRPC_SANITIZER} -fno-omit-frame-pointer)
+        # UBSan is recoverable by default: it prints a report and the program
+        # still exits 0, so a CI job that only looks at the exit code cannot
+        # fail on undefined behaviour. -fno-sanitize-recover=all turns every
+        # UBSan diagnostic into a trap. Scope it to the undefined sanitizer:
+        # ASan/TSan already abort on error, and adding the option there would
+        # change their exit behaviour for no reason.
+        if(CRPC_SANITIZER STREQUAL "undefined")
+            list(APPEND CRPC_SANITIZER_OPTIONS -fno-sanitize-recover=all)
+        endif()
     endif()
 endif()
 

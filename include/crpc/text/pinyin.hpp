@@ -6,7 +6,7 @@
 // 0.55.0, whose character dictionary is derived from the Unicode Unihan
 // `kMandarin` / `kHanyuPinlu` readings. The generator and its provenance
 // header live in the generated file itself
-// (`src/text/pinyin_table.inc`) and in `.opencode/tmp/pinyin/gen_pinyin.py`.
+// (`src/text/pinyin_table.inc`) and in `scripts/generators/gen_pinyin.py`.
 //
 // Coverage
 // --------

@@ -126,9 +126,13 @@ dedup_table::lease dedup_table::claim_impl(const call_id& key, u64 service_id,
         entry& e = *found->second;
         if (!e.completed) {
             // In flight. A one-way duplicate has no response to wait for: drop
-            // it silently (the side effect executes exactly once).
+            // it silently (the side effect executes exactly once). `none` would
+            // tell the dispatcher the table is disabled and make it run the
+            // handler a second time, so report the dedicated duplicate action.
             if (!wait_for_response) {
-                return lease{};
+                lease dropped;
+                dropped.state_ = lease::action::duplicate;
+                return dropped;
             }
             if (wait_deadline <= now) {
                 // Suspension disabled (or the wire deadline is already gone):
@@ -161,6 +165,7 @@ dedup_table::lease dedup_table::claim_impl(const call_id& key, u64 service_id,
             }
             if (abandoned) {
                 waiters_abandoned_.fetch_add(1, std::memory_order_relaxed);
+                reap_unlinked(e);
                 lease outcome;
                 outcome.state_ = lease::action::abandoned;
                 return outcome;
@@ -170,6 +175,7 @@ dedup_table::lease dedup_table::claim_impl(const call_id& key, u64 service_id,
                 // dispatcher picks the response code (wire deadline vs wait
                 // cap); the entry stays as it is.
                 waiters_expired_.fetch_add(1, std::memory_order_relaxed);
+                reap_unlinked(e);
                 lease outcome;
                 outcome.state_ = lease::action::expired;
                 return outcome;
@@ -182,6 +188,10 @@ dedup_table::lease dedup_table::claim_impl(const call_id& key, u64 service_id,
             if (!e.retained && e.waiters.empty()) {
                 e.payload.reset();
             }
+            // The own waiter record is already removed at this point, so this
+            // may be the last one: free the node here if it was unlinked while
+            // we were suspended.
+            reap_unlinked(e);
             return outcome;
         }
 
@@ -208,8 +218,10 @@ dedup_table::lease dedup_table::claim_impl(const call_id& key, u64 service_id,
         // and their window is gone.
         while (index_.size() >= options_.capacity && !entries_.empty()) {
             entry& tail = entries_.back();
-            if (!tail.completed || options_.entry_ttl.count() <= 0 ||
-                now < tail.expires) {
+            // A node erased under suspended waiters is already out of the
+            // index; erasing it again would make no progress.
+            if (tail.pending_erase || !tail.completed ||
+                options_.entry_ttl.count() <= 0 || now < tail.expires) {
                 break;
             }
             erase_entry(tail);
@@ -329,8 +341,22 @@ std::size_t dedup_table::abandon_impl(const void* wait_key) noexcept {
 // --- bookkeeping ---------------------------------------------------------------
 
 void dedup_table::erase_entry(entry& e) noexcept {
+    if (e.pending_erase) {
+        // Already unlinked; the last suspended waiter owns the free now.
+        return;
+    }
     const auto found = index_.find(e.key);
     if (found != index_.end()) {
+        if (!e.waiters.empty()) {
+            // Suspended duplicates hold a pointer to this node and still read
+            // `completed`/`payload`/`waiters` after wakeup. Unlink it from the
+            // index (no new claim can reach it) but defer the free until the
+            // last of those waiters has left `claim_impl`.
+            index_.erase(found);
+            e.pending_erase = true;
+            evictions_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         // The index holds the node's list iterator: erase through it instead of
         // walking the list (std::list nodes are stable, so the iterator is the
         // identity of the entry).
@@ -338,6 +364,21 @@ void dedup_table::erase_entry(entry& e) noexcept {
         index_.erase(found);
     }
     evictions_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void dedup_table::reap_unlinked(entry& e) noexcept {
+    if (!e.pending_erase || !e.waiters.empty()) {
+        return;
+    }
+    // The node is still in `entries_` (it was only unlinked from `index_`), so
+    // its address is the identity. A linear scan is acceptable: it runs once
+    // per entry that was erased under suspended waiters.
+    const auto it = std::find_if(entries_.begin(), entries_.end(),
+                                 [&e](const entry& candidate) { return &candidate == &e; });
+    if (it != entries_.end()) {
+        e.pending_erase = false;
+        entries_.erase(it);
+    }
 }
 
 bool dedup_table::evict_one_lru() {
@@ -349,7 +390,9 @@ bool dedup_table::evict_one_lru() {
     for (std::size_t scanned = 0; scanned < 128 && it != entries_.begin(); ++scanned) {
         --it;
         entry& e = *it;
-        if (!e.completed) {
+        // Unlinked-but-pinned nodes are invisible to the index and still owned
+        // by their waiters: they are not eviction candidates.
+        if (e.pending_erase || !e.completed) {
             continue;
         }
         erase_entry(e);

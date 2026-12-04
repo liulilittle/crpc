@@ -4,6 +4,14 @@
 
 ## 未发布
 
+### 文本：编译期校验的 `format` / `append_to` 加 fail-closed 运行时路径（轮 97）
+
+- **MINOR（新增符号，无布局变化）。** 新增公开头 `include/crpc/text/fmt.hpp`，提供 `crpc::text::format<S>(args...)` 与 `crpc::text::append_to(out, S, args...)`，其格式串经 `CRPC_FMT(...)` 字面量包装在编译期校验（拒绝运行时缓冲区）；另提供 `crpc::text::format_runtime(runtime_format{...}, args)` / `append_to_runtime(out, ...)` 处理只在运行时才知道的文本（错误会报告，绝不半截输出）。类型：`fmt_arg`（i64/u64/f64/str/bool/char/currency 的构造器）、`currency_value`、`runtime_format`。格式说明符 `{n}`、`{n:D/X}`、`{n:F/E/N/P/C<p>}`、`{n,w}` / `{n,-w}`。既有类型均不改变布局或大小；没有删除或改签名。
+
+### IO：惰性 IOCP 接收缓冲区（轮 97）
+
+- **MINOR（仅行为变化，无 ABI 变化）。** `src/io/iocp_backend.cpp` 的 `make_connection` 现在在 accept 时只分配 256 B 种子接收缓冲区，缓冲区填满时按需增长，上限为 `iocp_options.recv_buffer_bytes`（默认 64 KiB）。`SO_RCVBUF` 不变，因此活跃连接吞吐不受影响。实测（Release x64，回环）：每对 client+server 的空闲提交内存从约 69,716 B（68.1 KiB，超出 2 KiB 预算 34 倍）降至约 1.8 KiB 总计（每个 crpc 连接约 906 B）。
+
 ### 注册中心服务（G19 step2）
 
 - **MINOR（新增符号，无布局变化）** 新增 `cluster::registry_service` 与 `cluster::registry_client`；`registry` / `write_context` / `registry_config` / `registry_log` 及其函数保持全部字段、偏移与大小。新增头文件：`cluster/registry_acl.hpp`、`cluster/fence_authority.hpp`、`cluster/registry_wire.hpp`、`cluster/registry_service.hpp`、`cluster/registry_client.hpp`。新增可执行程序：`examples/registryd.cpp`。

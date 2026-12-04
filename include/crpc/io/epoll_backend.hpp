@@ -5,7 +5,7 @@
 // implementation lives in `src/io/epoll_backend.cpp`.
 //
 // Design summary (see `docs/design.md` §5 and
-// `.opencode/ruling.md` R3/R4/R18):
+// `.opencode/ruling.md` R3/R4/R18): (historical evidence, not shipped)
 //
 //   * Every fd is registered edge-triggered and is drained to `EAGAIN`:
 //     connections use `EPOLLIN | EPOLLOUT | EPOLLET | EPOLLRDHUP`, listeners

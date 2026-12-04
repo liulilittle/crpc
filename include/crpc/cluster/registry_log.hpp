@@ -1,6 +1,6 @@
 // CRPC -- G19 step1: durable, replayable log behind the cluster registry.
 //
-// Design contract (see .opencode/tmp/g19p1/verdict.md 7.1.1 / D1-D4):
+// Design contract (see .opencode/tmp/g19p1/verdict.md 7.1.1 / D1-D4): (historical evidence, not shipped)
 //
 //   * A record is self-describing: {kind, term, index, payload}. `index` is the
 //     log position (1-based, strictly increasing); `term` is carried for the

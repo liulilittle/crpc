@@ -49,6 +49,7 @@ using crpc::rpc::call_id;
 using crpc::rpc::decode_response;
 using crpc::rpc::dedup_options;
 using crpc::rpc::dedup_statistics;
+using crpc::rpc::dedup_table;
 using crpc::rpc::dispatcher;
 using crpc::rpc::method_options;
 using crpc::rpc::service_registry;
@@ -119,6 +120,11 @@ struct handler_state {
     std::atomic<int> failures_remaining{0};
     // Response body size (echoes the request body when zero).
     std::size_t response_bytes = 0;
+    // Optional manual gate: with `gate_release` false the handler parks until
+    // the test opens it and `gate_entered` records that it got there. The
+    // defaults are inert, so every other case runs exactly as before.
+    std::atomic<bool> gate_entered{false};
+    std::atomic<bool> gate_release{true};
 };
 
 status counting_handler(void* self, const call_envelope&, crpc::span<const std::byte> body,
@@ -127,6 +133,12 @@ status counting_handler(void* self, const call_envelope&, crpc::span<const std::
     state->calls.fetch_add(1, std::memory_order_acq_rel);
     if (state->sleep_ms > 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(state->sleep_ms));
+    }
+    if (!state->gate_release.load(std::memory_order_acquire)) {
+        state->gate_entered.store(true, std::memory_order_release);
+        while (!state->gate_release.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
     }
     if (state->failures_remaining.fetch_sub(1, std::memory_order_acq_rel) > 0) {
         return status{rpc_error(rpc_code::unavailable, "flaky failure")};
@@ -540,6 +552,136 @@ CRPC_TEST(dedup_table_full_of_inflight_bypasses) {
     CRPC_CHECK(leader_ok.load());
     const dedup_statistics stats = fx.dispatch.dedup().stats();
     CRPC_CHECK_EQ(1u, stats.claims_bypass);
+}
+
+// 12. A ONE_WAY duplicate that overlaps an in-flight leader must be DROPPED,
+// not re-executed: a one-way frame has no response to wait for, so the second
+// dispatch returns at once and the side effect runs exactly once.
+CRPC_TEST(dedup_one_way_concurrent_duplicate_executes_once) {
+    dedup_options options;
+    options.max_wait = 5000ms;
+    fixture fx{options};
+    // Park the leader inside the handler until the duplicate has been tried.
+    fx.state.gate_release.store(false, std::memory_order_release);
+    const built_request request = make_call(1, 1, make_key(12), true, /*one_way=*/true);
+
+    std::atomic<bool> leader_ok{false};
+    auto leader = std::thread([&] {
+        dispatch_result result = run(fx.dispatch, request);
+        leader_ok.store(result.dispatched.ok() && !result.has_response,
+                        std::memory_order_release);
+    });
+    CRPC_CHECK(crpc_test::wait_for(
+        [&fx] { return fx.state.gate_entered.load(std::memory_order_acquire); }, 5000));
+    CRPC_CHECK_EQ(1u, fx.dispatch.dedup().stats().claims_leader);
+
+    std::atomic<bool> duplicate_done{false};
+    dispatch_result duplicate_result;
+    const auto duplicate_start = std::chrono::steady_clock::now();
+    auto duplicate = std::thread([&] {
+        duplicate_result = run(fx.dispatch, request);
+        duplicate_done.store(true, std::memory_order_release);
+    });
+    // The duplicate cannot be suspended (there is no response) and must not
+    // run the handler either (it is already in flight): it returns while the
+    // leader is still parked, far below `max_wait`.
+    const bool returned_in_flight =
+        crpc_test::wait_for([&] { return duplicate_done.load(std::memory_order_acquire); },
+                            1000);
+    const auto duplicate_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - duplicate_start)
+                                  .count();
+    fx.state.gate_release.store(true, std::memory_order_release);
+    duplicate.join();
+    leader.join();
+
+    CRPC_CHECK(returned_in_flight);
+    CRPC_CHECK(duplicate_ms < 1000);
+    CRPC_CHECK(duplicate_result.dispatched.ok());
+    CRPC_CHECK_FALSE(duplicate_result.has_response);
+    CRPC_CHECK_FALSE(duplicate_result.handler_ran);
+    CRPC_CHECK(leader_ok.load());
+    CRPC_CHECK_EQ(1, fx.state.calls.load());
+
+    const dedup_statistics stats = fx.dispatch.dedup().stats();
+    CRPC_CHECK_EQ(1u, stats.claims_leader);
+    CRPC_CHECK_EQ(0u, stats.claims_waiter);
+}
+
+// 13. Erasing a completed-but-uncached entry while duplicates are still
+// suspended must not free the node (and its condition_variable): the entry is
+// unlinked from the index and freed by the last waiter's exit. Under ASan the
+// old code reports a heap-use-after-free in the waiter's predicate read.
+CRPC_TEST(dedup_entry_erase_does_not_free_suspended_waiters) {
+    dedup_options options;
+    options.entry_ttl = 60000ms;
+    options.max_wait = 30000ms;
+    // The 8-byte payload would fit, but `ok=false` forces an uncached
+    // tombstone, so a third claim of the same key erases the entry.
+    options.max_cached_bytes = 8;
+    dedup_table table{options};
+
+    const std::size_t waiters_per_round = 8;
+    const unsigned rounds = 20;
+    std::atomic<int> served{0};
+    std::atomic<int> unexpected{0};
+    const std::byte payload[8] = {std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4},
+                                  std::byte{5}, std::byte{6}, std::byte{7}, std::byte{8}};
+
+    for (unsigned round = 0; round < rounds; ++round) {
+        const call_id key = make_key(static_cast<unsigned char>(40 + round));
+        const auto now = std::chrono::steady_clock::now();
+        // `far` is a macro in the Windows SDK headers that MSVC pulls in,
+        // so the deadline local cannot use that name.
+        const auto wait_until = now + 30s;
+        auto leader = table.claim(key, 1, 1, now, wait_until, nullptr, true);
+        CRPC_CHECK(leader.is_leader());
+
+        const u64 base_waiters = table.stats().claims_waiter;
+        std::vector<std::thread> waiters;
+        waiters.reserve(waiters_per_round);
+        for (std::size_t i = 0; i < waiters_per_round; ++i) {
+            waiters.emplace_back([&] {
+                auto outcome = table.claim(key, 1, 1, std::chrono::steady_clock::now(),
+                                           wait_until, nullptr, true);
+                if (outcome.state() == dedup_table::lease::action::served) {
+                    served.fetch_add(1, std::memory_order_acq_rel);
+                } else {
+                    unexpected.fetch_add(1, std::memory_order_acq_rel);
+                }
+            });
+        }
+        const bool all_suspended = crpc_test::wait_for(
+            [&table, base_waiters] {
+                return table.stats().claims_waiter >= base_waiters + waiters_per_round;
+            },
+            5000);
+
+        // Uncacheable completion, then a third claim of the same key: the
+        // erased node must outlive every waiter suspended on it.
+        leader.complete(crpc::span<const std::byte>(payload, sizeof(payload)),
+                        /*ok=*/false, rpc_code::unavailable);
+        auto third = table.claim(key, 1, 1, std::chrono::steady_clock::now(),
+                                 std::chrono::steady_clock::now() + 30s, nullptr, true);
+        CRPC_CHECK(third.is_leader());
+        third.complete_failed();
+
+        for (auto& waiter : waiters) {
+            waiter.join();
+        }
+        CRPC_CHECK(all_suspended);
+        CRPC_CHECK_EQ(std::size_t{0}, static_cast<std::size_t>(unexpected.load()));
+    }
+
+    const dedup_statistics stats = table.stats();
+    CRPC_CHECK_EQ(static_cast<std::size_t>(waiters_per_round * rounds),
+                  static_cast<std::size_t>(served.load()));
+    CRPC_CHECK_EQ(0u, stats.waiters_expired);
+    CRPC_CHECK_EQ(0u, stats.waiters_abandoned);
+    CRPC_CHECK_EQ(static_cast<std::size_t>(waiters_per_round * rounds), stats.waiters_woken);
+    // Each round's re-claim leaves one completed (uncached) tombstone; the
+    // suspended node itself must not survive its last waiter (ASan/leak gate).
+    CRPC_CHECK_EQ(static_cast<std::size_t>(rounds), stats.entries);
 }
 
 // --- server wiring ------------------------------------------------------------

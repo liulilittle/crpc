@@ -133,7 +133,7 @@ HTTPS is therefore verified for this configuration.
 **Exceptions.** Headers build without them; the library does not.
 
 - *Prebuilt library, `CRPC_HAVE_RTTI=0`:* all public headers (251 at the time of writing) compile with `-fno-exceptions` and with MSVC `/EHs-c-`. The library itself must be the default exception-enabled build; only the consumer switches exceptions off.
-- *Rebuilding the library without exceptions is not supported:* 13 of the 205 `src/` TUs contain a `try`/`catch` statement (e.g. `src/observability/log.cpp` catch `:270` / try `:268`, `src/rpc/dispatcher.cpp` catch `:368` / try `:366`, `src/c_api.cpp` catch `:291` / try `:248`; MSVC reports the `try` line). Failure counts differ per target: Linux GCC 11 of 203, MinGW GCC 12, MSVC 13. The accounting: `src/io/iocp_backend.cpp` is an empty TU only on **non-Windows** GCC; MinGW GCC compiles it and fails on its `try`/`catch` at `:1257`, so MinGW GCC fails on 12 of 203. Relative to Linux GCC, MSVC adds `src/http2/connection.cpp`, which has no `try`/`catch` of its own but trips C4530 inside MSVC's `<vector>(1224)` and fails under `/WX`, and drops `src/io/tls_openssl.cpp`, whose `catch` is preprocessed out without OpenSSL: 11 + 1 + 1 = 13. CMake has no switch that removes exception handling.
+- *Rebuilding the library without exceptions is not supported:* 30 of the 205 `src/` TUs contain a `try` statement together with a `catch (` handler (the count is taken after comments and string literals are stripped; e.g. `src/observability/log.cpp` try `:291` / catch `:293`, `src/rpc/dispatcher.cpp` try `:417` / catch `:597`, `src/c_api.cpp` try `:248` / catch `:291`, `src/io/iocp_backend.cpp` try `:1388` / catch `:1391`; MSVC names the offending line). Per-target failure counts are measured separately, because they depend on the toolchain: `src/io/iocp_backend.cpp` is an empty TU only on **non-Windows** GCC, and `src/io/tls_openssl.cpp`'s `catch` is preprocessed out without OpenSSL. CMake has no switch that removes exception handling.
 - *`CRPC_RTTI_DIR` + `-fno-exceptions`:* fails at the header stage, before any `src/` file: MSVC reports C4530 (C2220 under `/WX`) at the `try` on `rtti/convert.hpp:2597`, GCC reports "exception handling disabled" at the `catch` on `:2599`.
 
 Throw semantics per boundary: [architecture §15](architecture.md#s15). These flags decide what builds, not how a throw is recovered.
@@ -163,7 +163,7 @@ find include -name '*.hpp' -o -name '*.h' | while read -r f; do
   g++ -std=c++17 -fsyntax-only -Wall -Wextra -Wpedantic -Werror \
       -fno-exceptions -I include "$f" || echo "FAIL $f"
 done
-# Rebuilding the library without exceptions must fail (11 of 205 TUs on GCC):
+# Rebuilding the library without exceptions must fail (the TU contains a try/catch):
 g++ -std=c++17 -I include -fno-exceptions -c src/observability/log.cpp -o /tmp/log.o
 ```
 

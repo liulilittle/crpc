@@ -11,7 +11,7 @@
 //     the process zone), and `%Z` on a numeric offset is empty here because a
 //     date_time carries no abbreviation.
 //
-// The raw Python output is in .opencode/tmp/datetime/format_expectations.py.
+// The raw Python output is in .opencode/tmp/datetime/format_expectations.py. (historical evidence, not shipped)
 #include "test_framework.hpp"
 
 #include <string>

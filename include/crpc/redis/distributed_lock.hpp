@@ -146,7 +146,7 @@ private:
 };
 
 // RAII scope guard: brings the renewal thread up for its lifetime and tears it
-// down on exit. This is the deferred "auto-renew" convenience (plan.md 方案 2):
+// down on exit. This is the deferred "auto-renew" convenience (deferred option 2; the design note is not shipped with the repository):
 // a caller that wants "renew this lock for as long as this scope runs" wraps the
 // acquisition in a `renewal_guard` instead of calling start/stop_watchdog itself
 // and (too often) forgetting one end. Additive API, no `lock_options` layout

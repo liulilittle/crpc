@@ -506,8 +506,8 @@ CRPC_TEST(redis_lock_fences_are_monotonic_across_owners) {
                std::string::npos);
 }
 
-// The renewal_guard RAII is the deferred "auto-renew" option (plan.md §2026-10-31
-// 方案 2): it brings the watchdog up for the scope it guards and tears it down on
+// The renewal_guard RAII provides the deferred "auto-renew" convenience:
+// it brings the watchdog up for the scope it guards and tears it down on
 // exit, so a caller cannot forget to stop a renewal thread it started. It is an
 // additive API (new symbol, MINOR); it deliberately does not change the layout of
 // lock_options, which would be an ABI MAJOR for a convenience.

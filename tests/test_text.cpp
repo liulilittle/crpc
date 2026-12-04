@@ -319,7 +319,7 @@ CRPC_TEST(case_mapping_stops_at_the_documented_latin1_boundary) {
     // The header's boundary: every Latin-1 letter with a single-code-point
     // counterpart maps both ways, and the four code points that have none
     // (U+00D7, U+00DF, U+00F7, U+00FF) pass through unchanged. The probe in
-    // .opencode/tmp/case-probe agrees on all 256 single code points and all
+    // .opencode/tmp/case-probe agrees on all 256 single code points and all (historical evidence, not shipped)
     // 65536 adjacent pairs.
     static constexpr struct {
         std::string_view upper;
