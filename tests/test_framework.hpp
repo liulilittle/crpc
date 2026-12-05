@@ -24,9 +24,9 @@
 // heap corruption, _invoke_watson, exit 0xC0000409 / 0xC0000374) bypass the
 // unhandled-exception filter: those still exit non-zero and still do not show a
 // dialog (SetErrorMode covers that), but they produce no "CRASH:" line and no
-// minidump. The minidump capture (2) stays debug-build only: without a matching
-// PDB a Release dump is of little use and would drag dbghelp into every test
-// binary.
+// minidump. The minidump capture (2) runs on every MSVC configuration: the
+// build emits a PDB for Release too, so the dump symbolises, and dbghelp is
+// linked into the test binaries unconditionally.
 #ifndef CRPC_TEST_FRAMEWORK_HPP
 #define CRPC_TEST_FRAMEWORK_HPP
 
@@ -61,11 +61,15 @@
 #endif
 #include <windows.h>
 
-// The CRT report redirection and the minidump writer are debug-only: the
-// _CrtSetReport* calls are no-ops on the release CRT and dbghelp is only worth
-// linking when a PDB is available to symbolise the dump.
+// The CRT report redirection is debug-only: the _CrtSetReport* calls are
+// no-ops on the release CRT. The minidump writer is NOT debug-only -- a
+// Release crash in CI is exactly the case that needs a stack, and the build
+// now emits a PDB for Release so the dump symbolises. dbghelp is linked
+// unconditionally on MSVC for that reason.
 #if defined(_DEBUG)
 #include <crtdbg.h>
+#endif
+#if defined(_MSC_VER)
 #include <dbghelp.h>
 #pragma comment(lib, "dbghelp.lib")
 #endif
@@ -73,7 +77,7 @@
 namespace crpc_test {
 namespace detail {
 
-#if defined(_DEBUG)
+#if defined(_MSC_VER)
 inline char* dump_path_storage() {
     static char path[MAX_PATH] = {0};
     return path;
@@ -106,7 +110,7 @@ inline void write_minidump(EXCEPTION_POINTERS* info) {
                             &exception_info, nullptr, nullptr);
     (void)CloseHandle(file);
 }
-#endif // _DEBUG
+#endif // _MSC_VER
 
 inline LONG WINAPI unhandled_exception_filter(EXCEPTION_POINTERS* info) {
     const DWORD code = info != nullptr && info->ExceptionRecord != nullptr
@@ -122,7 +126,7 @@ inline LONG WINAPI unhandled_exception_filter(EXCEPTION_POINTERS* info) {
                  static_cast<unsigned long>(GetCurrentThreadId()));
     std::fflush(stderr);
 
-#if defined(_DEBUG)
+#if defined(_MSC_VER)
     write_minidump(info);
     if (dump_path_storage()[0] != '\0') {
         std::fprintf(stderr, "CRASH: minidump written to %s\n", dump_path_storage());
@@ -258,11 +262,11 @@ inline void install_crash_guards() {
 
 namespace crpc_test {
 
-// Sets where a minidump is written. On Windows debug builds this must be called
-// before the first failing assertion to be useful; it is safe to call later for
-// crashes. On other platforms it only records the path for the report.
+// Sets where a minidump is written. On MSVC this must be called before the
+// first failing assertion to be useful; it is safe to call later for crashes.
+// On other platforms it only records the path for the report.
 inline void set_minidump_path(const char* path) {
-#if defined(_MSC_VER) && defined(_DEBUG)
+#if defined(_MSC_VER)
     if (path == nullptr) {
         return;
     }
@@ -275,6 +279,19 @@ inline void set_minidump_path(const char* path) {
     storage[i] = '\0';
 #else
     (void)path;
+#endif
+}
+
+// Returns the dump path last stored by set_minidump_path, or an empty string
+// when none was set or the platform has no dump writer. Exists so a test can
+// assert the setter is actually compiled in for the configuration under test:
+// a Release build that silently stubbed the setter would otherwise look
+// identical to a working one until a real crash produced no dump.
+inline const char* minidump_path() {
+#if defined(_MSC_VER)
+    return detail::dump_path_storage();
+#else
+    return "";
 #endif
 }
 
@@ -447,7 +464,7 @@ inline int run_all(int argc, char** argv) {
     // A dump path is derived from the environment so the runner controls where
     // artefacts land; the harness does not invent a location. Without the
     // variable, crashes still print to stderr but no dump is written.
-#if defined(_MSC_VER) && defined(_DEBUG)
+#if defined(_MSC_VER)
     // _dupenv_s rather than getenv: MSVC deprecates getenv and the build treats
     // warnings as errors. The buffer is freed immediately after copying.
     char* dir = nullptr;

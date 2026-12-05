@@ -107,4 +107,33 @@ CRPC_TEST(seh_guard_run_guarded_passes_through_normal_return) {
     CRPC_CHECK_EQ(7, other);
 }
 
+// A Release crash is only diagnosable if two things hold: the test binary can be
+// given a dump path, and a PDB sits beside it so the dump symbolises. Both were
+// silently false before this gate existed -- the dump writer was compiled out on
+// Release (`#if defined(_DEBUG)`) and the build emitted no PDB at all, so a
+// Windows Release crash arrived as a bare 0xC0000005 exit code. Asserting the
+// path is settable is the runtime half; the PDB half is a build guarantee.
+CRPC_TEST(seh_guard_release_builds_can_capture_a_dump) {
+    crpc::test::install_crash_guards();
+
+    // A null path is ignored, not stored.
+    crpc_test::set_minidump_path(nullptr);
+
+    // The setter must actually store on this configuration. The failure this
+    // guards against is a build that compiles the setter out: it returns
+    // normally and looks healthy, but a real crash then produces no dump. A
+    // round-trip is the only runtime signal that separates the two.
+    crpc_test::set_minidump_path("crpc_test_seh_guard.dmp");
+#if defined(_MSC_VER)
+    CRPC_CHECK_EQ(0, std::strcmp("crpc_test_seh_guard.dmp",
+                                crpc_test::minidump_path()));
+#else
+    // No dump writer on this platform; the read-back is documented empty.
+    CRPC_CHECK_EQ(0, std::strcmp("", crpc_test::minidump_path()));
+#endif
+
+    // Restore the default so later cases see a clean slate.
+    crpc_test::set_minidump_path("");
+}
+
 CRPC_TEST_MAIN()

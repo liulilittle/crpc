@@ -98,6 +98,17 @@ if(MSVC)
     else()
         add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/W4>")
     endif()
+    # Release keeps a PDB. A Release crash in CI is currently undiagnosable:
+    # `test_framework.hpp` can only write a minidump when a matching PDB
+    # exists, and without /Zi the Release binaries carry no debug info at
+    # all, so a 0xC0000005 arrives as a bare exit code with no stack.
+    # /Zi + /DEBUG cost build time and disk, not runtime speed, and only
+    # affect the MSVC build. A dump is still written only when the harness
+    # is told where to put it (CRPC_TEST_MINIDUMP_DIR), so no test's
+    # behaviour changes.
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/Zi>")
+    add_link_options("$<$<CONFIG:Release>:/DEBUG>")
+    add_link_options("$<$<CONFIG:RelWithDebInfo>:/DEBUG>")
 else()
     # GCC/Clang warning policy. It is kept in a variable and attached to the
     # crpc target below (target_compile_options) rather than to the directory

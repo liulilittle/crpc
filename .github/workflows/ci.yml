@@ -188,7 +188,21 @@ jobs:
 
       - name: Test
         shell: pwsh
-        run: ./scripts/test.ps1 -Config ${{ matrix.config }} -Arch ${{ matrix.arch }}
+        run: |
+          # Release keeps a PDB and the harness writes a minidump on an unhandled
+          # fault, so a crash lands as a diagnosable stack instead of a bare
+          # 0xC0000005. The harness only writes when this variable is set, so
+          # other jobs are unaffected.
+          $env:CRPC_TEST_MINIDUMP_DIR = Join-Path $env:RUNNER_TEMP 'crpc-dumps'
+          ./scripts/test.ps1 -Config ${{ matrix.config }} -Arch ${{ matrix.arch }}
+
+      - name: Crash dumps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dumps-windows-${{ matrix.arch }}-${{ matrix.config }}
+          path: ${{ runner.temp }}/crpc-dumps
+          if-no-files-found: ignore
 
       # x86 Debug only: build the controlled source snapshot and its provenance
       # chain, then require the fail-closed gate to accept it and launch the
