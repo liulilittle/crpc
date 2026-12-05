@@ -100,3 +100,42 @@ if (-not $p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; <判失败> }
 ## 参考实现
 
 可复用包装见 `tests/support/seh_guard.hpp`（提供 `crpc::test::run_guarded(fn)`）。
+
+---
+
+# 禁止重启 Windows 宿主机（硬性约束）
+
+## 规则
+
+**禁止重启或关闭运行本仓库的 Windows 宿主机。** 用户已明确指令，主代理与所有子代理
+（`task` / `manage_subagent` 派生的会话）均受此约束。
+
+禁止的命令与 API（不限于此列表）：
+
+- Windows：`shutdown /r`、`shutdown /s`、`shutdown /l`、`Restart-Computer`、
+  `Stop-Computer`、`rundll32 user.exe,ExitWindowsExec`、`ExitWindowsEx`、
+  `InitiateSystemShutdown`、`InitiateSystemShutdownEx`
+- Linux/WSL：`reboot`、`shutdown -r`、`shutdown -h`、`systemctl reboot`、
+  `systemctl poweroff`、`/sbin/reboot`、`/sbin/shutdown`
+- `wsl --shutdown`：会终止 WSL 子系统。未获用户许可时不得用于「清理环境」或规避本约束。
+
+## 禁止间接途径
+
+不得以「清理环境」「释放句柄或锁」「让改动生效」「修复 WSL 异常」「驱动/更新安装」
+为由建议或触发重启；不得把重启包装成「顺手重启一下」。
+
+## 必须重启时怎么办
+
+遇到确实必须重启才能继续的情形（例如安装需要重启的驱动或系统更新、内核模块变更、
+系统级 PATH 变更未生效），必须停止推进、按 G1 出具阻塞报告并向用户询问，
+由用户决定。AI 不得自行重启，也不得在未获针对该动作的明确授权前执行。
+
+## 为什么
+
+宿主机的重启会中断其他会话与用户正在进行的工作，且本仓库的自动化流程不依赖重启即可
+完成构建、测试与验证。这条约束的优先级最高，用户未经明确引用并废止时不得覆盖。
+
+## 扫描判据
+
+任何新增或修改的脚本、CI 配置、构建规则若包含上述命令，必须移除或改为不重启的替代方
+案。若在既有脚本中发现，必须主动上报并阻止执行。
