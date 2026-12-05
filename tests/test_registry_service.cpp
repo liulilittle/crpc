@@ -53,55 +53,19 @@ crpc::u64 fnv1a(const std::string& value) {
     return hash;
 }
 
-// The port candidate sequence: deterministic per process so two cases do not
-// deliberately choose the same port.
-crpc::u16 next_port() {
-    static std::atomic<unsigned> counter{0};
+// A state directory that is unique to this process. The cases in this file
+// reuse a small set of directory names, and each one wipes its directory on
+// entry; two copies of this test binary running at the same time (a developer's
+// `ctest -j`, or two CI shards) therefore deleted each other's state and failed
+// with spurious `not_live` results.
+fs::path unique_state_dir(const char* name) {
 #if defined(_WIN32)
-    static const unsigned base = 26000u + (::GetCurrentProcessId() % 20000u);
+    const unsigned pid = static_cast<unsigned>(::GetCurrentProcessId());
 #else
-    static const unsigned base = 26000u + (static_cast<unsigned>(::getpid()) % 20000u);
+    const unsigned pid = static_cast<unsigned>(::getpid());
 #endif
-    const unsigned value = base + counter.fetch_add(13, std::memory_order_relaxed);
-    return static_cast<crpc::u16>(value % 60000u + 1024u);
-}
-
-// Probes whether a TCP port is free by asking the kernel to bind it. This is
-// the only way a fixed-port case can avoid a race: two listeners in the same
-// process (or two processes) that picked the same candidate would otherwise
-// make `server->start()` fail intermittently, which is what the registry
-// restart cases hit on Linux.
-[[nodiscard]] bool port_is_free(crpc::u16 port) {
-#if defined(_WIN32)
-    (void)port;
-    return true;
-#else
-    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        return false;
-    }
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    const bool free = ::bind(fd, reinterpret_cast<sockaddr*>(&addr),
-                             sizeof(addr)) == 0;
-    (void)::close(fd);
-    return free;
-#endif
-}
-
-// The next candidate port that is actually free. Only probes when the platform
-// can do so; on Windows the candidate is returned unchanged, preserving the
-// original behaviour there.
-crpc::u16 next_free_port() {
-    for (int attempt = 0; attempt < 64; ++attempt) {
-        const crpc::u16 candidate = next_port();
-        if (port_is_free(candidate)) {
-            return candidate;
-        }
-    }
-    return next_port();
+    return fs::temporary_directory().value() /
+           (std::string(name) + "_p" + std::to_string(pid));
 }
 
 // A running service plus its client, so a case can start/stop as one unit.
@@ -141,7 +105,12 @@ struct node {
 
         cl::registry_service_config config;
         config.state_dir = state_dir;
-        config.listen = crpc::endpoint::tcp("127.0.0.1", next_free_port());
+        // Port 0 lets the kernel pick a free port. The previous fixed-range
+        // allocator was a TOCTOU race: two concurrent copies of this binary
+        // both probed the same candidate as free and only one could bind it.
+        // The backend reports the real port through `local_endpoint()`, so
+        // nothing downstream depends on knowing it in advance.
+        config.listen = crpc::endpoint::tcp("127.0.0.1", 0);
         config.backend = backend.get();
         cl::acl_rule rule;
         rule.token_hash = fnv1a(tok);
@@ -202,7 +171,7 @@ struct node {
 // --- E1: register then query over a real client ------------------------------
 
 CRPC_TEST(service_register_then_query_over_client) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_e1";
+    const fs::path dir = unique_state_dir("crpc_g19s2_e1");
     (void)fs::remove_all(dir);
 
     node n;
@@ -245,7 +214,7 @@ CRPC_TEST(service_register_then_query_over_client) {
 // --- E8: an impersonating writer is denied, and the catalog is unchanged ------
 
 CRPC_TEST(service_impersonating_write_is_denied_and_catalog_unchanged) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_e8";
+    const fs::path dir = unique_state_dir("crpc_g19s2_e8");
     (void)fs::remove_all(dir);
 
     node n;
@@ -331,7 +300,7 @@ CRPC_TEST(service_impersonating_write_is_denied_and_catalog_unchanged) {
 // authority when it finally sends.
 
 CRPC_TEST(service_stale_anchor_is_rejected_with_index) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_e5";
+    const fs::path dir = unique_state_dir("crpc_g19s2_e5");
     (void)fs::remove_all(dir);
 
     node n;
@@ -421,7 +390,7 @@ CRPC_TEST(service_stale_anchor_is_rejected_with_index) {
 // --- epoch_store: crash consistency -------------------------------------------
 
 CRPC_TEST(epoch_store_persists_before_returning) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_epoch";
+    const fs::path dir = unique_state_dir("crpc_g19s2_epoch");
     (void)fs::remove_all(dir);
     CRPC_REQUIRE(fs::create_directories(dir).ok());
 
@@ -448,7 +417,7 @@ CRPC_TEST(epoch_store_persists_before_returning) {
 }
 
 CRPC_TEST(epoch_store_seed_takes_the_larger_of_persisted_and_fence) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_epoch_seed";
+    const fs::path dir = unique_state_dir("crpc_g19s2_epoch_seed");
     (void)fs::remove_all(dir);
     CRPC_REQUIRE(fs::create_directories(dir).ok());
 
@@ -474,7 +443,7 @@ CRPC_TEST(epoch_store_seed_takes_the_larger_of_persisted_and_fence) {
 // --- D3: the service issues the epoch, the client does not choose it ---------
 
 CRPC_TEST(service_issues_its_own_epoch_not_the_clients_claim) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_epoch_issue";
+    const fs::path dir = unique_state_dir("crpc_g19s2_epoch_issue");
     (void)fs::remove_all(dir);
 
     node n;
@@ -511,7 +480,7 @@ CRPC_TEST(service_issues_its_own_epoch_not_the_clients_claim) {
 // --- D6: the service-layer idempotency branch returns the cached result -------
 
 CRPC_TEST(service_idempotent_replay_returns_the_first_result) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_idem";
+    const fs::path dir = unique_state_dir("crpc_g19s2_idem");
     (void)fs::remove_all(dir);
 
     node n;
@@ -566,7 +535,7 @@ CRPC_TEST(service_idempotent_replay_returns_the_first_result) {
 // not hand out the same number.
 
 CRPC_TEST(epoch_store_persist_failure_does_not_issue_a_number) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_epoch_fail";
+    const fs::path dir = unique_state_dir("crpc_g19s2_epoch_fail");
     (void)fs::remove_all(dir);
     CRPC_REQUIRE(fs::create_directories(dir).ok());
 
@@ -612,13 +581,13 @@ CRPC_TEST(epoch_store_persist_failure_does_not_issue_a_number) {
 // replays the request that was evicted and asserts it is still recognised.
 
 CRPC_TEST(idempotency_map_evicts_oldest_without_losing_protection) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_ttl";
+    const fs::path dir = unique_state_dir("crpc_g19s2_ttl");
     (void)fs::remove_all(dir);
 
     auto backend = tcp_backend_create().value();
     cl::registry_service_config config;
     config.state_dir = dir;
-    config.listen = crpc::endpoint::tcp("127.0.0.1", next_free_port());
+    config.listen = crpc::endpoint::tcp("127.0.0.1", 0);
     config.backend = backend.get();
     config.max_idempotency_entries = 2;
     config.idempotency_ttl = std::chrono::milliseconds{300000};
@@ -715,7 +684,7 @@ CRPC_TEST(idempotency_map_evicts_oldest_without_losing_protection) {
 // not forever. Clock synchronisation is UNVERIFIED (documented in the header).
 
 CRPC_TEST(time_limited_token_outside_window_is_denied) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_window";
+    const fs::path dir = unique_state_dir("crpc_g19s2_window");
     (void)fs::remove_all(dir);
     const std::string token = "token-A";
 
@@ -768,14 +737,14 @@ CRPC_TEST(time_limited_token_outside_window_is_denied) {
 // caught here rather than in production.
 
 CRPC_TEST(service_destructor_releases_the_lease) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_dtor";
+    const fs::path dir = unique_state_dir("crpc_g19s2_dtor");
     (void)fs::remove_all(dir);
     const std::string token = "token-A";
 
     auto backend = tcp_backend_create().value();
     cl::registry_service_config config;
     config.state_dir = dir;
-    config.listen = crpc::endpoint::tcp("127.0.0.1", next_free_port());
+    config.listen = crpc::endpoint::tcp("127.0.0.1", 0);
     config.backend = backend.get();
     config.registry.admin_token = "admin-secret";
     cl::acl_rule rule;
@@ -802,7 +771,7 @@ CRPC_TEST(service_destructor_releases_the_lease) {
     auto backend2 = tcp_backend_create().value();
     cl::registry_service_config config2;
     config2.state_dir = dir;
-    config2.listen = crpc::endpoint::tcp("127.0.0.1", next_free_port());
+    config2.listen = crpc::endpoint::tcp("127.0.0.1", 0);
     config2.backend = backend2.get();
     config2.registry.admin_token = "admin-secret";
     config2.acl.push_back(rule);
@@ -826,14 +795,14 @@ CRPC_TEST(service_destructor_releases_the_lease) {
 // --- M4: the single-instance lease -------------------------------------------
 
 CRPC_TEST(single_instance_lease_refuses_a_second_service_and_is_recoverable) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_lease";
+    const fs::path dir = unique_state_dir("crpc_g19s2_lease");
     (void)fs::remove_all(dir);
     const std::string token = "token-A";
 
     auto backend_one = tcp_backend_create().value();
     cl::registry_service_config config_one;
     config_one.state_dir = dir;
-    config_one.listen = crpc::endpoint::tcp("127.0.0.1", next_free_port());
+    config_one.listen = crpc::endpoint::tcp("127.0.0.1", 0);
     config_one.backend = backend_one.get();
     cl::acl_rule rule;
     rule.token_hash = fnv1a(token);
@@ -858,7 +827,7 @@ CRPC_TEST(single_instance_lease_refuses_a_second_service_and_is_recoverable) {
     auto backend_two = tcp_backend_create().value();
     cl::registry_service_config config_two;
     config_two.state_dir = dir;
-    config_two.listen = crpc::endpoint::tcp("127.0.0.1", next_free_port());
+    config_two.listen = crpc::endpoint::tcp("127.0.0.1", 0);
     config_two.backend = backend_two.get();
     config_two.acl.push_back(rule);
     auto second = std::make_unique<cl::registry_service>(std::move(config_two));
@@ -879,7 +848,7 @@ CRPC_TEST(single_instance_lease_refuses_a_second_service_and_is_recoverable) {
     auto backend_three = tcp_backend_create().value();
     cl::registry_service_config config_three;
     config_three.state_dir = dir;
-    config_three.listen = crpc::endpoint::tcp("127.0.0.1", next_free_port());
+    config_three.listen = crpc::endpoint::tcp("127.0.0.1", 0);
     config_three.backend = backend_three.get();
     config_three.acl.push_back(rule);
     auto third = std::make_unique<cl::registry_service>(std::move(config_three));
@@ -907,7 +876,7 @@ CRPC_TEST(single_instance_lease_refuses_a_second_service_and_is_recoverable) {
 // prefix.
 
 CRPC_TEST(takeover_repair_truncates_a_torn_log_tail) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_torn";
+    const fs::path dir = unique_state_dir("crpc_g19s2_torn");
     (void)fs::remove_all(dir);
     const std::string token = "token-A";
 
@@ -918,7 +887,12 @@ CRPC_TEST(takeover_repair_truncates_a_torn_log_tail) {
         // A first service writes two records and is then abandoned.
         cl::registry_service_config config;
         config.state_dir = dir;
-        config.listen = crpc::endpoint::tcp("127.0.0.1", next_free_port());
+        // Port 0 lets the kernel pick a free port. The previous fixed-range
+        // allocator was a TOCTOU race: two concurrent copies of this binary
+        // both probed the same candidate as free and only one could bind it.
+        // The backend reports the real port through `local_endpoint()`, so
+        // nothing downstream depends on knowing it in advance.
+        config.listen = crpc::endpoint::tcp("127.0.0.1", 0);
         config.backend = backend.get();
         cl::acl_rule rule;
         rule.token_hash = fnv1a(token);
@@ -993,7 +967,12 @@ CRPC_TEST(takeover_repair_truncates_a_torn_log_tail) {
     {
         cl::registry_service_config config;
         config.state_dir = dir;
-        config.listen = crpc::endpoint::tcp("127.0.0.1", next_free_port());
+        // Port 0 lets the kernel pick a free port. The previous fixed-range
+        // allocator was a TOCTOU race: two concurrent copies of this binary
+        // both probed the same candidate as free and only one could bind it.
+        // The backend reports the real port through `local_endpoint()`, so
+        // nothing downstream depends on knowing it in advance.
+        config.listen = crpc::endpoint::tcp("127.0.0.1", 0);
         config.backend = backend.get();
         cl::acl_rule rule;
         rule.token_hash = fnv1a(token);
@@ -1060,7 +1039,7 @@ CRPC_TEST(takeover_repair_truncates_a_torn_log_tail) {
 // overtaking a newer write. A `>` comparison would reject it as stale.
 
 CRPC_TEST(service_equal_index_anchor_is_accepted) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_equal";
+    const fs::path dir = unique_state_dir("crpc_g19s2_equal");
     (void)fs::remove_all(dir);
 
     node n;
@@ -1119,7 +1098,7 @@ CRPC_TEST(service_equal_index_anchor_is_accepted) {
 // set_state against a service that had already moved past N.
 
 CRPC_TEST(service_deregister_rejects_a_stale_anchor) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_dereg_stale";
+    const fs::path dir = unique_state_dir("crpc_g19s2_dereg_stale");
     (void)fs::remove_all(dir);
 
     node n;
@@ -1170,7 +1149,7 @@ CRPC_TEST(service_deregister_rejects_a_stale_anchor) {
 }
 
 CRPC_TEST(service_set_state_rejects_a_stale_anchor) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_state_stale";
+    const fs::path dir = unique_state_dir("crpc_g19s2_state_stale");
     (void)fs::remove_all(dir);
 
     node n;
@@ -1225,7 +1204,7 @@ CRPC_TEST(service_set_state_rejects_a_stale_anchor) {
 // the anchor it holds must also be there, or the check is vacuous.
 
 CRPC_TEST(service_anchor_survives_a_restart) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_anchor_restart";
+    const fs::path dir = unique_state_dir("crpc_g19s2_anchor_restart");
     (void)fs::remove_all(dir);
 
     cl::service_instance instance;
@@ -1326,7 +1305,7 @@ CRPC_TEST(service_anchor_survives_a_restart) {
 // value, which is the authority's own term number (VERDICT section 4.2).
 
 CRPC_TEST(service_reports_its_own_authority_epoch) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_epoch_report";
+    const fs::path dir = unique_state_dir("crpc_g19s2_epoch_report");
     (void)fs::remove_all(dir);
 
     node n;
@@ -1369,7 +1348,7 @@ CRPC_TEST(service_reports_its_own_authority_epoch) {
 // service sees a stale EPOCH (not just a stale index).
 
 CRPC_TEST(service_rejects_a_stale_authority_epoch) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_epoch_stale";
+    const fs::path dir = unique_state_dir("crpc_g19s2_epoch_stale");
     (void)fs::remove_all(dir);
 
     node n;
@@ -1462,7 +1441,7 @@ CRPC_TEST(service_rejects_a_stale_authority_epoch) {
 // behind the authority is still accepted, which defeats the whole check.
 
 CRPC_TEST(service_deregister_advances_the_anchor_water_mark) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_dereg_wm";
+    const fs::path dir = unique_state_dir("crpc_g19s2_dereg_wm");
     (void)fs::remove_all(dir);
 
     node n;
@@ -1524,7 +1503,7 @@ CRPC_TEST(service_deregister_advances_the_anchor_water_mark) {
 }
 
 CRPC_TEST(service_set_state_advances_the_anchor_water_mark) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_state_wm";
+    const fs::path dir = unique_state_dir("crpc_g19s2_state_wm");
     (void)fs::remove_all(dir);
 
     node n;
@@ -1590,7 +1569,7 @@ CRPC_TEST(service_set_state_advances_the_anchor_water_mark) {
 // handed back for a write whose anchor is behind the authority -- a bypass.
 
 CRPC_TEST(an_idempotent_replay_with_a_stale_anchor_is_still_rejected) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_idem_stale";
+    const fs::path dir = unique_state_dir("crpc_g19s2_idem_stale");
     (void)fs::remove_all(dir);
 
     node n;
@@ -1648,7 +1627,7 @@ CRPC_TEST(an_idempotent_replay_with_a_stale_anchor_is_still_rejected) {
 // suite green.
 
 CRPC_TEST(a_token_without_an_issue_time_is_denied) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_no_issue_time";
+    const fs::path dir = unique_state_dir("crpc_g19s2_no_issue_time");
     (void)fs::remove_all(dir);
 
     node n;
@@ -1695,7 +1674,7 @@ CRPC_TEST(a_token_without_an_issue_time_is_denied) {
 // anchor a pre-restart client would have been holding.
 
 CRPC_TEST(service_rejects_a_stale_authority_epoch_after_restart) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_epoch_restart";
+    const fs::path dir = unique_state_dir("crpc_g19s2_epoch_restart");
     (void)fs::remove_all(dir);
 
     cl::service_instance instance;
@@ -1769,7 +1748,7 @@ CRPC_TEST(service_rejects_a_stale_authority_epoch_after_restart) {
 // with `set_stale_retries(0)` could never write.
 
 CRPC_TEST(a_fresh_client_can_write_a_key_that_already_has_a_water_mark) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_fresh_client";
+    const fs::path dir = unique_state_dir("crpc_g19s2_fresh_client");
     (void)fs::remove_all(dir);
 
     node n;
@@ -1845,7 +1824,7 @@ std::vector<std::byte> anchor_file_bytes(const std::string& key,
 // use CRPC_REQUIRE: that macro returns from the ENCLOSING function, so a helper
 // that uses it must return void.
 bool make_anchor_dir(const char* name, fs::path& out) {
-    const fs::path dir = fs::temporary_directory().value() / name;
+    const fs::path dir = unique_state_dir(name);
     (void)fs::remove_all(dir);
     if (!fs::create_directories(dir).ok()) {
         return false;
@@ -2022,7 +2001,7 @@ CRPC_TEST(a_corrupt_anchor_file_refuses_to_start) {
 
     cl::registry_service_config config;
     config.state_dir = dir;
-    config.listen = crpc::endpoint::tcp("127.0.0.1", next_free_port());
+    config.listen = crpc::endpoint::tcp("127.0.0.1", 0);
     auto backend = tcp_backend_create().value();
     config.backend = backend.get();
     cl::acl_rule rule;
@@ -2058,7 +2037,7 @@ CRPC_TEST(a_corrupt_anchor_file_refuses_to_start) {
 // not_found, ..., reason_not_live)`).
 
 CRPC_TEST(not_live_maps_to_not_found_code) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_not_live";
+    const fs::path dir = unique_state_dir("crpc_g19s2_not_live");
     (void)fs::remove_all(dir);
 
     node n;
@@ -2130,7 +2109,7 @@ CRPC_TEST(not_live_maps_to_not_found_code) {
 
 CRPC_TEST(a_set_state_for_an_unknown_instance_maps_to_not_found) {
     const fs::path dir =
-        fs::temporary_directory().value() / "crpc_g19s2_not_live_unknown_state";
+        unique_state_dir("crpc_g19s2_not_live_unknown_state");
     (void)fs::remove_all(dir);
 
     node n;
@@ -2167,7 +2146,7 @@ CRPC_TEST(a_set_state_for_an_unknown_instance_maps_to_not_found) {
 
 CRPC_TEST(a_deregister_for_an_unknown_instance_maps_to_not_found) {
     const fs::path dir =
-        fs::temporary_directory().value() / "crpc_g19s2_not_live_unknown_dereg";
+        unique_state_dir("crpc_g19s2_not_live_unknown_dereg");
     (void)fs::remove_all(dir);
 
     node n;
@@ -2216,7 +2195,7 @@ CRPC_TEST(next_fence_uses_fence_authority) {
     counting.context = &calls;
 
     const fs::path dir =
-        fs::temporary_directory().value() / "crpc_g19s2_next_fence_authority";
+        unique_state_dir("crpc_g19s2_next_fence_authority");
     (void)fs::remove_all(dir);
 
     // Build the service directly (not via node::start()) so the counting
@@ -2230,7 +2209,7 @@ CRPC_TEST(next_fence_uses_fence_authority) {
 
     cl::registry_service_config config;
     config.state_dir = n.state_dir;
-    config.listen = crpc::endpoint::tcp("127.0.0.1", next_free_port());
+    config.listen = crpc::endpoint::tcp("127.0.0.1", 0);
     config.backend = n.backend.get();
     cl::acl_rule rule;
     rule.token_hash = fnv1a("token-A");
@@ -2278,12 +2257,12 @@ CRPC_TEST(next_fence_uses_fence_authority) {
 
 CRPC_TEST(prepare_then_start_twice_is_ok) {
     const fs::path dir =
-        fs::temporary_directory().value() / "crpc_g19s2_prepare_start_idempotent";
+        unique_state_dir("crpc_g19s2_prepare_start_idempotent");
     (void)fs::remove_all(dir);
 
     cl::registry_service_config config;
     config.state_dir = dir.str();
-    config.listen = crpc::endpoint::tcp("127.0.0.1", next_free_port());
+    config.listen = crpc::endpoint::tcp("127.0.0.1", 0);
     cl::acl_rule rule;
     rule.token_hash = fnv1a("token-A");
     rule.principal_id = "node-A";
@@ -2547,7 +2526,7 @@ CRPC_TEST(client_anchor_decodes_real_epoch_and_index_tags) {
 // are concurrently issuing writes, and a subsequent start()/stop() cycle on the
 // same server object does not crash or race.
 CRPC_TEST(server_stop_does_not_destroy_listeners_before_drain) {
-    const fs::path dir = fs::temporary_directory().value() / "crpc_g19s2_stop_listener_lifetime";
+    const fs::path dir = unique_state_dir("crpc_g19s2_stop_listener_lifetime");
     (void)fs::remove_all(dir);
     const std::string token = "token-A";
 
