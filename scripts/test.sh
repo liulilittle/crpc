@@ -81,9 +81,12 @@ CTEST="$(command -v ctest || true)"
 [[ -z "$CTEST" ]] && { log ERROR "ctest not found"; exit 2; }
 
 # `--no-tests=<action>` only exists in ctest >= 3.26, but CMakeLists.txt (and the
-# documented requirement) still accepts 3.16. Probe instead of raising the floor:
-# on an older ctest the flag would make the script itself fail to start, while
-# silently dropping it would turn "the filter matched nothing" into a pass.
+# documented requirement) still accepts 3.16. Probe instead of raising the floor.
+# On an older ctest the flag is refused by ctest itself; below we refuse even
+# earlier, because the guarantee this gate exists for ("a run that selected
+# nothing is a failure") cannot be expressed on that ctest. Dropping the flag
+# silently would let a build root with zero tests (or a filter matching
+# nothing) exit 0 and look green -- the exact false green to avoid.
 CTEST_VERSION_TEXT="$("$CTEST" --version 2>/dev/null || true)"
 CTEST_MAJOR=0
 CTEST_MINOR=0
@@ -95,11 +98,8 @@ CTEST_NO_TESTS=0
 if (( CTEST_MAJOR > 3 || (CTEST_MAJOR == 3 && CTEST_MINOR >= 26) )); then
   CTEST_NO_TESTS=1
 else
-  # ctest < 3.26 has no --no-tests=<action>, so a 0-test run exits 0 and the
-  # gate below cannot see it. Detect "no tests" by ctest -N listing instead, so
-  # an old ctest still fails closed. Without this, an empty build root or a
-  # filter that matches nothing would look green.
-  log WARN "ctest $CTEST_MAJOR.$CTEST_MINOR < 3.26: --no-tests=error is unavailable; detecting a 0-test run via ctest -N instead"
+  log ERROR "ctest $CTEST_MAJOR.$CTEST_MINOR has no --no-tests=<action>; a build with zero tests would exit 0 and pass the gate without running anything, which is the blind spot this gate exists to close. Refusing to run rather than silently drop the guarantee."
+  exit 2
 fi
 
 BUILD_SH="$SCRIPT_DIR/build.sh"
@@ -156,17 +156,15 @@ for san in "${SAN_LIST[@]}"; do
       CTEST_ARGS=(--test-dir "$BUILD_DIR" --output-on-failure)
       [[ $CTEST_NO_TESTS -eq 1 ]] && CTEST_ARGS+=(--no-tests=error)
       [[ -n "$FILTER" ]] && CTEST_ARGS+=(-R "$FILTER")
-      # Pre-flight: a build with zero tests must fail closed on every ctest
-      # version. On <3.26 there is no --no-tests=error, so ask ctest -N how
-      # many tests it would register and fail if the count is zero. A parse
-      # that finds the tests does not change the normal path.
+      # ctest < 3.26 has no --no-tests=<action>, so a build with zero tests would
+      # exit 0 and pass the gate without running anything. test.sh exits 2 before
+      # building in that case; this is the belt-and-braces if the guard above is
+      # ever bypassed. A filtered run on 3.26+ is still enforced by
+      # --no-tests=error (the filter changes which tests run, not whether any do).
       if [[ $CTEST_NO_TESTS -eq 0 ]]; then
-        _nt="$("$CTEST" --test-dir "$BUILD_DIR" -N 2>/dev/null | grep -c 'Test #' || true)"
-        if [[ "${_nt:-0}" -eq 0 ]]; then
-          log ERROR "ctest reports 0 tests for $ARCH/$cfg/$san run $r (ctest < 3.26 has no --no-tests=error)"
-          FAILURES=$((FAILURES + 1))
-          continue
-        fi
+        log ERROR "refusing to run: ctest < 3.26 has no --no-tests=<action>, so a zero-test run would exit 0 and look green (the exact false green this gate exists to close)"
+        FAILURES=$((FAILURES + 1))
+        continue
       fi
       # A test may deliberately request an impossible allocation to prove the
       # failure is reported as an error instead of crashing

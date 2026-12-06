@@ -96,6 +96,21 @@ function Find-CTest {
     return $null
 }
 
+function Get-CTestVersion {
+    # `--no-tests=<action>` only exists in ctest >= 3.26. Below that the flag
+    # is refused, and dropping it silently would turn "the filter matched
+    # nothing" into exit 0 (the exact false green this gate exists to close).
+    # Returns $null when the version cannot be parsed.
+    $ctest = Find-CTest
+    if (-not $ctest) { return $null }
+    $out = & $ctest --version 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $out) { return $null }
+    if ($out -match 'ctest version\s+(\d+)\.(\d+)') {
+        return [int]$Matches[1] * 1000 + [int]$Matches[2]
+    }
+    return $null
+}
+
 function Find-VcVars {
     param([string]$TargetArch)
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -218,6 +233,18 @@ foreach ($san in $sanList) {
         # with "cannot find module '.opencode'" even though the file is there
         # and `ctest --test-dir` (which accepts relative paths) passes.
         $buildDir = (Resolve-Path -LiteralPath $buildDir).Path
+
+        # Refuse to run on ctest < 3.26, which cannot express
+        # --no-tests=<action>. Dropping the flag silently would let a 0-test run
+        # exit 0 (the exact false green this gate exists to close); failing on a
+        # legitimately-built tree because of a version floor is the honest
+        # failure, and test.sh takes the same exit 2 so both scripts agree.
+        $ctestVersion = Get-CTestVersion
+        if ($null -eq $ctestVersion -or $ctestVersion -lt 3026) {
+            Write-Log "ctest $ctestVersion has no --no-tests=<action>; a build with zero tests would exit 0 and pass the gate without running anything. Refusing to run rather than silently drop the guarantee (requires ctest >= 3.26)." 'ERROR'
+            $script:Failures++
+            continue
+        }
 
         for ($r = 1; $r -le $Repeat; ++$r) {
             Write-Log "--- ctest $Arch/$cfg/$san run $r/$Repeat ---"
