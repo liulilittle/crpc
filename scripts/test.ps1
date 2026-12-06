@@ -105,7 +105,11 @@ function Get-CTestVersion {
     if (-not $ctest) { return $null }
     $out = & $ctest --version 2>$null
     if ($LASTEXITCODE -ne 0 -or -not $out) { return $null }
-    if ($out -match 'ctest version\s+(\d+)\.(\d+)') {
+    # ctest --version prints a banner after the version line, so $out is an
+    # array; -match on an array can leave $Matches empty even when the if()
+    # is truthy. Flatten to one string first.
+    $flat = (@($out) -join "`n")
+    if ($flat -match 'ctest version\s+(\d+)\.(\d+)') {
         return [int]$Matches[1] * 1000 + [int]$Matches[2]
     }
     return $null
@@ -241,11 +245,9 @@ foreach ($san in $sanList) {
         # failure, and test.sh takes the same exit 2 so both scripts agree.
         $ctestVersion = Get-CTestVersion
         if ($null -eq $ctestVersion -or $ctestVersion -lt 3026) {
-            $verText = if ($null -eq $ctestVersion) { 'unknown' } else {
-                $m = [int][math]::Floor($ctestVersion / 1000)
-                $mi = $ctestVersion % 1000
-                "$m.$mi"
-            }
+            $verText = 'unknown'
+            $rawVer = @(& (Find-CTest) --version 2>$null) -join "`n"
+            if ($rawVer -match 'ctest version\s+(\d+)\.(\d+)') { $verText = $Matches[1] + '.' + $Matches[2] }
             Write-Log "ctest $verText has no --no-tests=<action>; a build with zero tests would exit 0 and pass the gate without running anything. Refusing to run rather than silently drop the guarantee (requires ctest >= 3.26)." 'ERROR'
             $script:Failures++
             continue
