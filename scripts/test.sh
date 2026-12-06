@@ -95,7 +95,11 @@ CTEST_NO_TESTS=0
 if (( CTEST_MAJOR > 3 || (CTEST_MAJOR == 3 && CTEST_MINOR >= 26) )); then
   CTEST_NO_TESTS=1
 else
-  log WARN "ctest $CTEST_MAJOR.$CTEST_MINOR < 3.26: --no-tests=error is unavailable, so a run that matches zero tests will not fail on this machine"
+  # ctest < 3.26 has no --no-tests=<action>, so a 0-test run exits 0 and the
+  # gate below cannot see it. Detect "no tests" by ctest -N listing instead, so
+  # an old ctest still fails closed. Without this, an empty build root or a
+  # filter that matches nothing would look green.
+  log WARN "ctest $CTEST_MAJOR.$CTEST_MINOR < 3.26: --no-tests=error is unavailable; detecting a 0-test run via ctest -N instead"
 fi
 
 BUILD_SH="$SCRIPT_DIR/build.sh"
@@ -152,6 +156,18 @@ for san in "${SAN_LIST[@]}"; do
       CTEST_ARGS=(--test-dir "$BUILD_DIR" --output-on-failure)
       [[ $CTEST_NO_TESTS -eq 1 ]] && CTEST_ARGS+=(--no-tests=error)
       [[ -n "$FILTER" ]] && CTEST_ARGS+=(-R "$FILTER")
+      # Pre-flight: a build with zero tests must fail closed on every ctest
+      # version. On <3.26 there is no --no-tests=error, so ask ctest -N how
+      # many tests it would register and fail if the count is zero. A parse
+      # that finds the tests does not change the normal path.
+      if [[ $CTEST_NO_TESTS -eq 0 ]]; then
+        _nt="$("$CTEST" --test-dir "$BUILD_DIR" -N 2>/dev/null | grep -c 'Test #' || true)"
+        if [[ "${_nt:-0}" -eq 0 ]]; then
+          log ERROR "ctest reports 0 tests for $ARCH/$cfg/$san run $r (ctest < 3.26 has no --no-tests=error)"
+          FAILURES=$((FAILURES + 1))
+          continue
+        fi
+      fi
       # A test may deliberately request an impossible allocation to prove the
       # failure is reported as an error instead of crashing
       # (fs_buffer_reserve_failure_is_an_error asks for SIZE_MAX/2). ASan
