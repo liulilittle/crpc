@@ -241,7 +241,8 @@ foreach ($san in $sanList) {
         # failure, and test.sh takes the same exit 2 so both scripts agree.
         $ctestVersion = Get-CTestVersion
         if ($null -eq $ctestVersion -or $ctestVersion -lt 3026) {
-            Write-Log "ctest $ctestVersion has no --no-tests=<action>; a build with zero tests would exit 0 and pass the gate without running anything. Refusing to run rather than silently drop the guarantee (requires ctest >= 3.26)." 'ERROR'
+            $verText = if ($null -eq $ctestVersion) { 'unknown' } else { "$($ctestVersion / 1000).$($ctestVersion % 1000)" }
+            Write-Log "ctest $verText has no --no-tests=<action>; a build with zero tests would exit 0 and pass the gate without running anything. Refusing to run rather than silently drop the guarantee (requires ctest >= 3.26)." 'ERROR'
             $script:Failures++
             continue
         }
