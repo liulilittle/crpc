@@ -318,7 +318,13 @@ void client::close_transport() noexcept {
     connection* closing = nullptr;
     {
         std::lock_guard<std::recursive_mutex> lk(write_mutex_);
-        if (!conn_ || !conn_->is_open()) {
+        // Do NOT skip the close when the transport already reports closed. On
+        // IOCP a pump-thread first close (peer EOF) moves the phase out of
+        // `open` without waiting for the borrowed send completion; a second
+        // close() must still reach initiate_close and wait, or ~client frees
+        // `completion_` while the backend still holds it. connection::close()
+        // is idempotent on every backend.
+        if (!conn_) {
             return;
         }
         closing = conn_.get();

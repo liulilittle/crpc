@@ -481,50 +481,63 @@ struct iocp_backend::impl {
 
 namespace {
 
+// Depth of the user-callback loop of `handle_send_complete` on this thread. A
+// `close()` issued from inside such a callback must not wait for
+// `send_delivery_done`, because only this very stack frame can set it.
+thread_local int g_send_completion_depth = 0;
+
 // --- Connection operations ---------------------------------------------------
 
 void initiate_close(conn_state* st) noexcept {
     std::vector<io::completion*> canceled;
     bool need_finalize = false;
     bool send_delivery_pending = false;
+    bool first_close = false;
     {
         std::lock_guard<std::mutex> lk(st->m);
-        if (st->phase != conn_phase::open) {
-            return;
-        }
-        st->phase = conn_phase::closing;
-        // `send_inflight` is cleared by `handle_send_complete` at the top of the
-        // completion, *before* it runs the user callback, so `send_inflight ==
-        // false` does not mean the borrowed completion is no longer in use.
-        // `send_delivery_done` is the flag that becomes true only after that
-        // callback has returned; it is the one that must gate the wait.
+        // The delivery flag must be read BEFORE the phase gate. A second close
+        // (control thread, after a pump-thread first close) must still wait for
+        // the borrowed completion; the old early return skipped the wait
+        // entirely (D40: registry_service heap-use-after-free).
         send_delivery_pending = !st->send_delivery_done;
-        if (st->send_inflight) {
-            // Keep the chunk whose WSASend is outstanding; complete the rest.
-            while (st->sendq.size() > 1) {
-                send_chunk chunk = st->sendq[1];
-                st->queued_bytes -= chunk.size;
-                st->sendq.erase(st->sendq.begin() + 1);
-                canceled.push_back(chunk.c);
+        if (st->phase == conn_phase::open) {
+            first_close = true;
+            st->phase = conn_phase::closing;
+            // `send_inflight` is cleared by `handle_send_complete` at the top of
+            // the completion, *before* it runs the user callback, so
+            // `send_inflight == false` does not mean the borrowed completion is
+            // no longer in use. `send_delivery_done` is the flag that becomes
+            // true only after that callback has returned; it is the one that
+            // must gate the wait.
+            if (st->send_inflight) {
+                // Keep the chunk whose WSASend is outstanding; complete the rest.
+                while (st->sendq.size() > 1) {
+                    send_chunk chunk = st->sendq[1];
+                    st->queued_bytes -= chunk.size;
+                    st->sendq.erase(st->sendq.begin() + 1);
+                    canceled.push_back(chunk.c);
+                }
+            } else {
+                while (!st->sendq.empty()) {
+                    send_chunk chunk = st->sendq.front();
+                    st->queued_bytes -= chunk.size;
+                    st->sendq.pop_front();
+                    canceled.push_back(chunk.c);
+                }
             }
-        } else {
-            while (!st->sendq.empty()) {
-                send_chunk chunk = st->sendq.front();
-                st->queued_bytes -= chunk.size;
-                st->sendq.pop_front();
-                canceled.push_back(chunk.c);
-            }
+            need_finalize = !st->recv_inflight && !st->send_inflight;
         }
-        need_finalize = !st->recv_inflight && !st->send_inflight;
     }
 
-    if (st->sock != INVALID_SOCKET) {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(st->sock), nullptr);
-    }
-    for (io::completion* c : canceled) {
-        if (c != nullptr) {
-            c->complete(
-                io::io_result{std::make_error_code(std::errc::operation_canceled), 0});
+    if (first_close) {
+        if (st->sock != INVALID_SOCKET) {
+            ::CancelIoEx(reinterpret_cast<HANDLE>(st->sock), nullptr);
+        }
+        for (io::completion* c : canceled) {
+            if (c != nullptr) {
+                c->complete(io::io_result{
+                    std::make_error_code(std::errc::operation_canceled), 0});
+            }
         }
     }
 
@@ -538,10 +551,13 @@ void initiate_close(conn_state* st) noexcept {
     // callback must be waited for too, otherwise the caller frees the
     // completion while the pump is still touching it.
     //
-    // The wait is skipped on the pump thread itself, where a completion callback
-    // may legitimately close the connection; it is bounded only while the backend
-    // is shutting down, because the pump may have exited without delivering.
-    if (send_delivery_pending && st->backend != nullptr) {
+    // The wait is skipped when this thread is itself inside a send-completion
+    // user callback (`g_send_completion_depth`), because then only this very
+    // stack can set the flag (self-wait deadlock), and on the pump thread for
+    // the same reason. It is bounded only while the backend is shutting down,
+    // because the pump may have exited without delivering.
+    if (send_delivery_pending && st->backend != nullptr &&
+        g_send_completion_depth == 0) {
         const DWORD self = ::GetCurrentThreadId();
         if (self != st->backend->pump_tid.load(std::memory_order_acquire)) {
             std::unique_lock<std::mutex> lk(st->m);
@@ -947,11 +963,13 @@ void handle_send_complete(overlapped_op* op, std::size_t bytes,
         }
     }
 
+    ++g_send_completion_depth;
     for (auto& outcome : outcomes) {
         if (outcome.first != nullptr) {
             outcome.first->complete(outcome.second);
         }
     }
+    --g_send_completion_depth;
     if (post_next) {
         post_send(st);
     }
