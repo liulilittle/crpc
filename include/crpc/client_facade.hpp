@@ -712,10 +712,10 @@ private:
     std::atomic<bool> degraded_{false};
 };
 
-// Type-erased owner for one call. The client keeps a strong reference to it
-// while the attempt is registered, so close() can finalize an attempt without
-// racing the handle that is dropping the same state on another thread (a raw
-// pointer snapshot used to leave close() writing into a freed core).
+// Type-erased owner for one call. The client holds a strong reference while the
+// attempt is registered, so close() finalizes the attempt through this owner
+// rather than through a raw pointer into the call state that another thread may
+// be releasing.
 struct call_state_base {
     virtual ~call_state_base() = default;
     [[nodiscard]] virtual call_core& core_ref() noexcept = 0;
@@ -1171,8 +1171,8 @@ public:
                 // An invalid handle is a programming error (`invalid_argument`),
                 // deliberately distinct from a wait that failed because the
                 // caller is on a shard thread outside a coroutine, which is
-                // reported as `failed_precondition` below. Both used to answer
-                // `failed_precondition`.
+                // reported as `failed_precondition` below. The two codes are
+                // distinct: invalid_argument cannot be produced by that wait.
                 return rpc::rpc_result<Resp>(
                     rpc_error(rpc_code::invalid_argument, "invalid call handle"));
             }

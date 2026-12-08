@@ -991,22 +991,24 @@ meta 键：`crpc.raw_code`（未来未知码）、`trace_id`、`rtti_code`、`fi
 | `deadline_exceeded` | 504 | |
 | `unavailable` | 503 | |
 | `connection_refused` | 503 | |
-| `connection_reset` | 503 | |
-| `broken_pipe` | 503 | |
-| `eof` | 503 | |
+| `connection_reset` | 502 | |
+| `broken_pipe` | 502 | |
+| `eof` | 502 | |
 | `overload` | 429 | 带 `Retry-After` |
 | `not_found` | 404 | |
-| `no_such_method` | 501 | |
+| `no_such_method` | 404 | |
 | `invalid_argument` | 400 | |
-| `failed_precondition` | 412 | |
+| `failed_precondition` | 409 | |
 | `resource_exhausted` | 429 | |
-| `protocol_error` | 502 | 上游协议违规 |
+| `protocol_error` | 400 | |
 | `decode_error` | 请求 400 / 响应 500 | 按方向 |
 | `encode_error` | 500 | |
 | `not_acknowledged` | 503 | |
 | `unknown_side_effect` | 504 | 绝不宣称"未执行" |
 | `internal` | 500 | 固定标题，不泄露内部细节 |
 | `shutting_down` | 503 | |
+| `application` | 500 | 远端处理器错误 |
+| `permission_denied` | 403 | ACL 或 OS 访问拒绝 |
 
 无 `rpc_code` 的框架级状态：405（路径命中但动词不允许，带 `Allow`）、406（无可接受 codec）、413（body 过大）、415（Content-Type 或编码不支持）、431（头过大）。错误体为 RFC 7807 `application/problem+json`，含 `type`、`title`、`status`、`detail`、`instance`、`crpc_code`。
 ## 10. 序列化 <a id="s10"></a>

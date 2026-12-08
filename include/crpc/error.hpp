@@ -17,9 +17,11 @@
 
 #include <chrono>
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <system_error>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -112,25 +114,63 @@ CRPC_API const char* to_string(rpc_code code) noexcept;
 // iterated in insertion order, so a map's hash order would make two logically
 // identical errors compare unequal. The list is bounded by the codec (see the
 // frame specification); this type does not impose a limit of its own.
+// `set`/`find` use a lazily allocated hash index so a hostile error carrying
+// thousands of distinct keys cannot turn decoding into a quadratic scan. The
+// index is a pointer (not an inline member) because `rpc_error` is embedded in
+// the pooled `call_slot`, whose size is ABI-budgeted (src/abi_check.cpp).
+// Iteration still follows insertion order through `entries_`.
 class metadata_list {
 public:
     using value_type = std::pair<std::string, std::string>;
     using container_type = std::vector<value_type>;
     using const_iterator = container_type::const_iterator;
+    using index_type = std::unordered_map<std::string, std::size_t>;
 
     metadata_list() = default;
+    metadata_list(const metadata_list& other) : entries_(other.entries_) {
+        if (other.index_) {
+            index_ = std::make_unique<index_type>(*other.index_);
+        }
+    }
+    metadata_list(metadata_list&&) noexcept = default;
+    metadata_list& operator=(const metadata_list& other) {
+        if (this != &other) {
+            entries_ = other.entries_;
+            index_ = other.index_ ? std::make_unique<index_type>(*other.index_) : nullptr;
+        }
+        return *this;
+    }
+    metadata_list& operator=(metadata_list&&) noexcept = default;
 
     void set(std::string key, std::string value) {
-        for (auto& entry : entries_) {
-            if (entry.first == key) {
-                entry.second = std::move(value);
+        if (index_) {
+            const auto it = index_->find(key);
+            if (it != index_->end()) {
+                entries_[it->second].second = std::move(value);
                 return;
+            }
+        } else {
+            for (std::size_t i = 0; i < entries_.size(); ++i) {
+                if (entries_[i].first == key) {
+                    entries_[i].second = std::move(value);
+                    return;
+                }
+            }
+            if (entries_.size() > 8) {
+                build_index();
             }
         }
         entries_.emplace_back(std::move(key), std::move(value));
+        if (index_) {
+            index_->emplace(entries_.back().first, entries_.size() - 1);
+        }
     }
 
     const std::string* find(const std::string& key) const noexcept {
+        if (index_) {
+            const auto it = index_->find(key);
+            return it == index_->end() ? nullptr : &entries_[it->second].second;
+        }
         for (const auto& entry : entries_) {
             if (entry.first == key) {
                 return &entry.second;
@@ -145,7 +185,19 @@ public:
     const_iterator end() const noexcept { return entries_.end(); }
 
 private:
+    void build_index() {
+        if (index_) {
+            return;
+        }
+        index_ = std::make_unique<index_type>();
+        index_->reserve(entries_.size());
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            index_->emplace(entries_[i].first, i);
+        }
+    }
+
     container_type entries_;
+    std::unique_ptr<index_type> index_;
 };
 
 // --- Failure origin ----------------------------------------------------------

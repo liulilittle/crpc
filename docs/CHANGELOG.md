@@ -78,12 +78,14 @@
   normal path and may be rejected as a stale incarnation. Size the capacity so
   that `max_idempotency_entries` x TTL >= the client's maximum retry window.
 
-- **Known limits.** `rpc_code::permission_denied` (22) does not round-trip: the
-  response codec fails closed on codes above `application` (21), so a client
-  observes `internal` with the original code in `crpc.raw_code`. The service
-  still emits 22 per the reason table. The token window depends on client/service
-  clock synchronisation (NTP); an unsynchronised client is denied. Both are
-  documented in `docs/migration.md` §8.
+ - **Known limits.** `rpc_code::permission_denied` (22) previously did not
+   round-trip: the response codec failed closed on codes above `application`
+   (21), so a client observed `internal` with the original code in
+   `crpc.raw_code`. The codec now accepts every declared code through
+   `permission_denied`, so 22 round-trips as 22 and bridges to HTTP 403. The
+   token window depends on client/service clock synchronisation (NTP); an
+   unsynchronised client is denied. Both are documented in `docs/migration.md`
+   §8.
 
 ### MAJOR: `cluster::write_context` gains trailing `writer_epoch` and `raft_index`
 

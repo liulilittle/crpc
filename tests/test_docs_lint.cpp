@@ -44,6 +44,8 @@
 
 #include "test_framework.hpp"
 
+#include <crpc/error.hpp>
+
 namespace {
 
 namespace fs = std::filesystem;
@@ -249,6 +251,11 @@ bool ident_char(char c) {
 struct HeaderIndex {
     std::set<std::string> ids;
     std::set<std::string> quals;
+    // Every identifier declared in a header, qualified by its enclosing
+    // namespace chain. This is the exact set of public names a doc may name:
+    // `crpc::db::client` must correspond to a real `client` in `crpc::db`,
+    // not merely to a `crpc` token and a `client` token somewhere else.
+    std::set<std::string> declared_quals;
 };
 
 // Collect every identifier and every `a::b::...` spelling that appears in the
@@ -286,6 +293,195 @@ void scan_quals(const std::string& text, std::set<std::string>& out) {
     }
 }
 
+// Builds the exact set of names a header declares, with their enclosing
+// namespace chain. A brace-depth scan tracks `namespace X {` blocks; every
+// identifier seen inside a namespace is qualified by that chain. This replaces
+// the old "both tokens exist somewhere" fallback, which accepted any
+// `known_ns::known_id` combination even when that combination was never
+// declared. Over-collecting (keywords, local names) is harmless: the check only
+// asks whether a doc's qualified name is present in this namespace-aware set.
+void scan_declared_quals(const std::string& raw, std::set<std::string>& out) {
+    // Comments contain prose like "class member that" and would create bogus
+    // scopes; strip // and /* */ before the brace scan.
+    std::string text;
+    text.reserve(raw.size());
+    bool line_comment = false;
+    bool block_comment = false;
+    for (std::size_t p = 0; p < raw.size(); ++p) {
+        const char c = raw[p];
+        const char n = p + 1 < raw.size() ? raw[p + 1] : '\0';
+        if (line_comment) {
+            if (c == '\n') {
+                line_comment = false;
+                text.push_back(c);
+            }
+            continue;
+        }
+        if (block_comment) {
+            if (c == '*' && n == '/') {
+                block_comment = false;
+                ++p;
+            }
+            continue;
+        }
+        if (c == '/' && n == '/') {
+            line_comment = true;
+            ++p;
+            continue;
+        }
+        if (c == '/' && n == '*') {
+            block_comment = true;
+            ++p;
+            continue;
+        }
+        text.push_back(c);
+    }
+
+    struct Scope {
+        std::string name;
+        std::size_t close_depth;
+    };
+    std::vector<Scope> ns_stack;
+    std::size_t depth = 0;
+    const char* const skip[] = {"enum", "union",
+                                "template", "typename", "public", "private",
+                                "protected", "const", "constexpr", "inline",
+                                "virtual", "static", "return", "using", "typedef",
+                                "void", "bool", "char", "int", "long", "short",
+                                "unsigned", "signed", "auto", "if", "else", "for",
+                                "while", "switch", "case", "break", "continue",
+                                "new", "delete", "this", "nullptr", "noexcept",
+                                "operator", "friend", "explicit"};
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const char c = text[i];
+        if (c == '{') {
+            ++depth;
+            ++i;
+            continue;
+        }
+        if (c == '}') {
+            while (!ns_stack.empty() && depth == ns_stack.back().close_depth) {
+                ns_stack.pop_back();
+            }
+            if (depth > 0) {
+                --depth;
+            }
+            ++i;
+            continue;
+        }
+        if (!ident_char(c)) {
+            ++i;
+            continue;
+        }
+        const std::size_t start = i;
+        while (i < text.size() && ident_char(text[i])) {
+            ++i;
+        }
+        const std::string word = text.substr(start, i - start);
+
+        if (word == "namespace" || word == "class" || word == "struct" ||
+            word == "enum") {
+            std::size_t k = i;
+            while (k < text.size() && (text[k] == ' ' || text[k] == '\t' ||
+                                       text[k] == '\n' || text[k] == '\r')) {
+                ++k;
+            }
+            if (word == "enum") {
+                if (text.compare(k, 5, "class") == 0) {
+                    k += 5;
+                    while (k < text.size() && (text[k] == ' ' || text[k] == '\t')) {
+                        ++k;
+                    }
+                } else if (text.compare(k, 6, "struct") == 0) {
+                    k += 6;
+                    while (k < text.size() && (text[k] == ' ' || text[k] == '\t')) {
+                        ++k;
+                    }
+                }
+            }
+            // Export macros such as CRPC_API sit between the keyword and the
+            // declared name; skip them so the scope name is the class itself.
+            while (text.compare(k, 8, "CRPC_API") == 0) {
+                k += 8;
+                while (k < text.size() && (text[k] == ' ' || text[k] == '\t')) {
+                    ++k;
+                }
+            }
+            const std::size_t name_start = k;
+            while (k < text.size() && (ident_char(text[k]) || text[k] == ':')) {
+                ++k;
+            }
+            if (k > name_start) {
+                // A forward declaration (`class X;`) opens no scope. Only push
+                // when a `{` is reached before a `;`.
+                std::size_t brace = k;
+                bool opens_scope = false;
+                while (brace < text.size() && text[brace] != ';' &&
+                       text[brace] != '{' && text[brace] != '}') {
+                    ++brace;
+                }
+                opens_scope = brace < text.size() && text[brace] == '{';
+                if (opens_scope) {
+                    std::string name = text.substr(name_start, k - name_start);
+                    if (name.find("::") != std::string::npos) {
+                        name = name.substr(name.rfind("::") + 2);
+                    }
+                    // The scope name itself is a declared API name.
+                    std::string scope_qual;
+                    for (const Scope& existing : ns_stack) {
+                        scope_qual += existing.name + "::";
+                    }
+                    out.insert(scope_qual + name);
+                    if (ns_stack.empty() || ns_stack.back().name != name ||
+                        ns_stack.back().close_depth != depth + 1) {
+                        ns_stack.push_back({name, depth + 1});
+                    }
+                }
+            }
+            continue;
+        }
+
+        bool skip_word = false;
+        for (const char* kw : skip) {
+            if (word == kw) {
+                skip_word = true;
+                break;
+            }
+        }
+        // All-caps export/annotation macros (CRPC_API, CRPC_TESTING, ...) are
+        // not API names.
+        if (!skip_word && word.size() > 2) {
+            bool all_caps = true;
+            for (char ch : word) {
+                if (ch >= 'a' && ch <= 'z') {
+                    all_caps = false;
+                    break;
+                }
+            }
+            if (all_caps) {
+                skip_word = true;
+            }
+        }
+        if (skip_word) {
+            continue;
+        }
+
+        std::string qual;
+        for (const Scope& ns : ns_stack) {
+            if (!qual.empty()) {
+                qual += "::";
+            }
+            qual += ns.name;
+        }
+        if (!qual.empty()) {
+            qual += "::";
+        }
+        qual += word;
+        out.insert(qual);
+    }
+}
+
 HeaderIndex scan_headers(const fs::path& root) {
     HeaderIndex index;
     const fs::path include_dir = root / "include" / "crpc";
@@ -315,6 +511,7 @@ HeaderIndex scan_headers(const fs::path& root) {
             }
         }
         scan_quals(text, index.quals);
+        scan_declared_quals(text, index.declared_quals);
     }
     return index;
 }
@@ -542,11 +739,22 @@ CRPC_TEST(docs_lint_api_names_exist_in_public_headers) {
     const HeaderIndex index = scan_headers(root);
     CRPC_CHECK(!index.ids.empty());
     CRPC_CHECK(!index.quals.empty());
+    CRPC_CHECK(!index.declared_quals.empty());
+    // Meta-assertions: the exact-name index must contain a known type and must
+    // NOT contain an arbitrary combination of two real tokens. These kill the
+    // old "ns token && id token" fallback: a bogus combination must not be
+    // present just because both halves exist individually.
+    CRPC_CHECK(index.declared_quals.count("crpc::rpc_code") != 0);
+    CRPC_CHECK_FALSE(index.declared_quals.count("crpc::totally_fake_symbol") != 0);
 
-    const std::vector<DocFile> docs = collect_docs(root);
-    std::size_t candidates = 0;
+    const std::vector<DocFile>& docs_for_api = collect_docs(root);
+    // Names the design documents use for illustrative machinery that is not a
+    // public header symbol. design.md §8 declares these to be sketches; this is
+    // a precise whitelist, not the old "both tokens exist somewhere" fallback.
+    const std::set<std::string> doc_sketches = {"http::verb"};
     bool bad = false;
-    for (const DocFile& doc : docs) {
+    std::size_t candidates = 0;
+    for (const DocFile& doc : docs_for_api) {
         if (is_historical(doc.rel)) {
             continue;
         }
@@ -565,11 +773,26 @@ CRPC_TEST(docs_lint_api_names_exist_in_public_headers) {
                     continue;
                 }
                 ++candidates;
-                if (index.quals.count(qual) != 0) {
+                if (doc_sketches.count(qual) != 0) {
                     continue;
                 }
-                if (index.ids.count(ns) != 0 &&
-                    index.ids.count(parts.back()) != 0) {
+                if (index.quals.count(qual) != 0 ||
+                    index.declared_quals.count(qual) != 0) {
+                    continue;
+                }
+                // Docs sometimes shorten `crpc::cluster::write_context` to
+                // `cluster::write_context` (relative spelling). Accept a name
+                // that is a trailing segment sequence of a declared API name.
+                bool suffix_match = false;
+                for (const std::string& full_name : index.declared_quals) {
+                    if (full_name.size() > qual.size() &&
+                        full_name.compare(full_name.size() - qual.size(), qual.size(), qual) == 0 &&
+                        full_name[full_name.size() - qual.size() - 1] == ':') {
+                        suffix_match = true;
+                        break;
+                    }
+                }
+                if (suffix_match) {
                     continue;
                 }
                 std::printf("  unknown API name \"%s\" in %s\n", qual.c_str(),
@@ -2463,6 +2686,123 @@ CRPC_TEST(docs_lint_markdown_relative_links_resolve) {
     CRPC_CHECK(exempted > 0);
     CRPC_CHECK(occurrences > exempted);
     CRPC_CHECK_FALSE(bad);
+}
+
+// --- 9. §9.4 HTTP status mapping must match to_http_status ------------------
+//
+// design.md / design.zh-CN.md carry a table of rpc_code -> HTTP status. The
+// implementation in src/error.cpp::to_http_status is the authority; before
+// this gate the two drifted in six rows and docs_lint stayed green because
+// nothing read the table. Each row is parsed and compared to the value the
+// running library returns, so a doc edit or an implementation edit must agree.
+
+struct HttpStatusRow {
+    std::string code;
+    int status;
+};
+
+std::vector<HttpStatusRow> parse_http_status_table(const std::string& text) {
+    std::vector<HttpStatusRow> rows;
+    std::size_t pos = 0;
+    for (;;) {
+        const std::size_t header = text.find("### 9.4", pos);
+        if (header == std::string::npos) {
+            break;
+        }
+        const std::size_t end = text.find("\n## ", header);
+        const std::string section = text.substr(
+            header, end == std::string::npos ? std::string::npos : end - header);
+        std::istringstream lines(section);
+        std::string line;
+        while (std::getline(lines, line)) {
+            const std::size_t bar = line.find('|');
+            if (bar == std::string::npos) {
+                continue;
+            }
+            const std::size_t bar2 = line.find('|', bar + 1);
+            if (bar2 == std::string::npos) {
+                continue;
+            }
+            std::string cell = line.substr(bar + 1, bar2 - bar - 1);
+            const std::size_t a = cell.find('`');
+            const std::size_t b = cell.find('`', a == std::string::npos ? 0 : a + 1);
+            if (a == std::string::npos || b == std::string::npos) {
+                continue; // header/separator row
+            }
+            const std::string code = cell.substr(a + 1, b - a - 1);
+            const std::size_t bar3 = line.find('|', bar2 + 1);
+            if (bar3 == std::string::npos) {
+                continue;
+            }
+            const std::string status_cell = line.substr(bar2 + 1, bar3 - bar2 - 1);
+            std::size_t d = 0;
+            while (d < status_cell.size() && (status_cell[d] == ' ' || status_cell[d] == '\t')) {
+                ++d;
+            }
+            std::size_t e = d;
+            while (e < status_cell.size() && status_cell[e] >= '0' && status_cell[e] <= '9') {
+                ++e;
+            }
+            if (d == e) {
+                continue; // direction-dependent cell such as "400 request / 500 response"
+            }
+            rows.push_back({code, std::atoi(status_cell.substr(d, e - d).c_str())});
+        }
+        pos = header + 7;
+    }
+    return rows;
+}
+
+CRPC_TEST(docs_lint_http_status_table_matches_the_implementation) {
+    const fs::path root = repo_root();
+    CRPC_CHECK(!root.empty());
+    if (root.empty()) {
+        return;
+    }
+    // The implementation is the authority; these are not hard-coded expected
+    // values. A change to to_http_status must be reflected in both docs, and a
+    // changed doc row must agree with the running library.
+    const std::vector<std::pair<std::string, int>> expected = {
+        {"connection_reset", crpc::to_http_status(crpc::rpc_code::connection_reset)},
+        {"broken_pipe", crpc::to_http_status(crpc::rpc_code::broken_pipe)},
+        {"eof", crpc::to_http_status(crpc::rpc_code::eof)},
+        {"no_such_method", crpc::to_http_status(crpc::rpc_code::no_such_method)},
+        {"failed_precondition", crpc::to_http_status(crpc::rpc_code::failed_precondition)},
+        {"protocol_error", crpc::to_http_status(crpc::rpc_code::protocol_error)},
+        {"application", crpc::to_http_status(crpc::rpc_code::application)},
+        {"permission_denied", crpc::to_http_status(crpc::rpc_code::permission_denied)},
+    };
+    for (const char* rel : {"docs/design.md", "docs/design.zh-CN.md"}) {
+        const fs::path path = root / rel;
+        CRPC_CHECK(fs::exists(path));
+        if (!fs::exists(path)) {
+            continue;
+        }
+        const std::vector<HttpStatusRow> rows =
+            parse_http_status_table(read_text(path));
+        // The table must actually be parsed: six rows used to be wrong, so an
+        // empty parse must not pass vacuously.
+        CRPC_CHECK(rows.size() >= 8);
+        for (const auto& exp : expected) {
+            const HttpStatusRow* found = nullptr;
+            for (const HttpStatusRow& row : rows) {
+                if (row.code == exp.first) {
+                    found = &row;
+                    break;
+                }
+            }
+            if (found == nullptr) {
+                std::printf("  %s: no row for %s\n", rel, exp.first.c_str());
+                CRPC_CHECK(false);
+                continue;
+            }
+            if (found->status != exp.second) {
+                std::printf("  %s: %s documented %d, implemented %d\n", rel,
+                            exp.first.c_str(), found->status, exp.second);
+                CRPC_CHECK(false);
+            }
+        }
+    }
 }
 
 CRPC_TEST_MAIN()

@@ -913,6 +913,122 @@ CRPC_TEST(iocp_timer_fires_and_cancels) {
 }
 
 
+// Deterministic peer used by the op-pool ownership regression: accept each
+// connection, hold it briefly, then close it. Running it on its own thread lets
+// the test drive many connect/close cycles without depending on the backend's
+// accept sink.
+struct churn_peer {
+    SOCKET ls = INVALID_SOCKET;
+    unsigned short port = 0;
+    std::atomic<bool> run{true};
+    std::thread th;
+
+    bool start() {
+        ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (ls == INVALID_SOCKET) {
+            return false;
+        }
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+        a.sin_port = 0;
+        if (::bind(ls, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+            return false;
+        }
+        int alen = static_cast<int>(sizeof(a));
+        if (::getsockname(ls, reinterpret_cast<sockaddr*>(&a), &alen) != 0) {
+            return false;
+        }
+        port = ::ntohs(a.sin_port);
+        if (::listen(ls, 64) != 0) {
+            return false;
+        }
+        th = std::thread([this] {
+            while (run.load(std::memory_order_acquire)) {
+                SOCKET s = ::accept(ls, nullptr, nullptr);
+                if (s == INVALID_SOCKET) {
+                    return;
+                }
+                std::this_thread::sleep_for(milliseconds(1));
+                ::closesocket(s);
+            }
+        });
+        return true;
+    }
+
+    void stop() {
+        run.store(false, std::memory_order_release);
+        if (ls != INVALID_SOCKET) {
+            ::closesocket(ls);
+            ls = INVALID_SOCKET;
+        }
+        if (th.joinable()) {
+            th.join();
+        }
+    }
+};
+
+struct churn_source final : io::source {
+    std::size_t on_data(span<const std::byte> d) noexcept override {
+        return d.size();
+    }
+    void on_eof() noexcept override {}
+    void on_error(std::error_code) noexcept override {}
+};
+
+CRPC_TEST(iocp_op_pool_owned_stays_flat_across_churn) {
+    // Regression for the op-pool ownership leak (B2-01 / A5-01): op records
+    // acquired per connection must be returned at a connection-level safe
+    // point, not only when the backend stops. The observable invariant is the
+    // logical pool ownership count: it must not grow across connect/close churn.
+    // Process RSS was tried and rejected as a red signal (allocator caching
+    // makes it oscillate); owned_ is the correct observable.
+    iocp_backend backend;
+    CRPC_CHECK(backend.running());
+    if (!backend.running()) {
+        return;
+    }
+
+    churn_peer peer;
+    if (!peer.start()) {
+        crpc_test::skip("could not bind a loopback peer for the churn probe");
+    }
+
+    const std::size_t base = backend.debug_pool_owned();
+    constexpr std::size_t kChurn = 300;
+    std::size_t peak = base;
+    bool non_decreasing = true;
+    for (std::size_t i = 0; i < kChurn; ++i) {
+        auto conn = backend.connect(endpoint::tcp("127.0.0.1", peer.port),
+                                    connect_options{});
+        if (!conn) {
+            // A connect failure is a peer/accept backlog issue, not an
+            // ownership signal; skip rather than report a false failure.
+            peer.stop();
+            crpc_test::skip("connect failed during churn probe");
+        }
+        churn_source src;
+        conn->bind_source(&src);
+        conn->close();
+        conn->bind_source(nullptr);
+        conn.reset();
+        const std::size_t owned = backend.debug_pool_owned();
+        if (owned < peak) {
+            non_decreasing = false;
+        }
+        if (owned > peak) {
+            peak = owned;
+        }
+    }
+    const std::size_t final_owned = backend.debug_pool_owned();
+    peer.stop();
+
+    CRPC_CHECK(non_decreasing);
+    CRPC_CHECK_EQ(base, final_owned);
+    CRPC_CHECK_EQ(base, peak);
+}
+
+
 } // namespace
 
 CRPC_TEST_MAIN()

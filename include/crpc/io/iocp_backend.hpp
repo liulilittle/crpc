@@ -52,7 +52,14 @@
 //   * `connection::bind_source`, `resume_read`, `close`, `is_open` and
 //     `sink::push` may be called from any thread.
 //   * After `close()` no new source delivery or sink callback starts; in-flight
-//     completions still run exactly once as `operation_canceled`.
+//     completions still run exactly once as `operation_canceled`. A caller on a
+//     non-pump thread may destroy the borrowed completion as soon as `close()`
+//     returns: that call waits until the backend has delivered every completion
+//     it borrowed. A `close()` issued from a pump-thread source callback cannot
+//     wait (the delivery would run on that same stack), so it only records the
+//     pending delivery and returns; the backend finishes the delivery at the
+//     tail of its send-completion handler. Such a caller must keep the borrowed
+//     completion alive until that pending delivery drains.
 #ifndef CRPC_IO_IOCP_BACKEND_HPP
 #define CRPC_IO_IOCP_BACKEND_HPP
 
@@ -141,6 +148,20 @@ public:
     // observable.  A caller that needs to reason about sub-millisecond timer
     // accuracy asks this instead of timing the timer and guessing.
     [[nodiscard]] bool high_resolution_timer() const noexcept;
+
+    // TEST-ONLY SEAM. Do not call this from production code.
+    //
+    // Number of operation records the backend's pool currently owns. The
+    // pool grows on demand and recycles records released at connection-level
+    // safe points; a long connect/close churn must not grow this value
+    // without bound. Guarded by CRPC_TESTING, which `tests/CMakeLists.txt`
+    // defines for test executables and `CMakeLists.txt` defines for the
+    // library whenever CRPC_BUILD_TESTS=ON (in every configuration). A ship
+    // build (CRPC_BUILD_TESTS=OFF) has neither the declaration nor the
+    // definition, so a production caller cannot name or link it.
+#if defined(CRPC_TESTING)
+    [[nodiscard]] std::size_t debug_pool_owned() const noexcept;
+#endif
 
     // The implementation type is public only so the out-of-line definitions in
     // the translation unit can name it; it has no public members and no user of

@@ -184,6 +184,14 @@ public:
         free_.push_back(op);
     }
 
+#if defined(CRPC_TESTING)
+    // Test seam: observable ownership count for the op-pool churn regression.
+    std::size_t owned_count() noexcept {
+        std::lock_guard<std::mutex> lk(m_);
+        return owned_.size();
+    }
+#endif
+
 private:
     std::mutex m_;
     std::vector<overlapped_op*> owned_;
@@ -251,10 +259,20 @@ struct conn_state {
 
     // Set while a send completion is still owned by the backend (posted but its
     // user callback has not run yet). `close()` waits for it so a caller that
-    // destroys the completion object after close() returns can never race the
+    // destroys the completion after close() returns can never race the
     // callback: the backend borrows the completion, it does not own it.
     std::condition_variable delivery_cv;
     bool send_delivery_done = true;
+    // Explicit pending-delivery accounting (guarded by `m`). `post_send`
+    // records one debt per WSASend it posts; `handle_send_complete` drains the
+    // debt at the tail of its callback loop before it clears
+    // `send_delivery_done` and signals `delivery_cv`. A close() issued on the
+    // pump thread cannot wait (the delivery runs on that same stack), so it
+    // returns with this count still positive -- the debt is the record that
+    // the borrowed completion must stay alive until the pump tail drains it.
+    std::size_t pending_deliveries = 0;
+
+    ~conn_state();
 };
 
 // --- Listener state ----------------------------------------------------------
@@ -266,6 +284,7 @@ struct accept_slot {
     overlapped_op* op = nullptr;
     SOCKET sock = INVALID_SOCKET;
     std::unique_ptr<std::byte[]> addr;
+    ~accept_slot();
 };
 
 struct listener_state {
@@ -408,12 +427,38 @@ struct iocp_backend::impl {
     std::atomic<bool> wsa_started{false};
     std::thread pump_thread;
     std::atomic<DWORD> pump_tid{0};
+    // Set by the pump thread immediately before `pump_loop` returns. A single
+    // barrier shared by stop(), the pump's own resource finalisation, and the
+    // bounded delivery wait in initiate_close(): once it is set the pump can
+    // never start another completion callback, so a bounded wait cannot hand a
+    // still-borrowed completion back to its caller. Written by the pump, read
+    // by any control thread, with release/acquire ordering.
+    std::atomic<bool> pump_exited{false};
+    // The pump thread must be joined by a non-pump thread exactly once;
+    // serialise a destructor-time stop() against a callback-time stop().
+    std::mutex stop_join_mutex;
+    bool pump_joined = false;
+
+    // Guards stop-time resource teardown (listener/conn sockets, iocp handle,
+    // WSACleanup). It runs either on the pump thread at its own tail or on the
+    // control thread after joining the pump; exactly one wins, so the resources
+    // are released once with no detach/CloseHandle race.
+    std::once_flag stop_resources_once;
 
     op_pool pool;
 
     std::mutex registry_mutex;
     std::unordered_map<std::uint64_t, std::shared_ptr<conn_state>> conns;
     std::unordered_map<std::uint64_t, std::shared_ptr<listener_state>> listeners;
+    // Connections that were hard-closed while the D40 barrier was not yet met
+    // (so their operation records could not be recycled safely). They have
+    // already left `conns`, so the stop-time `finalize_stop_resources` registry
+    // walk cannot see them. Keeping a strong reference here makes the impl the
+    // owner of last resort; the records are returned either by a deferred
+    // retry once the real barrier is met (see `drain_retired_conns`) or by the
+    // force drain at stop time, when no pump completion can name them.
+    std::mutex retired_mutex;
+    std::vector<std::shared_ptr<conn_state>> retired_conns;
     std::atomic<std::uint64_t> next_conn_id{1};
     std::atomic<std::uint64_t> next_listener_id{1};
 
@@ -446,6 +491,15 @@ struct iocp_backend::impl {
 
     void init() noexcept;
     void stop() noexcept;
+    // Idempotent stop-time resource release, run exactly once either by the
+    // control thread after pump join or by the pump thread at its own tail.
+    void finalize_stop_resources() noexcept;
+    // ~impl joins the pump when a pump-thread callback called stop().
+    void join_pump_if_needed() noexcept;
+    // Retry recycling operation records of connections that were hard-closed
+    // before the D40 barrier was met. `force` bypasses the barrier and is only
+    // legal once the pump can no longer deliver a completion (stop time).
+    void drain_retired_conns(bool force) noexcept;
 
     bool associate(SOCKET sock) noexcept;
     std::shared_ptr<conn_state> make_connection(SOCKET sock, endpoint remote,
@@ -475,7 +529,8 @@ struct iocp_backend::impl {
     // callback that closes the connection cannot free the state the handler is
     // still using (the callbacks run before the finalisation step).
     [[nodiscard]] std::shared_ptr<conn_state> retain_conn(std::uint64_t id) noexcept;
-    void unregister_conn(std::uint64_t id) noexcept;
+    [[nodiscard]] std::shared_ptr<conn_state> unregister_conn(
+        std::uint64_t id) noexcept;
     void unregister_listener(std::uint64_t id) noexcept;
 };
 
@@ -485,6 +540,106 @@ namespace {
 // `close()` issued from inside such a callback must not wait for
 // `send_delivery_done`, because only this very stack frame can set it.
 thread_local int g_send_completion_depth = 0;
+
+// Scratch for the completion outcomes of handle_send_complete. That handler
+// runs on the pump thread for normal completions and builds one std::vector per
+// completion; reusing a thread-local vector removes that per-operation heap
+// allocation (the header promises none on the hot path). A synchronous WSASend
+// failure re-enters handle_send_complete INLINE on the pushing thread while the
+// outer call is iterating its outcomes, so a re-entrant call must use a fresh
+// local vector instead of overwriting the outer one. The `active` flag records
+// that reuse; every path that enters the callback loop releases it.
+thread_local std::vector<std::pair<io::completion*, io::io_result>>
+    g_send_outcomes;
+thread_local bool g_send_outcomes_active = false;
+
+// Acquires the reusable outcomes vector, or a fresh local one when this thread
+// is already inside another handle_send_complete (synchronous WSASend failure
+// re-enters inline). The owner clears the scratch on entry and releases it on
+// exit; a re-entrant call leaves the outer scratch untouched.
+struct send_outcomes_guard {
+    std::vector<std::pair<io::completion*, io::io_result>>* vec;
+    std::vector<std::pair<io::completion*, io::io_result>> local;
+    bool owns_scratch;
+
+    send_outcomes_guard() noexcept {
+        if (g_send_outcomes_active) {
+            owns_scratch = false;
+            vec = &local;
+        } else {
+            owns_scratch = true;
+            g_send_outcomes_active = true;
+            g_send_outcomes.clear();
+            vec = &g_send_outcomes;
+        }
+    }
+    ~send_outcomes_guard() {
+        if (owns_scratch) {
+            g_send_outcomes_active = false;
+        }
+    }
+    send_outcomes_guard(const send_outcomes_guard&) = delete;
+    send_outcomes_guard& operator=(const send_outcomes_guard&) = delete;
+};
+
+conn_state::~conn_state() = default;
+
+accept_slot::~accept_slot() = default;
+
+// Return a connection's operation records to the pool at a safe point while
+// the backend (and therefore the pool) is still alive. This is deliberately
+// NOT in ~conn_state: that destructor may run after the backend has been torn
+// down, and dereferencing `owner->backend` there is the heap-use-after-free
+// that the stop-time `= default` fix eliminated.
+//
+// Unconditionally return every operation record still held by `st`. The caller
+// must have established a safe point (either the D40 barrier, or the pump has
+// exited so no completion can name these records). Kept separate from the
+// barrier check so both the immediate release and the deferred/stop-time
+// drains share one nulling path -- a single place that makes a double release
+// impossible.
+void recycle_ops_now(conn_state* st, iocp_backend::impl* be) noexcept {
+    if (be == nullptr) {
+        return;
+    }
+    if (st->recv_op != nullptr) {
+        be->pool.release(st->recv_op);
+        st->recv_op = nullptr;
+    }
+    if (st->send_op != nullptr) {
+        be->pool.release(st->send_op);
+        st->send_op = nullptr;
+    }
+    if (st->disc_op != nullptr) {
+        be->pool.release(st->disc_op);
+        st->disc_op = nullptr;
+    }
+}
+
+// The barrier below is the D40 guarantee: release only after every borrowed
+// completion has been delivered. Releasing while a send callback still owns
+// the completion (or while the pump is already gone) would let the record be
+// recycled and named by an in-flight completion. If the barrier is not met we
+// return false and leave the pointers set; the caller keeps the connection in
+// the impl's `retired_conns` and retries at a later safe point. Returns true
+// when no record remains owned here.
+bool release_conn_ops(conn_state* st, iocp_backend::impl* be) noexcept {
+    if (be == nullptr) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(st->m);
+        const bool safe = st->send_delivery_done && st->pending_deliveries == 0 &&
+                          g_send_completion_depth == 0 &&
+                          !be->pump_exited.load(std::memory_order_acquire);
+        if (!safe) {
+            return false;
+        }
+    }
+    recycle_ops_now(st, be);
+    return st->recv_op == nullptr && st->send_op == nullptr &&
+           st->disc_op == nullptr;
+}
 
 // --- Connection operations ---------------------------------------------------
 
@@ -551,23 +706,30 @@ void initiate_close(conn_state* st) noexcept {
     // callback must be waited for too, otherwise the caller frees the
     // completion while the pump is still touching it.
     //
-    // The wait is skipped when this thread is itself inside a send-completion
-    // user callback (`g_send_completion_depth`), because then only this very
-    // stack can set the flag (self-wait deadlock), and on the pump thread for
-    // the same reason. It is bounded only while the backend is shutting down,
-    // because the pump may have exited without delivering.
+    // The bounded wait below is enabled only when the pump thread has already
+    // exited (it can no longer start or finish a delivery, so a bounded give-up
+    // is safe). While the pump is still alive the wait is unbounded: a caller
+    // on a control thread must never be released before the pump has delivered
+    // the borrowed completion (A1-01: using `stopping` here allowed a 2 s
+    // premature return while the pump was still delivering).
     if (send_delivery_pending && st->backend != nullptr &&
         g_send_completion_depth == 0) {
         const DWORD self = ::GetCurrentThreadId();
         if (self != st->backend->pump_tid.load(std::memory_order_acquire)) {
             std::unique_lock<std::mutex> lk(st->m);
-            if (st->backend->stopping.load(std::memory_order_acquire)) {
+            if (st->backend->pump_exited.load(std::memory_order_acquire)) {
                 st->delivery_cv.wait_for(lk, std::chrono::milliseconds(2000),
                                          [st] { return st->send_delivery_done; });
             } else {
                 st->delivery_cv.wait(lk, [st] { return st->send_delivery_done; });
             }
         }
+        // A close() issued on the pump thread cannot wait here (the delivery it
+        // needs runs on this very stack). The debt stays recorded in
+        // `st->pending_deliveries`; the pump drains it at the tail of
+        // handle_send_complete before clearing `send_delivery_done`. The header
+        // contract states that such a caller keeps the completion alive until
+        // that drain.
     }
 
     if (need_finalize) {
@@ -590,7 +752,31 @@ void hard_close(conn_state* st) noexcept {
         ::shutdown(sock, SD_BOTH);
         ::closesocket(sock);
     }
-    st->backend->unregister_conn(st->id);
+    iocp_backend::impl* be = st->backend;
+    // Unregister first so no concurrent dispatch can take a new strong
+    // reference to this state, then recycle its operation records while the
+    // impl is still alive. This is the single choke point every close path
+    // reaches (disconnect-complete, DisconnectEx-unavailable, stopping), so no
+    // connection can leave the registry with its records still owned. If the
+    // D40 barrier is not met yet, keep the strong reference from unregister in
+    // `retired_conns` so the deferred/stop-time drain can retry it; leaving it
+    // only in the registry would be useless because it has just been erased.
+    std::shared_ptr<conn_state> stale =
+        be != nullptr ? be->unregister_conn(st->id) : nullptr;
+    const bool recycled = release_conn_ops(st, be);
+    if (!recycled && be != nullptr && stale != nullptr) {
+        {
+            std::lock_guard<std::mutex> lk(be->retired_mutex);
+            be->retired_conns.push_back(std::move(stale));
+        }
+        // Retry immediately with an independent barrier evaluation. The common
+        // case is that the miss at close time was transient (e.g. a send
+        // callback that has now finished), so the records are reclaimed here
+        // instead of waiting for stop -- that is what keeps owned_ flat across
+        // long churn even on the deferred path. When the barrier is still not
+        // met the connection stays in `retired_conns` for a later retry.
+        be->drain_retired_conns(false);
+    }
 }
 
 void finalize_close(conn_state* st) noexcept {
@@ -704,6 +890,10 @@ bool post_send(conn_state* st) noexcept {
         st->send_op->owner = st;
         st->send_op->conn_id = st->id;
         st->send_delivery_done = false;
+        // Record the delivery debt. A pump-thread close cannot wait for it, so
+        // this count is what keeps the borrowed completion alive until the
+        // send-completion handler drains it at the tail (A2-02 contract).
+        st->pending_deliveries = 1;
     }
 
     DWORD sent = 0;
@@ -915,9 +1105,10 @@ void handle_recv_complete(overlapped_op* op, std::size_t bytes,
 }
 
 void handle_send_complete(overlapped_op* op, std::size_t bytes,
-                          unsigned long error) noexcept {
+                           unsigned long error) noexcept {
     conn_state* st = static_cast<conn_state*>(op->owner);
-    std::vector<std::pair<io::completion*, io::io_result>> outcomes;
+    send_outcomes_guard outcomes_guard;
+    auto& outcomes = *outcomes_guard.vec;
     bool post_next = false;
     {
         std::lock_guard<std::mutex> lk(st->m);
@@ -974,6 +1165,7 @@ void handle_send_complete(overlapped_op* op, std::size_t bytes,
         post_send(st);
     }
     {
+        std::lock_guard<std::mutex> lk(st->m);
         // The completion callbacks have run and the next send (if any) has been
         // posted.  Recompute the flag from the live state instead of setting it
         // unconditionally: a callback may have re-entered `push` (exactly what
@@ -981,8 +1173,12 @@ void handle_send_complete(overlapped_op* op, std::size_t bytes,
         // nested send and cleared `send_delivery_done` while this handler was
         // still running.  Setting it to `true` here would let a concurrent
         // `close()` return while that nested WSASend is still in flight.
-        std::lock_guard<std::mutex> lk(st->m);
         st->send_delivery_done = !st->send_inflight && st->sendq.empty();
+        // A2-02 deferred-delivery accounting: the debt is fully drained only
+        // when no borrowed completion remains outstanding. Derive it from the
+        // same live state as the flag so the two can never disagree (a nested
+        // post_send in the callback re-borrows and is reflected here).
+        st->pending_deliveries = st->send_delivery_done ? 0 : 1;
     }
     st->delivery_cv.notify_all();
 
@@ -1152,6 +1348,21 @@ void finalize_listener(listener_state* ls) noexcept {
     ls->lsock = INVALID_SOCKET;
     if (sock != INVALID_SOCKET) {
         ::closesocket(sock);
+    }
+    // `closed` was not set, so stop-time finalisation has not run and the
+    // backend (hence the pool) is still alive. pending==0 here, so no AcceptEx
+    // completion can name these slots. Return each accept record and null it;
+    // the stop-time fallback in finalize_stop_resources is null-guarded and
+    // cannot double-release. Never move this into ~accept_slot: that may run
+    // after the backend is gone (the heap-use-after-free this fix avoids).
+    iocp_backend::impl* be = ls->backend;
+    if (be != nullptr) {
+        for (auto& slot : ls->slots) {
+            if (slot != nullptr && slot->op != nullptr) {
+                be->pool.release(slot->op);
+                slot->op = nullptr;
+            }
+        }
     }
     ls->backend->unregister_listener(ls->id);
 }
@@ -1700,9 +1911,16 @@ std::shared_ptr<conn_state> iocp_backend::impl::retain_conn(
     return it->second;
 }
 
-void iocp_backend::impl::unregister_conn(std::uint64_t id) noexcept {
+std::shared_ptr<conn_state> iocp_backend::impl::unregister_conn(
+    std::uint64_t id) noexcept {
     std::lock_guard<std::mutex> lk(registry_mutex);
-    conns.erase(id);
+    const auto it = conns.find(id);
+    if (it == conns.end()) {
+        return nullptr;
+    }
+    std::shared_ptr<conn_state> stale = std::move(it->second);
+    conns.erase(it);
+    return stale;
 }
 
 void iocp_backend::impl::unregister_listener(std::uint64_t id) noexcept {
@@ -1730,6 +1948,15 @@ void iocp_backend::impl::pump_loop() noexcept {
             dispatch(entries[i]);
         }
     }
+    // The loop is finished: no completion callback, and in particular no send
+    // delivery, can start again on this thread. Publish the barrier before any
+    // bounded wait may observe it, then release the stop-time resources
+    // idempotently. This is the pump-side half of the unified barrier: when
+    // stop() was called from a pump callback it cannot join itself, so the pump
+    // performs the resource teardown on its own way out (exactly one of the two
+    // paths wins via `stop_resources_once`).
+    pump_exited.store(true, std::memory_order_release);
+    finalize_stop_resources();
 }
 
 void iocp_backend::impl::dispatch(OVERLAPPED_ENTRY& entry) noexcept {
@@ -1925,11 +2152,158 @@ void iocp_backend::impl::drain_timers() noexcept {
     }
 }
 
+void iocp_backend::impl::drain_retired_conns(bool force) noexcept {
+    // `retired_conns` holds connections that left the registry at hard_close
+    // before their D40 barrier was met. The barrier is re-evaluated on an
+    // immediate retry from hard_close (`force=false`), so a transient miss at
+    // close time cannot strand the records; a persistent miss stays here until
+    // the stop-time drain (`force=true`, past pump_exited) reclaims it, when no
+    // completion can name them at all.
+    std::vector<std::shared_ptr<conn_state>> pending;
+    {
+        std::lock_guard<std::mutex> lk(retired_mutex);
+        for (auto& c : retired_conns) {
+            if (c == nullptr) {
+                continue;
+            }
+            bool safe = force;
+            if (!safe) {
+                std::lock_guard<std::mutex> slk(c->m);
+                safe = c->send_delivery_done && c->pending_deliveries == 0 &&
+                       g_send_completion_depth == 0 &&
+                       !pump_exited.load(std::memory_order_acquire);
+            }
+            if (!safe) {
+                pending.push_back(std::move(c));
+                continue;
+            }
+            recycle_ops_now(c.get(), this);
+            c->backend = nullptr;
+            c->send_delivery_done = true;
+        }
+        retired_conns.swap(pending);
+    }
+}
+
+void iocp_backend::impl::finalize_stop_resources() noexcept {
+    // Runs exactly once, from whichever thread arrives here first: the pump at
+    // the tail of pump_loop (when stop() was called from a pump callback and
+    // therefore cannot join itself), or the control thread after pump join.
+    // `once_flag` serialises the two and guarantees the handles are closed and
+    // WSACleanup runs exactly once -- a plain detach would race the pump's use
+    // of `iocp` in GetQueuedCompletionStatusEx and of Winsock.
+    std::call_once(stop_resources_once, [this] {
+        // The pump has exited by the time either caller reaches here, so no
+        // completion can name these records. Force-return every deferred
+        // connection before the pool is torn down.
+        drain_retired_conns(true);
+        std::vector<std::shared_ptr<listener_state>> ls_list;
+        std::vector<std::shared_ptr<conn_state>> conn_list;
+        {
+            std::lock_guard<std::mutex> lk(registry_mutex);
+            for (auto& kv : listeners) {
+                ls_list.push_back(kv.second);
+            }
+            for (auto& kv : conns) {
+                conn_list.push_back(kv.second);
+            }
+            listeners.clear();
+            conns.clear();
+        }
+        for (auto& l : ls_list) {
+            // Mark the listener terminal before closing its socket.  If the
+            // user destroys the listener object after the backend, its
+            // destructor must not call back into this (now dead) impl through
+            // unregister_listener.
+            l->stopping.store(true, std::memory_order_release);
+            l->closed.store(true, std::memory_order_release);
+            SOCKET s = l->lsock;
+            l->lsock = INVALID_SOCKET;
+            if (s != INVALID_SOCKET) {
+                ::closesocket(s);
+            }
+            // Return each accept operation record while the pool is still
+            // alive.  A listener object may be destroyed after the backend
+            // (iocp_destruction_bounded_live_connection does exactly that), so
+            // no accept_slot destructor may dereference `owner->backend` at
+            // that point -- the impl is already gone.  We are past
+            // `pump_exited`, so no queued AcceptEx completion can still name
+            // these records.
+            for (auto& slot : l->slots) {
+                if (slot != nullptr && slot->op != nullptr) {
+                    pool.release(slot->op);
+                    slot->op = nullptr;
+                }
+            }
+            l->backend = nullptr;
+        }
+        for (auto& c : conn_list) {
+            SOCKET s = INVALID_SOCKET;
+            {
+                std::lock_guard<std::mutex> lk(c->m);
+                c->phase = conn_phase::closed;
+                s = c->sock;
+                c->sock = INVALID_SOCKET;
+            }
+            if (s != INVALID_SOCKET) {
+                ::closesocket(s);
+            }
+            // Return the connection's operation records here as a fallback:
+            // control-thread stop force-closes sockets without going through
+            // the pump's completion handlers, so no handle_*_complete drains
+            // this state's send debt. We are past `pump_exited`, so no pump
+            // completion can still reference these records.
+            if (c->recv_op != nullptr) {
+                pool.release(c->recv_op);
+                c->recv_op = nullptr;
+            }
+            if (c->send_op != nullptr) {
+                pool.release(c->send_op);
+                c->send_op = nullptr;
+            }
+            if (c->disc_op != nullptr) {
+                pool.release(c->disc_op);
+                c->disc_op = nullptr;
+            }
+            c->send_delivery_done = true;
+            // The connection object may outlive the backend.  Once the pool is
+            // torn down its destructor must not call back into this impl.
+            c->backend = nullptr;
+        }
+
+        if (iocp != nullptr) {
+            ::CloseHandle(iocp);
+            iocp = nullptr;
+        }
+        if (timer_handle != nullptr) {
+            ::CloseHandle(timer_handle);
+            timer_handle = nullptr;
+        }
+        if (timer_wake != nullptr) {
+            ::CloseHandle(timer_wake);
+            timer_wake = nullptr;
+        }
+        if (wsa_started.exchange(false)) {
+            (void)::WSACleanup();
+        }
+    });
+}
+
 void iocp_backend::impl::stop() noexcept {
     bool expected = false;
     if (!stopped.compare_exchange_strong(expected, true)) {
         return;
     }
+    // Self-join guard: a `stop()` issued from a pump-thread callback (legal per
+    // the header) must not join the pump thread it is running on, nor wait for
+    // `pump_exited` (only this very stack can make the pump reach its exit) nor
+    // finalise resources (the pump's own tail does that). It only requests the
+    // stop; the pump leaves its loop on the next turn and its tail publishes
+    // `pump_exited` and runs finalize_stop_resources(). No detach, no self-join,
+    // and the CloseHandle/WSACleanup race a detach would leave is eliminated.
+    const bool from_pump =
+        ::GetCurrentThreadId() == pump_tid.load(std::memory_order_acquire);
+
     stopping.store(true, std::memory_order_release);
 
     timer_stopping.store(true, std::memory_order_release);
@@ -1939,71 +2313,39 @@ void iocp_backend::impl::stop() noexcept {
     if (timer_thread.joinable()) {
         timer_thread.join();
     }
+    if (from_pump) {
+        return;
+    }
 
     if (pump_thread.joinable()) {
         if (iocp != nullptr) {
             ::PostQueuedCompletionStatus(
                 iocp, 0, reinterpret_cast<ULONG_PTR>(&stop_node), nullptr);
         }
+        std::lock_guard<std::mutex> lk(stop_join_mutex);
         pump_thread.join();
+        pump_joined = true;
     }
-
-    std::vector<std::shared_ptr<listener_state>> ls_list;
-    std::vector<std::shared_ptr<conn_state>> conn_list;
-    {
-        std::lock_guard<std::mutex> lk(registry_mutex);
-        for (auto& kv : listeners) {
-            ls_list.push_back(kv.second);
-        }
-        for (auto& kv : conns) {
-            conn_list.push_back(kv.second);
-        }
-        listeners.clear();
-        conns.clear();
-    }
-    for (auto& l : ls_list) {
-        // Mark the listener terminal before closing its socket.  If the user
-        // destroys the listener object after the backend, its destructor must
-        // not call back into this (now dead) impl through unregister_listener.
-        l->stopping.store(true, std::memory_order_release);
-        l->closed.store(true, std::memory_order_release);
-        SOCKET s = l->lsock;
-        l->lsock = INVALID_SOCKET;
-        if (s != INVALID_SOCKET) {
-            ::closesocket(s);
-        }
-    }
-    for (auto& c : conn_list) {
-        SOCKET s = INVALID_SOCKET;
-        {
-            std::lock_guard<std::mutex> lk(c->m);
-            c->phase = conn_phase::closed;
-            s = c->sock;
-            c->sock = INVALID_SOCKET;
-        }
-        if (s != INVALID_SOCKET) {
-            ::closesocket(s);
-        }
-    }
-
-    if (iocp != nullptr) {
-        ::CloseHandle(iocp);
-        iocp = nullptr;
-    }
-    if (timer_handle != nullptr) {
-        ::CloseHandle(timer_handle);
-        timer_handle = nullptr;
-    }
-    if (timer_wake != nullptr) {
-        ::CloseHandle(timer_wake);
-        timer_wake = nullptr;
-    }
-    if (wsa_started.exchange(false)) {
-        (void)::WSACleanup();
-    }
+    // A control-thread stop joins the pump, so after join() the pump tail has
+    // already published pump_exited and run finalize_stop_resources (its
+    // call_once). Calling finalize here is idempotent and matches the original
+    // control-thread path.
+    finalize_stop_resources();
 }
 
-iocp_backend::impl::~impl() { stop(); }
+void iocp_backend::impl::join_pump_if_needed() noexcept {
+    // Called from ~impl on the (control) thread that owns the backend object.
+    // If stop() was issued from a pump callback, that stop() deliberately did
+    // not join the pump; join it now so no joinable thread outlives `this`.
+    std::lock_guard<std::mutex> lk(stop_join_mutex);
+    if (!pump_joined && pump_thread.joinable()) {
+        pump_thread.join();
+        pump_joined = true;
+    }
+    finalize_stop_resources();
+}
+
+iocp_backend::impl::~impl() { join_pump_if_needed(); }
 
 // --- Public backend methods --------------------------------------------------
 
@@ -2062,6 +2404,12 @@ bool iocp_backend::running() const noexcept {
 bool iocp_backend::high_resolution_timer() const noexcept {
     return impl_ && impl_->high_resolution_timer.load(std::memory_order_acquire);
 }
+
+#if defined(CRPC_TESTING)
+std::size_t iocp_backend::debug_pool_owned() const noexcept {
+    return impl_ ? impl_->pool.owned_count() : 0;
+}
+#endif
 } // namespace crpc
 
 #endif // _WIN32

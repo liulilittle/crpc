@@ -592,8 +592,8 @@ public:
         if (slot_ == nullptr) {
             // An invalid handle is a programming error, distinct from a wait
             // that failed because the caller is on a shard thread outside a
-            // coroutine (which stays `failed_precondition`). Both used to answer
-            // `failed_precondition`, which made the two indistinguishable.
+            // coroutine (which stays `failed_precondition`). The two cases
+            // carry different codes, so callers can tell them apart.
             return rpc_result<T>(rpc_error(rpc_code::invalid_argument, "invalid call handle"));
         }
         {

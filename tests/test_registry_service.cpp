@@ -266,13 +266,14 @@ CRPC_TEST(service_impersonating_write_is_denied_and_catalog_unchanged) {
             return;
         }
         const std::string* raw = denied.error().metadata.find("crpc.raw_code");
-        // The response codec fails closed on codes above `application` (21):
-        // the client observes `internal` plus the original code in
-        // `crpc.raw_code`. The service still emits 22 (VERDICT section 2.5);
-        // this is the transport's documented behaviour, not a service defect.
-        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::internal),
+        // The response codec maps wire codes up to and including
+        // `permission_denied` (22) to their typed `rpc_code`. An ACL-denied
+        // write therefore reaches the client as `permission_denied` with no
+        // `crpc.raw_code` fallback entry; the service's own `registry.reason`
+        // metadata is the only diagnostic carried alongside the error.
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::permission_denied),
                       static_cast<int>(denied.error().code));
-        CRPC_CHECK(raw != nullptr && *raw == "22");
+        CRPC_CHECK(raw == nullptr);
         const std::string* reason = denied.error().metadata.find("registry.reason");
         CRPC_CHECK(reason != nullptr && *reason == "acl_denied");
     }

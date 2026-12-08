@@ -2230,6 +2230,16 @@ server_connection::~server_connection() {
     // Records still waiting for their turn are owned by the pool; give them
     // back before the connection goes away.
     release_send_queue();
+    // Establish the callback barrier FIRST: bind_source(nullptr) waits for any
+    // pump-thread source callback (on_data/on_error) to leave before it
+    // returns. `bound_guard::rebind` skips its own wait when called from that
+    // very callback (is_delivering_on), so this never self-deadlocks. Doing it
+    // before fail_all() means no callback can still be walking `lanes_` while
+    // the ordered-lane buffers are being torn down (A1-03). It is deliberately
+    // outside `lane_mutex` so the wait never holds that lock.
+    if (conn) {
+        conn->bind_source(nullptr);
+    }
     // Ordered-lane buffers: release every parked call while the owner (and
     // its in-flight accounting) is still alive. The scheduler destructor
     // would drop the payloads without this context, so the explicit pass is
@@ -2249,9 +2259,6 @@ server_connection::~server_connection() {
     // synchronous under push_mutex; a no-op when the terminal path already ran.
     if (owner != nullptr) {
         owner->detach_connection(this);
-    }
-    if (conn) {
-        conn->bind_source(nullptr);
     }
 }
 
@@ -2760,6 +2767,11 @@ status server::start() {
     if (impl_->running.exchange(true, std::memory_order_acq_rel)) {
         return status{};
     }
+    // A stop()/start() cycle must accept new calls again: stop() sets
+    // shutting_down so in-flight calls drain and new ones are refused, but a
+    // later start() is a fresh run and must clear it (A3-D3). Without this the
+    // restarted server rejects every call with shutting_down.
+    impl_->shutting_down.store(false, std::memory_order_release);
     const status frozen = impl_->registry.freeze();
     if (!frozen.ok()) {
         impl_->running.store(false, std::memory_order_release);

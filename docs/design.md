@@ -991,22 +991,24 @@ Truncation: `message` is cut to 512 bytes with a trailing ellipsis; meta entries
 | `deadline_exceeded` | 504 | |
 | `unavailable` | 503 | |
 | `connection_refused` | 503 | |
-| `connection_reset` | 503 | |
-| `broken_pipe` | 503 | |
-| `eof` | 503 | |
+| `connection_reset` | 502 | |
+| `broken_pipe` | 502 | |
+| `eof` | 502 | |
 | `overload` | 429 | Include `Retry-After` |
 | `not_found` | 404 | |
-| `no_such_method` | 501 | |
+| `no_such_method` | 404 | |
 | `invalid_argument` | 400 | |
-| `failed_precondition` | 412 | |
+| `failed_precondition` | 409 | |
 | `resource_exhausted` | 429 | |
-| `protocol_error` | 502 | Upstream protocol violation |
+| `protocol_error` | 400 | |
 | `decode_error` | 400 request / 500 response | Direction-dependent |
 | `encode_error` | 500 | |
 | `not_acknowledged` | 503 | |
 | `unknown_side_effect` | 504 | Never claim "not executed" |
 | `internal` | 500 | Fixed title, no internal detail |
 | `shutting_down` | 503 | |
+| `application` | 500 | Remote handler error |
+| `permission_denied` | 403 | ACL or OS access denial |
 
 Framework-level statuses without an `rpc_code`: 405 (path matched, verb not allowed, with `Allow`), 406 (no acceptable codec), 413 (body too large), 415 (unsupported content type or encoding), 431 (headers too large). Error body is RFC 7807 `application/problem+json` with `type`, `title`, `status`, `detail`, `instance`, and `crpc_code`.
 ## 10. Serialization <a id="s10"></a>

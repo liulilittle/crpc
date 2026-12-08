@@ -43,6 +43,7 @@
 #endif
 
 #include "test_framework.hpp"
+#include "test_ports.hpp"
 #include "tls_test_certificate.hpp"
 
 using namespace crpc;
@@ -57,16 +58,20 @@ namespace {
 
 // Only the OpenSSL-gated fixtures below call these.
 #if defined(CRPC_HAVE_OPENSSL)
+// Deterministic, process-unique listen port from the shared safe window,
+// never in the Windows dynamic range >= 49152. Replaces the old
+// `% 60000 + 1024` formula which could land there for some pid values.
 crpc::u16 next_port() {
-#if defined(_WIN32)
-    static const unsigned base = 26000u + (::GetCurrentProcessId() % 20000u);
-#else
-    static const unsigned base =
-        26000u + (static_cast<unsigned>(::getpid()) % 20000u);
-#endif
     static std::atomic<unsigned> counter{0};
-    const unsigned value = base + counter.fetch_add(7, std::memory_order_relaxed);
-    return static_cast<crpc::u16>(value % 60000u + 1024u);
+    return static_cast<crpc::u16>(crpc_test::test_port_for(
+        static_cast<unsigned>(
+#if defined(_WIN32)
+            ::GetCurrentProcessId()
+#else
+            ::getpid()
+#endif
+            ),
+        26000u, counter.fetch_add(7, std::memory_order_relaxed)));
 }
 #endif
 

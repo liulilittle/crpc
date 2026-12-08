@@ -111,12 +111,11 @@ namespace rpc {
 
 // Distinguishable result of `server::publish`.
 //
-// The historical return type was a bare `bool`: a caller could not tell an
-// empty topic from a stopped server or an unsupported multi-shard
-// configuration. This type names each case through `code` (an error_code-style
-// value) and converts implicitly to `bool` (`true` only for `code::ok`), so an
-// existing `if (server.publish(...))` or `CRPC_CHECK(server.publish(...))`
-// keeps compiling and keeps meaning "ok". The codes are append-only.
+// Each outcome is named through `code` (an error-code-style value): an empty
+// topic, a stopped server, an unsupported multi-shard configuration, a missing
+// push hub, or an internal failure. The type converts implicitly to `bool`
+// (`true` only for `code::ok`), so `if (server.publish(...))` and
+// `CRPC_CHECK(server.publish(...))` mean "ok". The codes are append-only.
 class CRPC_API publish_result {
 public:
     enum class code : u8 {
@@ -488,13 +487,12 @@ public:
     // shard. Never blocks on a subscriber: a slow connection stops the pump at
     // `push_egress_max_bytes` and the hub queue bounds take over.
     //
-    // Returns `publish_result::ok` on success. The bare `bool` this used to
-    // return could not distinguish an empty topic, a stopped server, an
-    // unsupported multi-shard configuration and an internal failure; the enum
-    // names each one. The conversion to `bool` is implicit, so an existing
-    // `if (server.publish(...))` or `CRPC_CHECK(server.publish(...))` keeps
-    // compiling and means "ok". The call copies the body; the caller's span may
-    // be released when it returns.
+    // Returns a publish_result whose code reports the outcome: ok, an empty
+    // topic, a stopped server, an unsupported multi-shard configuration, a
+    // missing push hub, or an internal failure. The conversion to bool is
+    // implicit, so an existing `if (server.publish(...))` or
+    // `CRPC_CHECK(server.publish(...))` keeps compiling and means "ok". The
+    // call copies the body; the caller's span may be released when it returns.
     [[nodiscard]] publish_result publish(
         std::string_view topic, span<const std::byte> body,
         push::delivery_mode mode = push::delivery_mode::reliable) noexcept;

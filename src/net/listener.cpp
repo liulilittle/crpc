@@ -336,12 +336,17 @@ result<std::unique_ptr<tcp_stream>> listener::accept(std::chrono::nanoseconds ti
 
     const bool have_wake = self.wake_read != detail::invalid_socket;
     for (;;) {
+        native_socket listen_sock = detail::invalid_socket;
         {
             std::lock_guard<std::mutex> lock(self.mutex);
             if (self.closed) {
                 return rpc_error{rpc_code::shutting_down, "listener is closed"};
             }
-            if (self.sock == detail::invalid_socket) {
+            // Capture the handle under the lock: close() clears self.sock and
+            // releases the descriptor, so using the member later without the
+            // lock could pass INVALID_SOCKET to select()/accept().
+            listen_sock = self.sock;
+            if (listen_sock == detail::invalid_socket) {
                 return rpc_error{rpc_code::shutting_down, "listener is closed"};
             }
         }
@@ -356,30 +361,43 @@ result<std::unique_ptr<tcp_stream>> listener::accept(std::chrono::nanoseconds ti
                 : timeout;
         const int ready =
             have_wake
-                ? wait_readable_two(self.sock, self.wake_read, effective,
+                ? wait_readable_two(listen_sock, self.wake_read, effective,
                                     listen_ready, wake_ready)
-                : wait_readable_two(self.sock, self.sock, effective, listen_ready,
+                : wait_readable_two(listen_sock, listen_sock, effective, listen_ready,
                                     wake_ready);
         if (ready == 0) {
             return rpc_error{rpc_code::deadline_exceeded, "accept timed out"};
         }
         if (ready < 0) {
+            // Closing a descriptor select() waits on can fail the wait on some
+            // platforms; report the contractual code, not a transport error.
+            {
+                std::lock_guard<std::mutex> lock(self.mutex);
+                if (self.closed) {
+                    return rpc_error{rpc_code::shutting_down, "listener is closed"};
+                }
+            }
             return rpc_error{rpc_code::internal,
                              detail::error_text("accept wait failed",
                                                 detail::last_error())};
         }
-        if (wake_ready) {
-            // The wake datagram only ever arrives from close().
+        {
+            // close() may have run between the capture above and select()
+            // returning: the wake datagram can be coalesced with the closed
+            // descriptor becoming "readable", so check the flag unconditionally.
             std::lock_guard<std::mutex> lock(self.mutex);
             if (self.closed) {
                 return rpc_error{rpc_code::shutting_down, "listener is closed"};
             }
+        }
+        if (wake_ready) {
+            // The wake datagram only ever arrives from close().
             continue;
         }
         (void)listen_ready;
 
         native_socket accepted =
-            ::accept(self.sock, nullptr, nullptr);
+            ::accept(listen_sock, nullptr, nullptr);
         if (accepted == detail::invalid_socket) {
             const int error = detail::last_error();
             if (detail::would_block(error)) {
@@ -394,6 +412,12 @@ result<std::unique_ptr<tcp_stream>> listener::accept(std::chrono::nanoseconds ti
                 continue;
             }
 #endif
+            {
+                std::lock_guard<std::mutex> lock(self.mutex);
+                if (self.closed) {
+                    return rpc_error{rpc_code::shutting_down, "listener is closed"};
+                }
+            }
             const rpc_code code = classify_connect_error(error);
             return rpc_error{code, detail::error_text("accept() failed", error)};
         }
@@ -404,17 +428,30 @@ result<std::unique_ptr<tcp_stream>> listener::accept(std::chrono::nanoseconds ti
 
 void listener::close() noexcept {
     auto& self = *impl_;
-    bool notify = false;
+    native_socket listen_sock = detail::invalid_socket;
+    native_socket wake_writer = detail::invalid_socket;
     {
         std::lock_guard<std::mutex> lock(self.mutex);
-        if (!self.closed) {
-            self.closed = true;
-            notify = true;
+        // Idempotent: only the first caller performs the release. Clearing the
+        // handle under the lock makes a second close() (and the destructor
+        // fallback) a no-op, so the socket is never closed twice.
+        if (self.closed) {
+            return;
         }
+        self.closed = true;
+        listen_sock = self.sock;
+        self.sock = detail::invalid_socket;
+        wake_writer = self.wake_write;
     }
-    if (notify && self.wake_write != detail::invalid_socket) {
+    // Wake a blocked accept() first so it leaves the select on its own, then
+    // release the listening socket. The header contract requires close() to
+    // free the socket immediately, not at destruction.
+    if (wake_writer != detail::invalid_socket) {
         const char wake = 'q';
-        (void)::send(self.wake_write, &wake, static_cast<int>(sizeof(wake)), 0);
+        (void)::send(wake_writer, &wake, static_cast<int>(sizeof(wake)), 0);
+    }
+    if (listen_sock != detail::invalid_socket) {
+        detail::close_socket(listen_sock);
     }
 }
 

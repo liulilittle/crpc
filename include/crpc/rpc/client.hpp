@@ -148,12 +148,14 @@ struct client_options {
 
 // --- Allocation-free call maps -----------------------------------------------
 //
-// The low-level client used to keep its in-flight set in a `std::unordered_map`
-// and its deadline set in a `std::multimap`. Both allocate a node (and, for the
-// multimap, a header) on every insert, so a call reached the system allocator
-// even when its call slot came from a pool. These two containers provide the
-// exact subset of the STL API the client uses, over a fixed array allocated once
-// at construction, so insert/erase/lookup allocate nothing per call.
+// The low-level client keeps its in-flight set in `stream_map` and its deadline
+// set in `deadline_map` (both defined below). Each provides only the subset of
+// the STL associative API the client needs, backed by a fixed array allocated
+// once at construction and grown on demand, so insert/erase/lookup never reach
+// the system allocator on a call's hot path even when its slot comes from a
+// pool. Fixed-capacity open addressing and an intrusive sorted list are chosen
+// to make per-call allocation zero while preserving the iterator-stability and
+// ordered-iteration behaviour the client relies on.
 //
 // `stream_map` is an open-addressing table keyed by the 31-bit stream id. Stream
 // id 0 is never allocated (`allocate_stream_id` skips it), so 0 is the empty

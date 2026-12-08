@@ -44,6 +44,7 @@
 #endif
 
 #include "test_framework.hpp"
+#include "test_ports.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -134,18 +135,21 @@ constexpr crpc::u64 k_apply = 2;
 constexpr crpc::u64 k_dump = 3;
 constexpr const char* k_service_name = "distributed.tcp-echo";
 
-// Per-process candidate ports. The listener bind is retried by the fixtures,
-// so a collision with another process or another test binary only costs an
-// attempt instead of a failure.
+// Per-process candidate ports from the shared safe window (< 49152). The
+// listener bind is retried by the fixtures, so a collision with another
+// process or another test binary only costs an attempt instead of a failure.
+// The old `% 60000 + 1024` formula could land in the Windows dynamic range.
 crpc::u16 next_port() {
     static std::atomic<unsigned> counter{0};
+    return static_cast<crpc::u16>(crpc_test::test_port_for(
+        static_cast<unsigned>(
 #if defined(_WIN32)
-    static const unsigned base = 20000u + (::GetCurrentProcessId() % 20000u);
+            ::GetCurrentProcessId()
 #else
-    static const unsigned base = 20000u + (static_cast<unsigned>(::getpid()) % 20000u);
+            ::getpid()
 #endif
-    const unsigned value = base + counter.fetch_add(7, std::memory_order_relaxed);
-    return static_cast<crpc::u16>(value % 60000u + 1024u);
+            ),
+        20000u, counter.fetch_add(7, std::memory_order_relaxed)));
 }
 
 // True while a TCP listener is still bound to `ep`. A blocking loopback

@@ -39,8 +39,8 @@
 
 // `crpc/codec.hpp` (included through mvc/router.hpp) defines CRPC_HAVE_RTTI to
 // 1 or 0 and includes the RTTI header when it is 1. The test must be numeric:
-// `defined(CRPC_HAVE_RTTI)` is also true for the value 0, which used to define
-// CRPC_MVC_HAVE_RTTI_ATTRS without the macros behind it existing.
+// `defined(CRPC_HAVE_RTTI)` is also true when the value is 0, and this header
+// requires the RTTI macros to exist before defining CRPC_MVC_HAVE_RTTI_ATTRS.
 #if !defined(CRPC_MVC_HAVE_RTTI_ATTRS)
 #if CRPC_HAVE_RTTI
 #define CRPC_MVC_HAVE_RTTI_ATTRS 1

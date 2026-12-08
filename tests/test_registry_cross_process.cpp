@@ -12,14 +12,11 @@
 //     nothing to stdout;
 //   * inherited stdin at EOF: the child never reads stdin, and the parent gives
 //     it a dedicated pipe anyway.
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 
 #if !defined(_WIN32)
-#include <netinet/in.h>
-#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -47,7 +44,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <winsock2.h>
 #endif
 
 namespace cl = crpc::cluster;
@@ -69,56 +65,6 @@ crpc::u64 fnv1a(const std::string& value) {
         hash *= 1099511628211ull;
     }
     return hash;
-}
-
-// The port candidate sequence: deterministic per process so two cases do not
-// deliberately choose the same port.
-crpc::u16 next_port() {
-    static std::atomic<unsigned> counter{0};
-#if defined(_WIN32)
-    static const unsigned base = 32000u + (::GetCurrentProcessId() % 20000u);
-#else
-    static const unsigned base = 32000u + (static_cast<unsigned>(::getpid()) % 20000u);
-#endif
-    const unsigned value = base + counter.fetch_add(19, std::memory_order_relaxed);
-    return static_cast<crpc::u16>(value % 60000u + 1024u);
-}
-
-// Probes whether a TCP port is free by asking the kernel to bind it. This is
-// the only way a fixed-port case can avoid a race: the parent's service and the
-// child's client are separate processes, and two runs that picked the same
-// candidate would otherwise make `host.start()` fail intermittently.
-[[nodiscard]] bool port_is_free(crpc::u16 port) {
-#if defined(_WIN32)
-    (void)port;
-    return true;
-#else
-    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        return false;
-    }
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    const bool free = ::bind(fd, reinterpret_cast<sockaddr*>(&addr),
-                             sizeof(addr)) == 0;
-    (void)::close(fd);
-    return free;
-#endif
-}
-
-// The next candidate port that is actually free. Only probes when the platform
-// can do so; on Windows the candidate is returned unchanged, preserving the
-// original behaviour there.
-crpc::u16 next_free_port() {
-    for (int attempt = 0; attempt < 64; ++attempt) {
-        const crpc::u16 candidate = next_port();
-        if (port_is_free(candidate)) {
-            return candidate;
-        }
-    }
-    return next_port();
 }
 
 #if defined(_WIN32)
@@ -289,7 +235,11 @@ struct hosted_service {
         state_dir = fs::path(dir);
         cl::registry_service_config config;
         config.state_dir = state_dir;
-        config.listen = crpc::endpoint::tcp("127.0.0.1", next_free_port());
+        // Port 0: the kernel assigns a free loopback port and the service
+        // reports the real bound endpoint via bound_endpoint(); the spawned
+        // child receives that exact number. No bind probe (TOCTOU) and no
+        // fixed port window (which can land in the Windows dynamic range).
+        config.listen = crpc::endpoint::tcp("127.0.0.1", 0);
         config.backend = backend.get();
         cl::acl_rule rule;
         rule.token_hash = fnv1a(token);

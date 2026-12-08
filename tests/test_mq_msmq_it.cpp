@@ -567,7 +567,9 @@ CRPC_TEST(msmq_it_transactional_receive_commit_consumes_and_abort_requeues) {
     auto third = recv_q.value()->receive(std::chrono::seconds(5), *rx2.value());
     CRPC_CHECK(third.ok());
     if (!third || !third.value().present) {
-        CRPC_CHECK(true);
+        // A committed transactional receive must find the re-queued message;
+        // otherwise the abort-then-restore contract is broken.
+        CRPC_CHECK(third.ok() && third.value().present);
         return;
     }
     CRPC_CHECK_EQ(body.size(), third.value().msg.body.size());

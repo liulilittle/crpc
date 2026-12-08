@@ -27,6 +27,11 @@ namespace crpc {
 namespace obs {
 namespace {
 
+// A5-05: monotonic submit counter, used as the sink's wait predicate so a
+// notify arriving just before the sink parks cannot be lost. File-static; no
+// change to the public logger layout is needed.
+std::atomic<std::uint64_t> g_submitted_records{0};
+
 thread_local log_ring* g_thread_ring = nullptr;
 // The generation this thread's cached ring was registered under. reset()
 // bumps the logger's global generation; a mismatch on the hot path means the
@@ -390,6 +395,8 @@ void logger::submit(const log_record& record) noexcept {
             g_thread_ring->push(
                 record,
                 static_cast<overflow_policy>(overflow_.load(std::memory_order_relaxed)));
+            g_submitted_records.fetch_add(1, std::memory_order_release);
+            wait_cv_.notify_one();
             return;
         }
         // Contract violation in progress: reset() ran on another thread and
@@ -406,6 +413,8 @@ void logger::submit(const log_record& record) noexcept {
         return;
     }
     ring->push(record, static_cast<overflow_policy>(overflow_.load(std::memory_order_relaxed)));
+    g_submitted_records.fetch_add(1, std::memory_order_release);
+    wait_cv_.notify_one();
 }
 
 bool logger::add_field(log_record& record, std::string_view key,
@@ -457,17 +466,32 @@ void logger::ensure_drain_buffer() noexcept {
 }
 
 void logger::sink_loop() noexcept {
-    while (running_.load(std::memory_order_acquire)) {
+    // A5-05: park on a predicate tied to a monotonic submit counter instead of
+    // polling at a fixed 1 ms. submit() bumps the counter after a successful
+    // push and signals; the predicate makes the handoff loss-free even if the
+    // notify lands just before the sink parks. A bounded 50 ms poll remains as
+    // a fallback (20 wakeups/s instead of 1000 for an idle sink), and shutdown
+    // wakes the sink immediately.
+    for (;;) {
+        const std::uint64_t before = g_submitted_records.load(std::memory_order_acquire);
         bool drained = false;
         try {
             drained = drain_all();
         } catch (...) {
             batch_.clear();
         }
-        if (!drained) {
-            std::unique_lock<std::mutex> lock(wait_mutex_);
-            wait_cv_.wait_for(lock, std::chrono::milliseconds(1));
+        if (drained) {
+            continue;
         }
+
+        std::unique_lock<std::mutex> lock(wait_mutex_);
+        if (!running_.load(std::memory_order_acquire)) {
+            break;
+        }
+        wait_cv_.wait_for(lock, std::chrono::milliseconds(50), [this, before] {
+            return !running_.load(std::memory_order_acquire) ||
+                   g_submitted_records.load(std::memory_order_acquire) != before;
+        });
     }
 
     try {

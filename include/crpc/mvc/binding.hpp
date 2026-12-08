@@ -47,8 +47,8 @@
 
 // `crpc/codec.hpp` (included above) is the single authority: it defines
 // CRPC_HAVE_RTTI to 1 or 0. A numeric test is required because `defined()` is
-// true for the value 0 as well, which used to pull in <rtti/reflection.hpp> in
-// builds without RTTI and fail with a missing header.
+// also true when the value is 0; a build without RTTI must not include
+// <rtti/reflection.hpp>.
 #if CRPC_HAVE_RTTI
 #include <rtti/reflection.hpp>
 #endif

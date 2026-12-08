@@ -14,6 +14,11 @@ namespace db {
 namespace mongo {
 namespace {
 
+// A rogue server chooses this number; without a client cap a single exchange
+// can consume minutes of CPU in pbkdf2_sha256. Real servers ask for 4096 to
+// 150000 iterations, so 1e6 leaves headroom while bounding the work.
+constexpr std::uint32_t kMaxIterations = 1000000u;
+
 // One overload: a std::string converts to string_view implicitly, and two overloads made
 // every call with a std::string ambiguous.
 [[nodiscard]] span<const std::byte> bytes_of(std::string_view text) noexcept {
@@ -154,7 +159,7 @@ result<std::string> scram_client::on_server_first(std::string_view payload) {
                              "a SCRAM iteration count is not a number"};
         }
         const std::uint32_t digit = static_cast<std::uint32_t>(c - '0');
-        if (iterations > (100000000u - digit) / 10u) {
+        if (iterations > (UINT32_MAX - digit) / 10u) {
             return rpc_error{rpc_code::protocol_error, "a SCRAM iteration count overflows"};
         }
         iterations = iterations * 10u + digit;
@@ -164,6 +169,14 @@ result<std::string> scram_client::on_server_first(std::string_view payload) {
     if (iterations < 4096) {
         return rpc_error{rpc_code::failed_precondition,
                          "the server asked for fewer SCRAM iterations than the minimum"};
+    }
+    // An untrusted server can name an arbitrary iteration count and turn one
+    // authentication attempt into minutes of PBKDF2 on the client. Cap it: real
+    // servers use 4096..150000, so 1e6 leaves ample headroom while bounding the
+    // work a rogue server can demand to roughly one second.
+    if (iterations > kMaxIterations) {
+        return rpc_error{rpc_code::failed_precondition,
+                         "the server asked for more SCRAM iterations than the client allows"};
     }
     iterations_ = iterations;
 

@@ -4,9 +4,10 @@
 // queues, a future WebSocket layer) needs the same four operations on a
 // transport: read N bytes, read whatever is available, write all bytes, close.
 // `net::channel` is the single spelling of that contract. The database layer
-// historically owned its own copy (`crpc::db::channel`); it now derives from
-// this type, and a concrete socket transport (`net::tcp_stream`) implements the
-// contract directly, so the knowledge of how a stream behaves is defined once.
+// uses `crpc::db::channel`, which derives from this type and pins the semantics
+// a database connection needs; a concrete socket transport
+// (`net::tcp_stream`) implements the contract directly, so the knowledge of how
+// a stream behaves is defined once.
 //
 // Read contract
 // -------------

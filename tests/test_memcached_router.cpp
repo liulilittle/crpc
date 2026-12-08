@@ -1,4 +1,4 @@
-// CRPC -- memcached router tests.
+﻿// CRPC -- memcached router tests.
 //
 // Two properties matter and both are testable without a server: a key must go to
 // the server the ring chose, and a fan-out must never turn a failure into a
@@ -566,9 +566,10 @@ CRPC_TEST(router_failed_probe_keeps_node_dead) {
                   static_cast<int>(health[1].condition));
     CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::connection_refused),
                   static_cast<int>(health[1].last_error));
-    // The cooldown restarts after a failed probe, so a probe of a still-down
-    // node cannot spin.
-    CRPC_CHECK(health[1].retry_in.count() >= 0);
+    // The rig uses a zero cooldown, so a failed probe leaves retry_in at
+    // exactly zero (not a signed-type tautology like `>= 0`). This pins the
+    // reported value to the configured cooldown.
+    CRPC_CHECK_EQ(std::int64_t{0}, static_cast<std::int64_t>(health[1].retry_in.count()));
     const std::ptrdiff_t owner = r.instance->owner_of(key);
     CRPC_CHECK(owner >= 0);
     CRPC_CHECK(owner != 1);
@@ -647,3 +648,4 @@ CRPC_TEST(router_all_dead_reports_unavailable_without_looping) {
 }
 
 CRPC_TEST_MAIN()
+

@@ -2,8 +2,11 @@
 #include <crpc/runtime.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <map>
+#include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -35,6 +38,72 @@ struct inbox_entry {
     runtime::drop_fn drop = nullptr;
 };
 
+// A5-06: the timer wheel keeps two node-based containers (an ordered map by
+// deadline and a hash index by key). Every arm+cancel used to allocate and free
+// two nodes. This pool recycles erased nodes so the steady-state hot path
+// performs no heap allocation, while keeping the two containers' semantics
+// and the single timer_mutex unchanged.
+template <class Node>
+class recycled_node_allocator {
+public:
+    using value_type = Node;
+
+    recycled_node_allocator() noexcept = default;
+    template <class U>
+    recycled_node_allocator(const recycled_node_allocator<U>&) noexcept {}
+
+    Node* allocate(std::size_t n) {
+        if (n == 1) {
+            void* p = pool_.pop();
+            if (p != nullptr) {
+                return static_cast<Node*>(p);
+            }
+        }
+        return static_cast<Node*>(::operator new(n * sizeof(Node)));
+    }
+
+    void deallocate(Node* p, std::size_t n) noexcept {
+        if (n == 1) {
+            pool_.push(p);
+        } else {
+            ::operator delete(p);
+        }
+    }
+
+    template <class U>
+    bool operator==(const recycled_node_allocator<U>&) const noexcept { return true; }
+    template <class U>
+    bool operator!=(const recycled_node_allocator<U>&) const noexcept { return false; }
+
+private:
+    struct free_list {
+        std::atomic<void*> head{nullptr};
+
+        void push(void* p) noexcept {
+            void* h = head.load(std::memory_order_relaxed);
+            do {
+                *reinterpret_cast<void**>(p) = h;
+            } while (!head.compare_exchange_weak(h, p, std::memory_order_release,
+                                                 std::memory_order_relaxed));
+        }
+        void* pop() noexcept {
+            void* h = head.load(std::memory_order_acquire);
+            while (h != nullptr) {
+                void* next = *reinterpret_cast<void**>(h);
+                if (head.compare_exchange_weak(h, next, std::memory_order_relaxed,
+                                               std::memory_order_acquire)) {
+                    return h;
+                }
+            }
+            return nullptr;
+        }
+    };
+    static free_list pool_;
+};
+
+template <class Node>
+typename recycled_node_allocator<Node>::free_list recycled_node_allocator<Node>::pool_;
+
 struct timer_entry {
     void* key = nullptr;
     runtime::timer_fn fn = nullptr;
@@ -43,6 +112,13 @@ struct timer_entry {
     // while run_timers() invokes the callback after popping it.
     std::shared_ptr<void> keep;
 };
+
+using timer_map = std::map<std::pair<std::uint64_t, std::uint64_t>, timer_entry,
+                           std::less<>,
+                           recycled_node_allocator<std::pair<const std::pair<std::uint64_t, std::uint64_t>, timer_entry>>>;
+using timer_index_map = std::unordered_map<void*, std::pair<std::uint64_t, std::uint64_t>,
+                                           std::hash<void*>, std::equal_to<void*>,
+                                           recycled_node_allocator<std::pair<void* const, std::pair<std::uint64_t, std::uint64_t>>>>;
 
 } // namespace
 
@@ -65,8 +141,8 @@ struct runtime::impl {
 
     // Timer wheel.
     mutable std::mutex timer_mutex;
-    std::map<std::pair<std::uint64_t, std::uint64_t>, timer_entry> timers;
-    std::unordered_map<void*, std::pair<std::uint64_t, std::uint64_t>> timer_index;
+    timer_map timers;
+    timer_index_map timer_index;
     std::uint64_t timer_seq = 0;
 
     // Doorbell.

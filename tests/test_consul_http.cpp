@@ -27,7 +27,17 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "test_framework.hpp"
+#include "test_ports.hpp"
 
 #include <crpc/cluster/consul_http.hpp>
 #include <crpc/cluster/kv_store.hpp>
@@ -1234,12 +1244,22 @@ CRPC_TEST(bound_endpoint_reports_actual_port) {
     CRPC_CHECK(bound.valid());
     CRPC_CHECK(bound.port() != 0);
 
-    // A fixed port is echoed unchanged.
+    // A fixed port is echoed unchanged. Use a process-unique port from the
+    // shared safe window (< 49152) so parallel `ctest` runs cannot collide.
+    const crpc::u16 fixed_port = static_cast<crpc::u16>(crpc_test::test_port_for(
+        static_cast<unsigned>(
+#if defined(_WIN32)
+            ::GetCurrentProcessId()
+#else
+            ::getpid()
+#endif
+            ),
+        31000u, 41u));
     cl::registry_service_config fixed_cfg;
     fixed_cfg.state_dir = std::string(state_dir.str()) + "-fixed";
     auto fixed_backend = std::make_unique<tcp_backend>();
     fixed_cfg.backend = fixed_backend.get();
-    fixed_cfg.listen = crpc::endpoint::tcp("127.0.0.1", 30041);
+    fixed_cfg.listen = crpc::endpoint::tcp("127.0.0.1", fixed_port);
     fixed_cfg.kv = store.get();
     fixed_cfg.registry.admin_token = "admin-secret";
     auto fixed_service =
@@ -1250,7 +1270,7 @@ CRPC_TEST(bound_endpoint_reports_actual_port) {
     CRPC_CHECK(fixed_server != nullptr);
     CRPC_CHECK(fixed_server->start().ok());
     fixed_service->set_server(std::move(fixed_server));
-    CRPC_CHECK_EQ(30041u, fixed_service->bound_endpoint().port());
+    CRPC_CHECK_EQ(static_cast<crpc::u16>(fixed_port), fixed_service->bound_endpoint().port());
 
     (void)fs::remove_all(state_dir);
     (void)fs::remove_all(fs::path(std::string(state_dir.str()) + "-fixed"));

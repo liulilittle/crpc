@@ -13,6 +13,12 @@ using dedup_lease = dedup_table::lease;
 
 namespace {
 
+// A hostile response can claim up to 65535 metadata entries in ~262 KiB.
+// Bounded work on the reader thread matters more than accepting the rare
+// error that actually carries thousands of entries; real errors carry a
+// handful. Matching encode_response's clamp keeps both ends consistent.
+constexpr u16 kMaxMetadataEntries = 4096u;
+
 void append_u16(buffer& out, u16 value) {
     std::byte tmp[2];
     endian::store_le16(tmp, value);
@@ -160,10 +166,11 @@ status encode_response(rpc_code code, const rpc_error& error, span<const std::by
     }
 
     const u16 meta_count = clamp_u16(error.metadata.size());
-    append_u16(out, meta_count);
+    const u16 encoded_count = meta_count < kMaxMetadataEntries ? meta_count : kMaxMetadataEntries;
+    append_u16(out, encoded_count);
     std::size_t written = 0;
     for (const auto& entry : error.metadata) {
-        if (written >= meta_count) {
+        if (written >= encoded_count) {
             break;
         }
         ++written;
@@ -209,7 +216,7 @@ status decode_response(span<const std::byte> in, rpc_code& code, rpc_error& erro
             return status{rpc_code::decode_error};
         }
         rpc_error decoded;
-        if (raw_code > static_cast<u64>(rpc_code::application)) {
+        if (raw_code > static_cast<u64>(rpc_code::permission_denied)) {
             decoded.metadata.set("crpc.raw_code", std::to_string(raw_code));
             decoded.code = rpc_code::internal;
         } else {
@@ -231,6 +238,9 @@ status decode_response(span<const std::byte> in, rpc_code& code, rpc_error& erro
 
         u16 meta_count = 0;
         if (!reader.get_u16(meta_count)) {
+            return status{rpc_code::decode_error};
+        }
+        if (meta_count > kMaxMetadataEntries) {
             return status{rpc_code::decode_error};
         }
         for (u16 i = 0; i < meta_count; ++i) {
