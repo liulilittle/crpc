@@ -77,25 +77,21 @@ public:
 
 private:
     struct free_list {
-        std::atomic<void*> head{nullptr};
+        mutable std::mutex m;
+        void* head = nullptr;
 
         void push(void* p) noexcept {
-            void* h = head.load(std::memory_order_relaxed);
-            do {
-                *reinterpret_cast<void**>(p) = h;
-            } while (!head.compare_exchange_weak(h, p, std::memory_order_release,
-                                                 std::memory_order_relaxed));
+            std::lock_guard<std::mutex> lk(m);
+            *reinterpret_cast<void**>(p) = head;
+            head = p;
         }
         void* pop() noexcept {
-            void* h = head.load(std::memory_order_acquire);
-            while (h != nullptr) {
-                void* next = *reinterpret_cast<void**>(h);
-                if (head.compare_exchange_weak(h, next, std::memory_order_relaxed,
-                                               std::memory_order_acquire)) {
-                    return h;
-                }
+            std::lock_guard<std::mutex> lk(m);
+            void* h = head;
+            if (h != nullptr) {
+                head = *reinterpret_cast<void**>(h);
             }
-            return nullptr;
+            return h;
         }
     };
     static free_list pool_;
