@@ -156,7 +156,7 @@ API 地图、快速开始、异步模型、错误处理与已知限制见
 | 领域 | DDD/CQRS：实体、聚合、仓储、工作单元 | `domain/entity.hpp`、`domain/repository.hpp`、`domain/unit_of_work.hpp` |
 | 模式 | 约束检查、memento、带版本值 | `pattern/constraint.hpp`、`pattern/memento.hpp` |
 | Proactor/reactor | 完成驱动（proactor）与就绪驱动（reactor）的 I/O，基于 `io::` 契约 | `proactor/proactor.hpp`、`reactor/reactor.hpp` |
-| 内存 | arena、对象池、池分配器 | `memory/arena.hpp`、`memory/object_pool.hpp` |
+| 内存 | arena、对象池、池分配器 | `memory/arena.hpp`、`memory/arena_resource.hpp`、`memory/object_pool.hpp`、`memory.hpp` |
 | 锁 | 本地锁守卫辅助 | `lock/local_lock.hpp` |
 | 切面 | before/after/around 通知链 | `aspect/aspect.hpp` |
 | Actor | 类型化 actor 生命周期与有界邮箱 | `actor/actor.hpp`、`actor/mailbox.hpp` |
@@ -330,8 +330,10 @@ target 为 `crpc_mpmc`（`add_library(crpc_mpmc INTERFACE)`，`CMakeLists.txt:18
 ### `crpc/memory`
 
 - [`memory/arena.hpp`](../../include/crpc/memory/arena.hpp)
+- [`memory/arena_resource.hpp`](../../include/crpc/memory/arena_resource.hpp)
 - [`memory/object_pool.hpp`](../../include/crpc/memory/object_pool.hpp)
 - [`memory/pool_allocator.hpp`](../../include/crpc/memory/pool_allocator.hpp)
+- [`memory.hpp`](../../include/crpc/memory.hpp)
 
 ### `crpc/mq`
 

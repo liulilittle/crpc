@@ -132,7 +132,7 @@ HTTPS is therefore verified for this configuration.
 
 **Exceptions.** Headers build without them; the library does not.
 
-- *Prebuilt library, `CRPC_HAVE_RTTI=0`:* all public headers (251 at the time of writing) compile with `-fno-exceptions` and with MSVC `/EHs-c-`. The library itself must be the default exception-enabled build; only the consumer switches exceptions off.
+- *Prebuilt library, `CRPC_HAVE_RTTI=0`:* all public headers (253 at the time of writing) compile with `-fno-exceptions` and with MSVC `/EHs-c-`. The library itself must be the default exception-enabled build; only the consumer switches exceptions off.
 - *Rebuilding the library without exceptions is not supported:* 30 of the 205 `src/` TUs contain a `try` statement together with a `catch (` handler (the count is taken after comments and string literals are stripped; e.g. `src/observability/log.cpp` try `:291` / catch `:293`, `src/rpc/dispatcher.cpp` try `:417` / catch `:597`, `src/c_api.cpp` try `:248` / catch `:291`, `src/io/iocp_backend.cpp` try `:1388` / catch `:1391`; MSVC names the offending line). Per-target failure counts are measured separately, because they depend on the toolchain: `src/io/iocp_backend.cpp` is an empty TU only on **non-Windows** GCC, and `src/io/tls_openssl.cpp`'s `catch` is preprocessed out without OpenSSL. CMake has no switch that removes exception handling.
 - *`CRPC_RTTI_DIR` + `-fno-exceptions`:* fails at the header stage, before any `src/` file: MSVC reports C4530 (C2220 under `/WX`) at the `try` on `rtti/convert.hpp:2597`, GCC reports "exception handling disabled" at the `catch` on `:2599`.
 
@@ -153,12 +153,12 @@ Two consistency requirements, neither of which a build error can enforce for you
 `CRPC_HAVE_RTTI` means "the rtti reflection library is available", not compiler RTTI; the two are orthogonal. With no reflection checkout it is `0`: text/schema codecs are not registered, MVC field-attribute macros are undefined, and MVC binding returns `failed_precondition` (HTTP 409) "binding requires the RTTI dependency" (`mvc/binding.hpp:533`).
 
 ```bat
-rem MSVC: 251 public headers, no exceptions, no compiler RTTI, warnings are errors.
+rem MSVC: 253 public headers, no exceptions, no compiler RTTI, warnings are errors.
 for /r include %f in (*.hpp *.h) do @cl /nologo /std:c++17 /EHs-c- /GR- /W4 /WX /TP /Zs /I include %f
 ```
 
 ```sh
-# GCC: 251 public headers, no exceptions, warnings are errors.
+# GCC: 253 public headers, no exceptions, warnings are errors.
 find include -name '*.hpp' -o -name '*.h' | while read -r f; do
   g++ -std=c++17 -fsyntax-only -Wall -Wextra -Wpedantic -Werror \
       -fno-exceptions -I include "$f" || echo "FAIL $f"

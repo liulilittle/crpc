@@ -31,6 +31,7 @@
 | 20 | [IPC：共享内存、环形缓冲、SPSC 队列、通道](ipc.zh-CN.md) |
 | 21 | [推送流：stream_state/reader/writer 与传输边界](stream.zh-CN.md) |
 | 22 | [Sagas：以补偿承载的长时事务](saga.zh-CN.md) |
+| 23 | [内存分配器](memory.zh-CN.md) |
 
 ## 阅读顺序
 

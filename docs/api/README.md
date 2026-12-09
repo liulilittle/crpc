@@ -170,7 +170,7 @@ for and the headers to start from.
 | Domain | DDD/CQRS: entity, aggregate, repository, unit of work | `domain/entity.hpp`, `domain/repository.hpp`, `domain/unit_of_work.hpp` |
 | Patterns | constraint checking, memento, versioned values | `pattern/constraint.hpp`, `pattern/memento.hpp` |
 | Proactor/reactor | completion-driven (`proactor`) and readiness-driven (`reactor`) I/O over the `io::` contract | `proactor/proactor.hpp`, `reactor/reactor.hpp` |
-| Memory | arena, object pool, pool allocator | `memory/arena.hpp`, `memory/object_pool.hpp` |
+| Memory | arena, object pool, pool allocator, pmr resource | `memory/arena.hpp`, `memory/arena_resource.hpp`, `memory/object_pool.hpp`, `memory.hpp` |
 | Locking | local lock guard helpers | `lock/local_lock.hpp` |
 | Aspect | before/after/around advice chain | `aspect/aspect.hpp` |
 | Actor | typed actor lifecycle and bounded mailbox | `actor/actor.hpp`, `actor/mailbox.hpp` |
@@ -351,8 +351,10 @@ without registering it here fails the suite.
 ### `crpc/memory`
 
 - [`memory/arena.hpp`](../../include/crpc/memory/arena.hpp)
+- [`memory/arena_resource.hpp`](../../include/crpc/memory/arena_resource.hpp)
 - [`memory/object_pool.hpp`](../../include/crpc/memory/object_pool.hpp)
 - [`memory/pool_allocator.hpp`](../../include/crpc/memory/pool_allocator.hpp)
+- [`memory.hpp`](../../include/crpc/memory.hpp)
 
 ### `crpc/mq`
 

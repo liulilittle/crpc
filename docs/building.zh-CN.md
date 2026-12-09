@@ -86,7 +86,7 @@ export CRPC_COROCC_DIR=/path/to/corocc
 
 **异常。** 公共头可在无异常下构建；库本身不行。
 
-- *使用预编译库、`CRPC_HAVE_RTTI=0`：* 所有公共头（写作时为 251 个）都可用 `-fno-exceptions` 与 MSVC `/EHs-c-` 编译。库本身必须是默认的启用异常构建；只有消费方关闭异常。
+- *使用预编译库、`CRPC_HAVE_RTTI=0`：* 所有公共头（写作时为 253 个）都可用 `-fno-exceptions` 与 MSVC `/EHs-c-` 编译。库本身必须是默认的启用异常构建；只有消费方关闭异常。
 - *在无异常下重建库不受支持：* `src/` 的 205 个 TU 中有 30 个同时含 `try` 语句与 `catch (` 处理器（计数口径：剥掉注释与字符串字面量后统计；例如 `src/observability/log.cpp` try `:291` / catch `:293`、`src/rpc/dispatcher.cpp` try `:417` / catch `:597`、`src/c_api.cpp` try `:248` / catch `:291`、`src/io/iocp_backend.cpp` try `:1388` / catch `:1391`；MSVC 报的是 `try` 所在行）。逐目标的失败数单独测量，取决于工具链：`src/io/iocp_backend.cpp` 只在**非 Windows** GCC 上是空 TU，`src/io/tls_openssl.cpp` 的 `catch` 在没有 OpenSSL 时被预处理掉。CMake 没有移除异常处理的开关。
 - *`CRPC_RTTI_DIR` + `-fno-exceptions`：* 在**头阶段**失败（早于任何 `src/` 文件）：MSVC 在 `rtti/convert.hpp:2597` 的 `try` 报 C4530（`/WX` 下为 C2220），GCC 在 `:2599` 的 `catch` 报 "exception handling disabled"。
 
@@ -107,12 +107,12 @@ export CRPC_COROCC_DIR=/path/to/corocc
 `CRPC_HAVE_RTTI` 的含义是「rtti 反射库可用」，不是编译器 RTTI；两者正交。没有反射仓库时它为 `0`：文本/模式编解码器不注册，MVC 字段 attribute 宏不定义，MVC 绑定返回 `failed_precondition`（HTTP 409）"binding requires the RTTI dependency"（`mvc/binding.hpp:533`）。
 
 ```bat
-rem MSVC：251 个公共头、无异常、无编译器 RTTI、告警即错误。
+rem MSVC：253 个公共头、无异常、无编译器 RTTI、告警即错误。
 for /r include %f in (*.hpp *.h) do @cl /nologo /std:c++17 /EHs-c- /GR- /W4 /WX /TP /Zs /I include %f
 ```
 
 ```sh
-# GCC：251 个公共头、无异常、告警即错误。
+# GCC：253 个公共头、无异常、告警即错误。
 find include -name '*.hpp' -o -name '*.h' | while read -r f; do
   g++ -std=c++17 -fsyntax-only -Wall -Wextra -Wpedantic -Werror \
       -fno-exceptions -I include "$f" || echo "FAIL $f"
