@@ -270,19 +270,19 @@ CRPC_TEST(log_hot_path_latency_and_relative_cost) {
     samples.reserve(sample_count);
 
     std::uint64_t sink = 0;
-    // Baseline for the relative cost gate: run the empty loop 5 times and keep
-    // the minimum so a single slow tick cannot make a healthy log path look
-    // expensive. The ratio already absorbs a slow or contended machine: a
-    // machine that is 3x slower slows both loops down. Only the constant factor
-    // of logging is pinned.
-    double min_baseline_ns_per_op = 0.0;
+    // Baseline for the relative cost gate: run the empty loop 5 times and take
+    // the median. The median absorbs a single slow tick without the downward
+    // bias a minimum accumulates when the clock jitters, so the ratio does not
+    // manufacture a false regression on a contended machine. The ratio already
+    // absorbs a slow or contended machine: a machine that is 3x slower slows
+    // both loops down. Only the constant factor of logging is pinned.
+    std::vector<double> baseline_samples;
+    baseline_samples.reserve(5);
     for (int baseline_i = 0; baseline_i < 5; ++baseline_i) {
-        const double candidate = time_bulk_baseline(iterations, &sink);
-        min_baseline_ns_per_op =
-            (baseline_i == 0 || candidate < min_baseline_ns_per_op)
-                ? candidate
-                : min_baseline_ns_per_op;
+        baseline_samples.push_back(time_bulk_baseline(iterations, &sink));
     }
+    std::sort(baseline_samples.begin(), baseline_samples.end());
+    const double baseline_ns_per_op = baseline_samples[baseline_samples.size() / 2];
     const bulk_timing bulk = time_bulk_log(iterations);
     sample_per_call(samples, sample_count);
 
@@ -307,16 +307,16 @@ CRPC_TEST(log_hot_path_latency_and_relative_cost) {
     // loop is timer-resolution free, the per-call median carries the clock-read
     // overhead, so the smaller one is the honest bound.
     const double ns_per_call = bulk.ns_per_op < sample_p50 ? bulk.ns_per_op : sample_p50;
-    const double ratio = ns_per_call / (min_baseline_ns_per_op > 0.0 ? min_baseline_ns_per_op : 1.0);
+    const double ratio = ns_per_call / (baseline_ns_per_op > 0.0 ? baseline_ns_per_op : 1.0);
 
     std::printf("hot path: bulk=%.1f ns/call | per-call p50=%.1f ns p99=%.1f ns mean=%.1f ns | "
-                "baseline(min-of-5)=%.2f ns/op | ratio=%.1fx | dropped=%llu | sink=%llu\n",
+                "baseline(median-of-5)=%.2f ns/op | ratio=%.1fx | dropped=%llu | sink=%llu\n",
                 bulk.ns_per_op, sample_p50, sample_p99, sample_mean,
-                min_baseline_ns_per_op, ratio,
+                baseline_ns_per_op, ratio,
                 static_cast<unsigned long long>(bulk.dropped),
                 static_cast<unsigned long long>(sink));
 
-    // (2) relative cost gate against the min-of-5 baseline: the ratio already
+    // (2) relative cost gate against the median-of-5 baseline: the ratio already
     //     absorbs a slow or contended machine. The shape gate above pins the
     //     enabled path's tail relative to its median; no absolute ns floor is
     //     used here.
