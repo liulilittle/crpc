@@ -59,8 +59,16 @@ private:
 
     bool do_is_equal(
         const std::pmr::memory_resource& other) const noexcept override {
+#if (defined(_MSC_VER) && defined(_CPPRTTI)) || defined(__cpp_rtti)
         const auto* rhs = dynamic_cast<const arena_resource*>(&other);
         return rhs != nullptr && rhs->arena_ == arena_;
+#else
+        // Without compiler RTTI we cannot ask `other` whether it is an
+        // arena_resource. Fall back to identity: a resource is equal only to
+        // itself. Cross-instance equality on a shared arena is available in
+        // RTTI-enabled builds (the documented default).
+        return this == &other;
+#endif
     }
 
     arena* arena_;

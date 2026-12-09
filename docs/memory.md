@@ -70,7 +70,10 @@ It is header-only, borrows (does not own) the arena, and is non-copyable.
 `allocate()` turns an arena `nullptr` (including a zero-byte request) into
 `std::bad_alloc`, as `std::pmr::memory_resource` requires. `deallocate()` is a
 no-op; `is_equal()` compares the underlying arena pointer, so two resources on
-the same arena are equal.
+the same arena are equal. In builds without compiler RTTI (`/GR-`, `-fno-rtti`)
+cross-instance identity cannot be recovered, so `is_equal()` falls back to
+object identity (a resource equals only itself); the arena-borrow and lifetime
+rules are unchanged.
 
 ## object_pool: fixed-size object reuse
 

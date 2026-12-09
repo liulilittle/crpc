@@ -55,7 +55,7 @@ std::pmr::map<int, std::pmr::string> m(&resource);
 m[1] = "one";
 ```
 
-它是 header-only，借用（不拥有）arena，不可拷贝。`allocate()` 把 arena 的 `nullptr`（含零字节请求）转换为 `std::bad_alloc`，符合 `std::pmr::memory_resource` 契约。`deallocate()` 为空操作；`is_equal()` 比较底层 arena 指针，因此同一 arena 上的两个 resource 相等。
+它是 header-only，借用（不拥有）arena，不可拷贝。`allocate()` 把 arena 的 `nullptr`（含零字节请求）转换为 `std::bad_alloc`，符合 `std::pmr::memory_resource` 契约。`deallocate()` 为空操作；`is_equal()` 比较底层 arena 指针，因此同一 arena 上的两个 resource 相等；在无编译器 RTTI 的构建（`/GR-`、`-fno-rtti`）中无法恢复跨实例类型，`is_equal()` 退化为对象身份比较（resource 只等于自身），借用与生命周期规则不变。
 
 ## object_pool：固定大小对象复用
 
