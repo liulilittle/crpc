@@ -494,6 +494,77 @@ CRPC_TEST(ws_stream_abort_closes_channel) {
     CRPC_CHECK(env.chan->closed);
 }
 
+// S2-01: bytes that arrived together with the 101 Upgrade response (the
+// handshake read-ahead "leftover") are fed to the decoder in the constructor.
+// A complete frame in that segment must survive all the way to recv(); it must
+// not be decoded into a discarded temporary.
+CRPC_TEST(ws_stream_prefetched_data_frame_is_delivered) {
+    const std::string leftover = masked_frame(opcode::text, "HELLO");
+    auto link = std::make_unique<fake_channel>();
+    fake_channel* chan = link.get();
+    stream_options opt;
+    opt.is_client = false;
+    stream s(std::move(link), opt, as_bytes(leftover));
+    result<event> ev = s.recv();
+    CRPC_CHECK(ev.ok());
+    if (!ev.ok()) {
+        return;
+    }
+    CRPC_CHECK_EQ(event::kind::message, ev.value().type);
+    CRPC_CHECK_EQ(opcode::text, ev.value().op);
+    CRPC_CHECK_EQ("HELLO", ev.value().data);
+    CRPC_CHECK(chan->to_peer.empty());
+}
+
+// S2-01: a control frame in the read-ahead segment must not be lost either.
+// It must take the normal control-frame path: a Ping is answered with a Pong
+// carrying the same payload and surfaced as a `ping` event.
+CRPC_TEST(ws_stream_prefetched_ping_is_delivered_and_answered) {
+    const std::string leftover = masked_frame(opcode::ping, "PING");
+    auto link = std::make_unique<fake_channel>();
+    fake_channel* chan = link.get();
+    stream_options opt;
+    opt.is_client = false;
+    stream s(std::move(link), opt, as_bytes(leftover));
+    result<event> ev = s.recv();
+    CRPC_CHECK(ev.ok());
+    if (!ev.ok()) {
+        return;
+    }
+    CRPC_CHECK_EQ(event::kind::ping, ev.value().type);
+    CRPC_CHECK_EQ("PING", ev.value().data);
+    const std::vector<decoded_frame> written = parse_written(chan->to_peer, false);
+    CRPC_CHECK_EQ(1u, written.size());
+    CRPC_CHECK_EQ(opcode::pong, written[0].op);
+    CRPC_CHECK_EQ("PING", written[0].payload);
+}
+
+// S2-01: a Close frame in the read-ahead segment must also be handled by the
+// normal path (matching Close echoed, `closed` event with the peer's code),
+// not shoved straight into next_event bypassing the two-way Close handshake.
+CRPC_TEST(ws_stream_prefetched_close_is_delivered) {
+    const std::string leftover =
+        masked_frame(opcode::close, std::string("\x03\xe8" "bye", 5));
+    auto link = std::make_unique<fake_channel>();
+    fake_channel* chan = link.get();
+    stream_options opt;
+    opt.is_client = false;
+    stream s(std::move(link), opt, as_bytes(leftover));
+    result<event> ev = s.recv();
+    CRPC_CHECK(ev.ok());
+    if (!ev.ok()) {
+        return;
+    }
+    CRPC_CHECK_EQ(event::kind::closed, ev.value().type);
+    CRPC_CHECK(ev.value().had_code);
+    CRPC_CHECK_EQ(1000u, ev.value().code);
+    CRPC_CHECK_EQ("bye", ev.value().data);
+    const std::vector<decoded_frame> written = parse_written(chan->to_peer, false);
+    CRPC_CHECK_EQ(1u, written.size());
+    CRPC_CHECK_EQ(opcode::close, written[0].op);
+    CRPC_CHECK_EQ("bye", written[0].payload.substr(2));
+}
+
 } // namespace
 
 CRPC_TEST_MAIN()

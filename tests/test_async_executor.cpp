@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -231,6 +232,85 @@ CRPC_TEST(executor_runs_tasks_in_parallel_with_enough_threads) {
     }
     // With four threads and four blocking tasks, more than one must have overlapped.
     CRPC_CHECK(peak.load(std::memory_order_acquire) > 1);
+}
+
+CRPC_TEST(executor_a_throwing_task_completes_the_future_with_an_error) {
+    // A task that throws a plain C++ exception must not cross the worker
+    // boundary (std::terminate); submit's task lambda stores it as an internal
+    // error with ready=true so get() returns instead of hanging forever.
+    executor pool(one_thread());
+    auto future = pool.submit([]() -> int {
+        throw std::runtime_error("boom-from-worker");
+    });
+    CRPC_CHECK(future.valid());
+    auto value = future.get();
+    CRPC_CHECK(future.ready());
+    CRPC_CHECK_FALSE(value.ok());
+    if (!value.ok()) {
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::internal),
+                      static_cast<int>(value.error().code));
+        CRPC_CHECK(value.error().message.find("boom-from-worker") != std::string::npos);
+    }
+}
+
+namespace {
+
+struct non_std_exception {
+    int tag;
+};
+
+} // namespace
+
+CRPC_TEST(executor_a_non_std_throw_completes_the_future_with_an_error) {
+    // D-FV2-01: the catch(...) branch of submit's task lambda used to set
+    // failed/error but forgot ready=true, so a task throwing a non-std type
+    // left the future pending forever and get() hung. A bounded wait_for is the
+    // regression: it must observe the future ready within a finite window, and
+    // the stored outcome must be the internal error — never deadline_exceeded.
+    executor pool(one_thread());
+    auto future = pool.submit([]() -> int { throw 42; });
+
+    CRPC_CHECK(future.valid());
+    auto outcome = future.wait_for(std::chrono::seconds(2));
+    CRPC_CHECK(future.ready());
+    CRPC_CHECK_FALSE(outcome.ok());
+    if (!outcome.ok()) {
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::internal),
+                      static_cast<int>(outcome.error().code));
+    }
+}
+
+CRPC_TEST(executor_an_unknown_struct_throw_completes_the_future_with_an_error) {
+    // Same D-FV2-01 branch via a user-defined type that shares no base with
+    // std::exception, so only catch(...) can handle it.
+    executor pool(one_thread());
+    auto future = pool.submit([]() -> int { throw non_std_exception{77}; });
+
+    CRPC_CHECK(future.valid());
+    auto outcome = future.wait_for(std::chrono::seconds(2));
+    CRPC_CHECK(future.ready());
+    CRPC_CHECK_FALSE(outcome.ok());
+    if (!outcome.ok()) {
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::internal),
+                      static_cast<int>(outcome.error().code));
+    }
+}
+
+CRPC_TEST(executor_shutdown_from_a_worker_does_not_self_join) {
+    // shutdown() from a worker of the same executor used to self-join and
+    // terminate. It must only signal and return; an external destructor then
+    // joins cleanly. The process surviving to assert here is the regression.
+    std::atomic<int> survived{0};
+    {
+        executor pool(crpc::async::executor_options{2, 16});
+        auto future = pool.submit([&pool, &survived]() -> int {
+            pool.shutdown();
+            survived.store(1, std::memory_order_release);
+            return 1;
+        });
+        (void)future;
+    }
+    CRPC_CHECK_EQ(1, survived.load(std::memory_order_acquire));
 }
 
 CRPC_TEST_MAIN()

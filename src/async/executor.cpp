@@ -52,20 +52,33 @@ void executor::run_worker() {
 }
 
 void executor::shutdown() noexcept {
+    // 1. Signal shutdown unconditionally and idempotently.
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (closed_) {
-            return;
-        }
         closed_ = true;
     }
     cv_.notify_all();
-    for (std::thread& worker : workers_) {
-        if (worker.joinable()) {
-            worker.join();
-        }
+    // 2. A worker must never join itself (join() on self throws system_error
+    //    which, in this noexcept function, would call std::terminate). This
+    //    check runs before call_once, so a worker can never become the join
+    //    executor or waiter. It only signals and returns; the join is finished
+    //    by an external caller (or the destructor). No detach: workers still
+    //    touch this->mutex_ and must be joined before destruction.
+    if (current_executor == this) {
+        return;
     }
-    workers_.clear();
+    // 3. Join exactly once; other external callers block until it completes.
+    //    The join runs outside mutex_ because a finishing worker needs it.
+    //    workers_ is deliberately kept (joinable() is idempotent); the old
+    //    `if (closed_) return;` early exit is removed so that an external
+    //    shutdown/destructor still performs the join after a worker self-shutdown.
+    std::call_once(join_once_, [this] {
+        for (std::thread& worker : workers_) {
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    });
 }
 
 std::size_t executor::pending() const {

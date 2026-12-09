@@ -29,8 +29,15 @@ struct stream::impl {
           peer(std::move(peer_value)),
           decoder(frame_decoder::options{!opt.is_client, opt.max_message_bytes}) {
         if (!leftover.empty()) {
-            decoded_frame ignored;
-            (void)decoder.feed(leftover, ignored);
+            decoded_frame first;
+            if (decoder.feed(leftover, first) == frame_status::frame) {
+                // A whole frame arrived together with the handshake response.
+                // Keep it: next_frame() hands it to recv(), which runs it through
+                // handle_frame() so data and control frames both take the normal
+                // path. Dropping it here loses a frame the peer really sent;
+                // staging it into next_event here would bypass that path.
+                prefetched = std::move(first);
+            }
         }
     }
 
@@ -49,6 +56,7 @@ struct stream::impl {
     std::string fragment;
 
     std::optional<event> next_event;
+    std::optional<decoded_frame> prefetched;
 };
 
 stream::stream(std::unique_ptr<db::channel> link, const stream_options& options)
@@ -65,6 +73,11 @@ stream::stream(std::unique_ptr<db::channel> link, const stream_options& options,
 stream::~stream() { abort(); }
 
 result<decoded_frame> stream::next_frame() {
+    if (impl_->prefetched.has_value()) {
+        decoded_frame frame = std::move(*impl_->prefetched);
+        impl_->prefetched.reset();
+        return frame;
+    }
     for (;;) {
         decoded_frame frame;
         frame_status status =

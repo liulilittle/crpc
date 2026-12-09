@@ -28,6 +28,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
 
 #include <crpc/config.hpp>
 #include <crpc/error.hpp>
@@ -278,6 +279,14 @@ private:
         // reports it. The unchecked form returns the value unchanged rather
         // than invoking undefined behaviour.
         if (divisor == 0) {
+            return value;
+        }
+        // INT64_MIN / -1 is mathematically 2^63, not representable in int64;
+        // the signed division would be undefined behaviour (0xC0000095 on
+        // MSVC, UBSan "signed integer overflow"). Mirror checked_divide's
+        // guard and return the two's-complement wrap value, as every other
+        // wrap_* helper does.
+        if (value == std::numeric_limits<std::int64_t>::min() && divisor == -1) {
             return value;
         }
         return value / divisor;

@@ -11,8 +11,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -49,6 +51,12 @@ struct conn_stats {
     bool fail_ping = false;
     bool fail_rollback = false;
     bool result_closed = false;
+    // S1-P02: when set, `ping()` blocks inside the validation window so a test
+    // can close the pool while the borrow lock is released.
+    std::mutex* ping_mutex = nullptr;
+    std::condition_variable* ping_cv = nullptr;
+    bool* ping_entered = nullptr;
+    bool* ping_proceed = nullptr;
 };
 
 // A cursor over no rows: enough for `execute()` and for a case that only needs a
@@ -96,6 +104,13 @@ public:
 
     crpc::status ping() override {
         ++stats_->pings;
+        if (stats_->ping_mutex != nullptr && stats_->ping_cv != nullptr &&
+            stats_->ping_entered != nullptr && stats_->ping_proceed != nullptr) {
+            std::unique_lock<std::mutex> gate(*stats_->ping_mutex);
+            *stats_->ping_entered = true;
+            stats_->ping_cv->notify_all();
+            stats_->ping_cv->wait(gate, [this] { return *stats_->ping_proceed; });
+        }
         if (stats_->fail_ping) {
             // The server dropped the link. `open` stays true: the connection has
             // not been closed client-side yet, which is exactly what the pool has
@@ -820,6 +835,103 @@ CRPC_TEST(parameter_null_binds_null) {
     CRPC_CHECK_FALSE(text_param.is_null);
     CRPC_CHECK_EQ(static_cast<int>(crpc::db::db_type::text),
                   static_cast<int>(text_param.type));
+}
+
+CRPC_TEST(pool_warmup_borrow_does_not_misjudge_created_as_expired) {
+    // S1-P01: warmup() builds an idle entry but leaves `created` at its default
+    // (epoch). `expired()` compares `now - created >= max_lifetime`, so any
+    // non-zero max_lifetime makes a warmed connection look centuries old and the
+    // first borrow closes it and opens a replacement. min_size warmup is then
+    // defeated: one acquire must reuse the warmed connection (opens stays 1).
+    pool_options options = small_pool();
+    options.min_size = 1;
+    options.max_size = 2;
+    options.max_idle = 2;
+    options.max_lifetime = std::chrono::minutes(30);
+    fake_factory factory;
+    pool connections(options, factory);
+
+    connections.warmup();
+    CRPC_CHECK_EQ(1, factory.opens);
+    CRPC_CHECK_EQ(std::size_t{1}, connections.idle());
+
+    auto lease = connections.acquire();
+    CRPC_CHECK(lease.ok());
+    if (!lease.ok()) {
+        return;
+    }
+    // GREEN: the warmed connection is reused; no second open, no discard.
+    CRPC_CHECK_EQ(1, factory.opens);
+    CRPC_CHECK(lease.value().valid());
+    CRPC_CHECK_EQ(0, factory.total_closes());
+}
+
+CRPC_TEST(pool_ping_window_close_does_not_lease_a_closed_pool) {
+    // S1-P02: acquire() unlocks the mutex around validate_on_borrow's ping and,
+    // after re-locking, only checks `pinged`. If close() runs in that window, a
+    // lease is still handed out even though the pool is closed -- violating P4/P15.
+    // (S6 proved there is no UAF here: the entry was already popped at :285 and
+    // close_idle_locked only walks the idle deque, so it does not touch this
+    // connection. This test asserts only the lease/contract error.)
+    pool_options options = small_pool();
+    options.min_size = 0;
+    options.max_size = 2;
+    options.max_idle = 2;
+    options.validate_on_borrow = true;
+    fake_factory factory;
+    pool connections(options, factory);
+
+    // Establish an idle connection via a normal borrow/release cycle so its
+    // `created` stamp is valid (a warmup() entry would be caught by the S1-P01
+    // expired() bug and never reach the ping branch).
+    {
+        auto first = connections.acquire();
+        CRPC_CHECK(first.ok());
+        if (!first.ok()) {
+            return;
+        }
+        (void)first.value().release();
+    }
+    CRPC_CHECK_EQ(std::size_t{1}, connections.idle());
+
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    bool ping_entered = false;
+    bool ping_proceed = false;
+    conn_stats& warmed = factory.stats(0);
+    warmed.ping_mutex = &gate_mutex;
+    warmed.ping_cv = &gate_cv;
+    warmed.ping_entered = &ping_entered;
+    warmed.ping_proceed = &ping_proceed;
+
+    std::atomic<bool> acquire_ok{false};
+    std::atomic<int> acquire_code{0};
+    std::thread borrower([&] {
+        auto lease = connections.acquire();
+        acquire_ok.store(lease.ok(), std::memory_order_release);
+        if (!lease.ok()) {
+            acquire_code.store(static_cast<int>(lease.error().code),
+                               std::memory_order_release);
+        }
+    });
+
+    {
+        std::unique_lock<std::mutex> gate(gate_mutex);
+        gate_cv.wait(gate, [&] { return ping_entered; });
+    }
+    connections.close();
+    // Release the ping only after close() has set the closed flag.
+    {
+        std::lock_guard<std::mutex> gate(gate_mutex);
+        ping_proceed = true;
+    }
+    gate_cv.notify_all();
+    borrower.join();
+
+    // GREEN: acquire observes the close and fails with shutting_down.
+    CRPC_CHECK_FALSE(acquire_ok.load(std::memory_order_acquire));
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::shutting_down),
+                  acquire_code.load(std::memory_order_acquire));
 }
 
 CRPC_TEST_MAIN()

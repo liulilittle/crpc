@@ -125,9 +125,11 @@ retry_sequence::retry_sequence(const retry_policy& policy, retry_budget* budget,
         internal_rng_ = deterministic_rng(0xA5A5A5A5A5A5A5A5ull);
     }
 
-    if (budget_ != nullptr) {
-        budget_->on_request();
-    }
+    // S4-03: this is a pure per-call decision object. The caller deposits one
+    // request's tokens via `retry_budget::on_request()` exactly once per logical
+    // call (retry.hpp:108); the production caller does so at
+    // client_facade.hpp:1960. Depositing here as well would charge each logical
+    // call twice and let the retry budget fill in half the intended calls.
 }
 
 bool retry_sequence::is_retryable(rpc_code code, bool idempotent) const noexcept {

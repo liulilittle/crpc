@@ -11,6 +11,7 @@
 #include "test_framework.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -730,6 +731,17 @@ CRPC_TEST(rfc3339_requires_a_zone) {
                   format_rfc3339(zoned(2026, 11, 6, 12, 34, 56, 0, 480)).value());
     CRPC_CHECK_EQ(rpc_code::invalid_argument,
                   format_rfc3339(date_time{2026, 11, 6, 12, 34, 56, 0, false, 0}).code());
+}
+
+CRPC_TEST(unchecked_divide_wraps_instead_of_invoking_undefined_behavior) {
+    // INT64_MIN / -1 is mathematically 2^63, not representable in int64. The
+    // unchecked operator/ must wrap (consistent with the other wrap_* helpers)
+    // rather than invoke UB on MSVC (0xC0000095) or UBSan. Volatile operands
+    // force the division at runtime so UBSan can observe it.
+    volatile std::int64_t divisor = -1;
+    auto result = duration::min() / divisor;
+    CRPC_CHECK_EQ(std::numeric_limits<std::int64_t>::min(),
+                  result.total_nanoseconds());
 }
 
 CRPC_TEST_MAIN()

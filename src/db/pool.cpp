@@ -316,6 +316,20 @@ result<pool::lease> pool::acquire() {
                     // The mutex was released for the ping; the pool may have closed.
                     continue;
                 }
+                // S1-P02: the ping released the mutex, so close() may have run in
+                // that window. A closed pool must not hand out a lease (P4/P15).
+                // The entry was already popped from `idle`, so close_idle_locked()
+                // could not touch it: this connection is ours to dispose of.
+                // (S6 proved there is no UAF here -- close_idle_locked walks only
+                // the idle deque, never a connection borrowed across the ping.)
+                if (impl_->closed) {
+                    item.conn->close();
+                    delete item.conn;
+                    if (impl_->live > 0) {
+                        --impl_->live;
+                    }
+                    return rpc_error{rpc_code::shutting_down, "database pool is closed"};
+                }
             }
             ++impl_->in_use;
             return lease(impl_, item.conn, item.created);
@@ -394,6 +408,10 @@ void pool::warmup() {
         impl::entry item;
         item.conn = opened.value();
         item.idle_since = std::chrono::steady_clock::now();
+        // S1-P01: a warmed connection starts its lifetime now, not at the epoch.
+        // Without this stamp `expired()` judges it older than any max_lifetime
+        // and the first borrow discards it, defeating min_size warmup.
+        item.created = item.idle_since;
         impl_->idle.push_back(item);
     }
 }

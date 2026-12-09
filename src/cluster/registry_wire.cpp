@@ -1170,22 +1170,38 @@ status decode_write_response(span<const std::byte> in, registry_write_response& 
         return required;
     }
     for (const registry_tag& tag : tags) {
-        if (tag.value.size() != sizeof(u64)) {
-            continue;
-        }
-        const u64 value = endian::load_le64(tag.value.data());
         switch (tag.id) {
         case registry_tag_index:
-            out.index = value;
+            if (tag.value.size() != sizeof(u64)) {
+                return status{registry_failure(rpc_code::decode_error,
+                                               "write index field has the wrong width",
+                                               registry_reason_dto_truncated_field)};
+            }
+            out.index = endian::load_le64(tag.value.data());
             break;
         case registry_tag_fence:
-            out.fence = value;
+            if (tag.value.size() != sizeof(u64)) {
+                return status{registry_failure(rpc_code::decode_error,
+                                               "write fence field has the wrong width",
+                                               registry_reason_dto_truncated_field)};
+            }
+            out.fence = endian::load_le64(tag.value.data());
             break;
         case registry_tag_incarnation:
-            out.incarnation = value;
+            if (tag.value.size() != sizeof(u64)) {
+                return status{registry_failure(rpc_code::decode_error,
+                                               "write incarnation field has the wrong width",
+                                               registry_reason_dto_truncated_field)};
+            }
+            out.incarnation = endian::load_le64(tag.value.data());
             break;
         case registry_tag_authority_epoch:
-            out.authority_epoch = value;
+            if (tag.value.size() != sizeof(u64)) {
+                return status{registry_failure(rpc_code::decode_error,
+                                               "write authority_epoch field has the wrong width",
+                                               registry_reason_dto_truncated_field)};
+            }
+            out.authority_epoch = endian::load_le64(tag.value.data());
             break;
         default:
             break;
@@ -1209,11 +1225,24 @@ status decode_query_response(span<const std::byte> in, registry_query_response& 
         return required;
     }
     for (const registry_tag& tag : tags) {
-        if (tag.id == registry_tag_authority_epoch && tag.value.size() == sizeof(u64)) {
+        switch (tag.id) {
+        case registry_tag_authority_epoch:
+            if (tag.value.size() != sizeof(u64)) {
+                return status{registry_failure(rpc_code::decode_error,
+                                               "query authority_epoch field has the wrong width",
+                                               registry_reason_dto_truncated_field)};
+            }
             out.anchor.authority_epoch = endian::load_le64(tag.value.data());
-        } else if (tag.id == registry_tag_index && tag.value.size() == sizeof(u64)) {
+            break;
+        case registry_tag_index:
+            if (tag.value.size() != sizeof(u64)) {
+                return status{registry_failure(rpc_code::decode_error,
+                                               "query index field has the wrong width",
+                                               registry_reason_dto_truncated_field)};
+            }
             out.anchor.index = endian::load_le64(tag.value.data());
-        } else if (tag.id == registry_tag_meta) {
+            break;
+        case registry_tag_meta: {
             tag_value_reader reader(tag.value);
             u32 count = 0;
             if (!reader.u32(count)) {
@@ -1240,6 +1269,10 @@ status decode_query_response(span<const std::byte> in, registry_query_response& 
                 decoded_row.revision = fence;
                 out.rows.push_back(std::move(decoded_row));
             }
+            break;
+        }
+        default:
+            break;
         }
     }
     return status{};

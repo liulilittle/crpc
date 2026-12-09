@@ -192,6 +192,37 @@ CRPC_TEST(local_lock_lease_expiry_frees_the_key) {
     reacquired.value().release();
 }
 
+CRPC_TEST(local_lock_stale_handle_does_not_free_a_regrant_by_same_owner) {
+    // A stale handle whose lease was swept and then reacquired by the SAME
+    // owner token must not free the new grant. release_keys used to match by
+    // owner string only, so the stale handle erased the fresh grant and broke
+    // mutual exclusion.
+    manager_options options = no_reaper();
+    options.lease = std::chrono::seconds(5);
+    lock_manager manager(options);
+    const std::vector<std::string> wanted = keys({"leased"});
+    const crpc::span<const std::string> span(wanted.data(), wanted.size());
+
+    auto stale = manager.acquire(span, std::chrono::milliseconds(0), "same-owner");
+    CRPC_CHECK(stale.ok());
+    if (!stale.ok()) {
+        return;
+    }
+    manager.sweep(std::chrono::steady_clock::now() + std::chrono::seconds(6));
+    CRPC_CHECK_EQ(std::size_t{0}, manager.held_keys());
+
+    auto fresh = manager.acquire(span, std::chrono::milliseconds(0), "same-owner");
+    CRPC_CHECK(fresh.ok());
+    if (!fresh.ok()) {
+        return;
+    }
+    stale.value().release();
+    CRPC_CHECK(manager.held_by(span, "same-owner"));
+    CRPC_CHECK_EQ(std::size_t{1}, manager.held_keys());
+    fresh.value().release();
+    CRPC_CHECK_EQ(std::size_t{0}, manager.held_keys());
+}
+
 CRPC_TEST(local_lock_handle_outliving_manager_is_safe) {
     lock_handle escaped;
     {

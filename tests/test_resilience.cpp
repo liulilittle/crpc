@@ -661,6 +661,35 @@ CRPC_TEST(retry_budget_decays) {
     CRPC_CHECK(std::fabs(budget.tokens() - 2.5) < 0.01);
 }
 
+CRPC_TEST(retry_sequence_ctor_does_not_deposit_budget) {
+    // S4-03: `retry_sequence` is a pure per-call decision object. Depositing a
+    // request's tokens is the caller's responsibility (retry.hpp:108) and the
+    // production caller (client_facade.hpp:1960) already does it explicitly. When
+    // the ctor ALSO deposits, a single logical call pays twice and the retry
+    // threshold is reached after half the intended number of calls.
+    //
+    // ratio=0.1, capacity=10, no decay. The caller deposits once per logical
+    // call, mirroring the facade. After ONE logical call tokens must be 0.1 (not
+    // 0.2). With the buggy ctor deposit it is 0.2 -> this case fails.
+    manual_clock clock;
+    retry_budget_config config;
+    config.ratio = 0.1;
+    config.capacity = 10.0;
+    config.decay_interval = 3600s;
+
+    retry_budget budget(config, clock.source());
+    retry_policy policy;
+    policy.max_attempts = 3;
+
+    // One logical call: explicit deposit by caller, then the sequence is built.
+    budget.on_request();
+    retry_sequence sequence(policy, &budget, clock.source());
+    const double tokens_after_one = budget.tokens();
+    CRPC_CHECK(std::fabs(tokens_after_one - 0.1) < 0.001);
+
+    (void)sequence;
+}
+
 CRPC_TEST(retry_non_retryable_codes_stop_immediately) {
     retry_policy policy;
     policy.max_attempts = 10;

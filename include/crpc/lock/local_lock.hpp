@@ -73,11 +73,15 @@ public:
 private:
     friend class lock_manager;
     lock_handle(std::shared_ptr<void> state, std::vector<std::string> keys,
-                std::string owner) noexcept;
+                std::string owner, std::uint64_t grant_id) noexcept;
 
     std::shared_ptr<void> state_;
     std::vector<std::string> keys_;
     std::string owner_;
+    // Identifies this particular grant. Release removes only this id from each
+    // key's grant set, so a stale handle whose lease was swept and re-granted
+    // under the same owner token cannot free the new grant.
+    std::uint64_t grant_id_ = 0;
 };
 
 class CRPC_API lock_manager {

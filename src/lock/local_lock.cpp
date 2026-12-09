@@ -13,10 +13,11 @@ namespace crpc {
 namespace lock {
 namespace {
 
-// One key's holder. `count` is the reentrancy depth for `owner`.
+// One key's holder. `grants` holds the ids of every live grant on this key;
+// its size is the reentrancy depth. `owner` is the token shared by all of them.
 struct key_state {
     std::string owner;
-    std::uint32_t count = 0;
+    std::vector<std::uint64_t> grants;
     std::chrono::steady_clock::time_point expires{};
 };
 
@@ -44,6 +45,8 @@ struct lock_manager::impl {
     mutable std::mutex mutex;
     std::condition_variable cv;
     std::map<std::string, key_state> held;
+    // Monotonic id source for grants. Never resets for the lifetime of impl.
+    std::uint64_t next_generation = 0;
     // Waiters are counted so a release can skip the notify when nobody is waiting.
     std::size_t waiters = 0;
     bool closed = false;
@@ -107,7 +110,7 @@ struct lock_manager::impl {
     }
 
     [[nodiscard]] bool free_for(const std::vector<std::string>& keys,
-                                std::string_view owner) const {
+                                 std::string_view owner) const {
         for (const std::string& key : keys) {
             const auto found = held.find(key);
             if (found != held.end() && found->second.owner != owner) {
@@ -117,35 +120,45 @@ struct lock_manager::impl {
         return true;
     }
 
-    void grant(const std::vector<std::string>& keys, const std::string& owner,
-               std::chrono::steady_clock::time_point now) {
+    // Grants every key to `owner` and returns the unique id of this grant,
+    // which the handle retains so release can remove exactly this grant.
+    std::uint64_t grant(const std::vector<std::string>& keys,
+                        const std::string& owner,
+                        std::chrono::steady_clock::time_point now) {
+        const std::uint64_t gid = ++next_generation;
         const auto expires =
             options.lease.count() > 0 ? now + options.lease
                                       : std::chrono::steady_clock::time_point::max();
         for (const std::string& key : keys) {
             key_state& state = held[key];
-            // Empty owner means the key was not held; a re-entrant grant keeps the
-            // original owner and increments the depth.
-            if (state.count == 0) {
+            // Empty grant set means the key was not held; a re-entrant grant
+            // keeps the original owner and appends another grant id.
+            if (state.grants.empty()) {
                 state.owner = owner;
             }
-            ++state.count;
+            state.grants.push_back(gid);
             state.expires = expires;
         }
+        return gid;
     }
 
-    void release_keys(const std::vector<std::string>& keys, const std::string& owner) {
+    void release_keys(const std::vector<std::string>& keys, std::uint64_t gid) {
         {
             std::lock_guard<std::mutex> guard(mutex);
             for (const std::string& key : keys) {
                 const auto found = held.find(key);
-                if (found == held.end() || found->second.owner != owner) {
-                    // A handle whose lease already expired has nothing to release;
-                    // silently ignoring it is correct, and it must not free a key
-                    // that now belongs to someone else.
+                if (found == held.end()) {
                     continue;
                 }
-                if (--found->second.count == 0) {
+                std::vector<std::uint64_t>& grants = found->second.grants;
+                const auto it = std::find(grants.begin(), grants.end(), gid);
+                if (it == grants.end()) {
+                    // A stale handle (its grant was swept and re-granted) has
+                    // nothing to release: it must not free someone else's key.
+                    continue;
+                }
+                grants.erase(it);
+                if (grants.empty()) {
                     held.erase(found);
                 }
             }
@@ -159,15 +172,19 @@ struct lock_manager::impl {
 // --- lock_handle -------------------------------------------------------------
 
 lock_handle::lock_handle(std::shared_ptr<void> state, std::vector<std::string> keys,
-                         std::string owner) noexcept
-    : state_(std::move(state)), keys_(std::move(keys)), owner_(std::move(owner)) {}
+                         std::string owner, std::uint64_t grant_id) noexcept
+    : state_(std::move(state)),
+      keys_(std::move(keys)),
+      owner_(std::move(owner)),
+      grant_id_(grant_id) {}
 
 lock_handle::~lock_handle() { release(); }
 
 lock_handle::lock_handle(lock_handle&& other) noexcept
     : state_(std::move(other.state_)),
       keys_(std::move(other.keys_)),
-      owner_(std::move(other.owner_)) {}
+      owner_(std::move(other.owner_)),
+      grant_id_(other.grant_id_) {}
 
 lock_handle& lock_handle::operator=(lock_handle&& other) noexcept {
     if (this != &other) {
@@ -175,6 +192,7 @@ lock_handle& lock_handle::operator=(lock_handle&& other) noexcept {
         state_ = std::move(other.state_);
         keys_ = std::move(other.keys_);
         owner_ = std::move(other.owner_);
+        grant_id_ = other.grant_id_;
     }
     return *this;
 }
@@ -192,9 +210,10 @@ void lock_handle::release() noexcept {
     // call.
     std::shared_ptr<void> keep = state_;
     state_.reset();
-    state->release_keys(keys_, owner_);
+    state->release_keys(keys_, grant_id_);
     keys_.clear();
     owner_.clear();
+    grant_id_ = 0;
     (void)keep;
 }
 
@@ -230,8 +249,8 @@ result<lock_handle> lock_manager::acquire(span<const std::string> keys,
     impl_->sweep_locked(now);
 
     if (impl_->free_for(wanted, owner)) {
-        impl_->grant(wanted, owner, now);
-        return lock_handle(impl_, wanted, owner);
+        const std::uint64_t gid = impl_->grant(wanted, owner, now);
+        return lock_handle(impl_, wanted, owner, gid);
     }
 
     if (timeout.count() <= 0) {
@@ -253,9 +272,9 @@ result<lock_handle> lock_manager::acquire(span<const std::string> keys,
         if (impl_->free_for(wanted, owner)) {
             // Re-entry is legal even while waiting: another call by the same owner
             // may have granted part of the set in the meantime.
-            impl_->grant(wanted, owner, current);
+            const std::uint64_t gid = impl_->grant(wanted, owner, current);
             --impl_->waiters;
-            return lock_handle(impl_, wanted, owner);
+            return lock_handle(impl_, wanted, owner, gid);
         }
         if (woke == std::cv_status::timeout) {
             --impl_->waiters;

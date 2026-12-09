@@ -50,13 +50,13 @@ status raft_state_store::load(const fs::path& state_dir,
         return bytes.error();
     }
     const auto& data = bytes.value();
-    const auto need = [&](std::size_t n) { return n <= data.size(); };
+    std::size_t pos = 0;
+    const auto need = [&](std::size_t n) { return pos + n <= data.size(); };
 
     if (!need(kHeaderSize)) {
         return status(rpc_code::failed_precondition,
                       "raft state file is truncated (header)");
     }
-    std::size_t pos = 0;
     raft_persistent_state parsed;
     parsed.term = endian::load_le64(data.data() + pos);
     pos += sizeof(u64);

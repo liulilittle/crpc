@@ -26,6 +26,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -197,7 +198,20 @@ public:
 
         auto shared = std::make_shared<state_type>();
         auto task = [shared, callable = std::forward<Callable>(callable)]() mutable {
-            store<value_type, produced>(*shared, callable);
+            try {
+                store<value_type, produced>(*shared, callable);
+            } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> lock(shared->mutex);
+                shared->failed = true;
+                shared->error = rpc_error(rpc_code::internal, e.what());
+                shared->ready = true;
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(shared->mutex);
+                shared->failed = true;
+                shared->error = rpc_error(rpc_code::internal,
+                                          "worker task threw an unknown exception");
+                shared->ready = true;
+            }
             shared->cv.notify_all();
         };
 
@@ -219,7 +233,10 @@ public:
     // `future::get` to refuse a self-deadlock.
     [[nodiscard]] static executor* current() noexcept;
 
-    // Runs the queued tasks, then joins. Idempotent.
+    // Runs the queued tasks, then joins. Idempotent. Calling this from one of
+    // this executor's own workers only signals shutdown (a thread cannot join
+    // itself); the join is finished by a later external call or by ~executor.
+    // Destroy the executor from a non-worker thread.
     void shutdown() noexcept;
 
     [[nodiscard]] std::size_t pending() const;
@@ -256,6 +273,7 @@ private:
     std::condition_variable cv_;
     std::deque<std::function<void()>> queue_;
     std::vector<std::thread> workers_;
+    std::once_flag join_once_;
     bool closed_ = false;
 };
 
