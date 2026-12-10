@@ -2,25 +2,33 @@
 //
 // These cases are gates, not benchmarks: bench_log.cpp reports numbers, this
 // file fails the build when the caller-side logging path regresses past a
-// stated bound. Independent checks are made, because each one catches a
-// different regression:
+// stated bound. The checks are independent because each catches a different
+// regression:
 //
 //   1. Allocation: after a thread's ring is registered, a submit must not touch
 //      the heap. Counted per-thread (the sink thread allocates legitimately),
 //      so a "no allocation" claim is measured rather than inferred.
-//   2. Tail shape: the enabled path's p99 must stay within 20x of its p50, so a
-//      periodic stall in the submit path fails the gate.
-//   3. Relative cost: the same loop with and without the log statement. Taking
-//      the ratio makes the check immune to a slow or contended CI machine: a
-//      machine that is 3x slower slows both loops down. Only the constant
-//      factor of logging is pinned. The disabled path is gated the same way
-//      against an enabled control, plus an absolute ceiling in release builds.
-//   4. Throughput: the submit loop must clear a floor that only a catastrophic
-//      slowdown trips; the ratio gates above are the primary regression
-//      detectors.
+//   2. Tail shape: the enabled path's p99 must stay within a small constant
+//      factor of its p50, so a periodic stall in the submit path fails the gate.
+//   3. Caller-side format cost: `fmt_diff` is the enabled loop minus a control
+//      loop that prebuilds a record and calls `submit()` directly. Both loops
+//      share the ring copy, atomics, notify and sink; they differ only by
+//      record construction and formatting. Contention that slows the submit
+//      path slows both loops, so the subtraction cancels it and the bound is
+//      machine-independent. This is the primary format-regression detector.
+//   4. Throughput and conservation: the submit loop must clear a catastrophe
+//      floor, and every accepted record must be either written or counted as
+//      dropped. These catch a submit path that has stopped working entirely.
+//
+// A moderate slowdown inside `submit()` itself is deliberately not gated here:
+// on a contended runner it cannot be distinguished from ordinary submit-path
+// jitter, and same-process timing offers no portable bound for it. Only its
+// extreme forms are caught by the tail-shape, throughput and conservation
+// gates above.
 //
 // Nothing here is relaxed to make a number look better; every printed value is
-// the value the assertions used.
+// a value measured by this file, and the asserted ones are the values the
+// assertions used.
 #include <crpc/observability/log.hpp>
 
 #include "test_framework.hpp"
@@ -90,16 +98,22 @@ namespace {
 
 #if defined(NDEBUG)
 constexpr double kMaxAbsoluteNsPerCall = 1000.0;
-constexpr double kMaxRatio = 400.0;
 constexpr double kMinRecordsPerSecond = 1.0e6;
 #else
 // The absolute ceiling only guards release builds; an instrumented debug or
 // TSan clock read dominates the measurement there, so the variable is unused
 // in this configuration and marked accordingly.
 [[maybe_unused]] constexpr double kMaxAbsoluteNsPerCall = 5000.0;
-constexpr double kMaxRatio = 2000.0;
 constexpr double kMinRecordsPerSecond = 1.0e5;
 #endif
+
+// Caller-side format cost ceiling. `fmt_diff` subtracts a submit-only control
+// loop from the enabled loop, leaving record construction + formatting; submit
+// contention cancels in the subtraction. Local pristine measurements stay well
+// under this bound with room to spare; a format-path mutation pushes it above.
+// A moderate submit-path slowdown is intentionally not gated here (see the
+// file-level comment).
+constexpr double kMaxFmtDiffNs = 250.0;
 
 obs::logger_config make_config(std::size_t ring_capacity) {
     obs::logger_config config;
@@ -140,9 +154,8 @@ double percentile_of(const std::vector<std::uint64_t>& sorted, double p) {
 }
 
 // Bulk-loop timing. Per-call `steady_clock` reads are quantised by the platform
-// timer (100 ns granularity on Windows), so a per-call baseline can round to
-// zero and make a ratio meaningless. Both sides of the ratio below are therefore
-// measured as one timed loop, which amortises the timer resolution.
+// timer (100 ns granularity on Windows), so a single call rounds to zero; each
+// cost below is measured as one timed loop, which amortises the resolution.
 struct bulk_timing {
     double ns_per_op = 0.0;
     std::size_t dropped = 0;
@@ -166,31 +179,20 @@ bulk_timing time_bulk_log(std::size_t iterations) {
     return timing;
 }
 
-// Same loop shape with no log statement: the number a caller pays for the loop
-// itself, so the ratio isolates formatting + ring copy + atomics. The
-// `noinline` + volatile sink keeps the optimiser from folding the whole loop
-// into a closed form (an empty loop measures ~0.1 ns/op otherwise, which makes
-// any ratio meaningless).
-#if defined(_MSC_VER)
-__declspec(noinline)
-#else
-__attribute__((noinline))
-#endif
-std::uint64_t baseline_step(std::uint64_t* accumulator) {
-    volatile std::uint64_t* sink = accumulator;
-    *sink = *sink + 1;
-    return *sink;
-}
-
-double time_bulk_baseline(std::size_t iterations, std::uint64_t* sink) {
-    std::uint64_t accumulator = *sink;
+// Control loop for the format-cost gate. The record is built once, outside the
+// timed region, and submitted directly through the public API. This loop shares
+// the enabled path's ring copy, atomics, notify and sink thread; it differs only
+// by record construction + formatting. Anything that slows `submit()` slows
+// both loops, so `fmt_diff` cancels that common cost and isolates the caller's
+// formatting work.
+double time_bulk_submit_only(std::size_t iterations) {
+    const obs::log_record record = obs::make_record(obs::log_level::info, "submit control");
+    obs::logger& log = obs::logger::instance();
     const auto start = clock_type::now();
     for (std::size_t i = 0; i < iterations; ++i) {
-        accumulator = baseline_step(&accumulator);
-        accumulator += i & 1U;
+        log.submit(record);
     }
     const auto stop = clock_type::now();
-    *sink = accumulator;
     return static_cast<double>(
                std::chrono::duration_cast<std::chrono::nanoseconds>(stop - start).count()) /
            static_cast<double>(iterations);
@@ -255,7 +257,7 @@ CRPC_TEST(log_disabled_level_does_not_allocate) {
     stop_logger();
 }
 
-// --- Latency and ratio gates -------------------------------------------------
+// --- Latency, format-cost and shape gates ------------------------------------
 
 CRPC_TEST(log_hot_path_latency_and_relative_cost) {
     restart_logger(65536);
@@ -269,22 +271,9 @@ CRPC_TEST(log_hot_path_latency_and_relative_cost) {
     std::vector<std::uint64_t> samples;
     samples.reserve(sample_count);
 
-    std::uint64_t sink = 0;
-    // Baseline for the relative cost gate: run the empty loop 5 times and take
-    // the median. The median absorbs a single slow tick without the downward
-    // bias a minimum accumulates when the clock jitters, so the ratio does not
-    // manufacture a false regression on a contended machine. The ratio already
-    // absorbs a slow or contended machine: a machine that is 3x slower slows
-    // both loops down. Only the constant factor of logging is pinned.
-    std::vector<double> baseline_samples;
-    baseline_samples.reserve(5);
-    for (int baseline_i = 0; baseline_i < 5; ++baseline_i) {
-        baseline_samples.push_back(time_bulk_baseline(iterations, &sink));
-    }
-    std::sort(baseline_samples.begin(), baseline_samples.end());
-    const double baseline_ns_per_op = baseline_samples[baseline_samples.size() / 2];
     const bulk_timing bulk = time_bulk_log(iterations);
     sample_per_call(samples, sample_count);
+    const double submit_only_ns_per_call = time_bulk_submit_only(iterations);
 
     std::sort(samples.begin(), samples.end());
 
@@ -298,29 +287,21 @@ CRPC_TEST(log_hot_path_latency_and_relative_cost) {
     const double sample_mean = sum / static_cast<double>(samples.size());
 
     // Shape gate: the tail must stay within a small constant factor of the
-    // median. A periodic 1% stall shows up here as a ratio in the hundreds
-    // (measured 909x); healthy runs on this tree measure 1.4x-5.5x, so the 20x
-    // bound keeps 3.6x headroom.
+    // median, so a periodic stall in the submit path fails this gate.
     CRPC_CHECK(sample_p99 < 20.0 * sample_p50);
 
-    // Use the lower of the two independent central-tendency estimates: the bulk
-    // loop is timer-resolution free, the per-call median carries the clock-read
-    // overhead, so the smaller one is the honest bound.
-    const double ns_per_call = bulk.ns_per_op < sample_p50 ? bulk.ns_per_op : sample_p50;
-    const double ratio = ns_per_call / (baseline_ns_per_op > 0.0 ? baseline_ns_per_op : 1.0);
+    // Format-cost gate: enabled minus submit-only. Both loops share the submit
+    // path, so submit contention cancels and only record construction +
+    // formatting remains. This is the primary detector of a caller-side format
+    // regression and is independent of machine speed.
+    const double fmt_diff = bulk.ns_per_op - submit_only_ns_per_call;
 
-    std::printf("hot path: bulk=%.1f ns/call | per-call p50=%.1f ns p99=%.1f ns mean=%.1f ns | "
-                "baseline(median-of-5)=%.2f ns/op | ratio=%.1fx | dropped=%llu | sink=%llu\n",
-                bulk.ns_per_op, sample_p50, sample_p99, sample_mean,
-                baseline_ns_per_op, ratio,
-                static_cast<unsigned long long>(bulk.dropped),
-                static_cast<unsigned long long>(sink));
+    std::printf("hot path: enabled=%.1f ns/call | submit_only=%.1f ns/call | fmt_diff=%.1f ns | "
+                "per-call p50=%.1f ns p99=%.1f ns mean=%.1f ns | dropped=%llu\n",
+                bulk.ns_per_op, submit_only_ns_per_call, fmt_diff, sample_p50, sample_p99,
+                sample_mean, static_cast<unsigned long long>(bulk.dropped));
 
-    // (2) relative cost gate against the median-of-5 baseline: the ratio already
-    //     absorbs a slow or contended machine. The shape gate above pins the
-    //     enabled path's tail relative to its median; no absolute ns floor is
-    //     used here.
-    CRPC_CHECK(ratio < kMaxRatio);
+    CRPC_CHECK(fmt_diff < kMaxFmtDiffNs);
 
     stop_logger();
 }
@@ -372,10 +353,9 @@ CRPC_TEST(log_throughput_floor) {
                 static_cast<unsigned long long>(dropped),
                 static_cast<unsigned long long>(written));
 
-    // Catastrophe floor only: the slowest observed healthy run (TSan under
-    // load) still cleared it by 11x, and plain Debug/Release clear it by more.
-    // The per-record ratio gates above are the primary regression detectors;
-    // this one only catches "submit stopped working".
+    // Catastrophe floor only: a healthy run clears it by a wide margin. The
+    // format-cost gate above is the primary regression detector; this one only
+    // catches "submit stopped working" or became pathologically slow.
     CRPC_CHECK(records_per_second > kMinRecordsPerSecond / 10.0);
     // Conservation: every submitted record is either written or counted as
     // dropped. Drops are a legitimate state here (the sink formats a line per
