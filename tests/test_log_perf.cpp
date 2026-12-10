@@ -109,11 +109,21 @@ constexpr double kMinRecordsPerSecond = 1.0e5;
 
 // Caller-side format cost ceiling. `fmt_diff` subtracts a submit-only control
 // loop from the enabled loop, leaving record construction + formatting; submit
-// contention cancels in the subtraction. Local pristine measurements stay well
-// under this bound with room to spare; a format-path mutation pushes it above.
-// A moderate submit-path slowdown is intentionally not gated here (see the
-// file-level comment).
+// contention cancels in the subtraction. The bound is per build configuration:
+// Debug builds are compiled without optimisation, so the same format path costs
+// several times more than in Release. A single bound cannot fit both: the
+// Release bound would false-red every Debug run, while a Debug-sized bound would
+// let a real Release format regression through. Selecting the constant at
+// compile time keeps each configuration's gate meaningful. Local pristine
+// measurements in each configuration sit well under the respective bound with
+// room to spare; a format-path mutation pushes the value above it. A moderate
+// submit-path slowdown is intentionally not gated here (see the file-level
+// comment).
+#if defined(NDEBUG)
 constexpr double kMaxFmtDiffNs = 250.0;
+#else
+constexpr double kMaxFmtDiffNsDebug = 600.0;
+#endif
 
 obs::logger_config make_config(std::size_t ring_capacity) {
     obs::logger_config config;
@@ -301,7 +311,11 @@ CRPC_TEST(log_hot_path_latency_and_relative_cost) {
                 bulk.ns_per_op, submit_only_ns_per_call, fmt_diff, sample_p50, sample_p99,
                 sample_mean, static_cast<unsigned long long>(bulk.dropped));
 
+#if defined(NDEBUG)
     CRPC_CHECK(fmt_diff < kMaxFmtDiffNs);
+#else
+    CRPC_CHECK(fmt_diff < kMaxFmtDiffNsDebug);
+#endif
 
     stop_logger();
 }
