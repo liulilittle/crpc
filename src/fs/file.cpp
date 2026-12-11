@@ -175,7 +175,9 @@ result<bool> exists(const path& p) {
     return true;
 #else
     struct stat st = {};
-    if (::stat(p.str().c_str(), &st) == 0) {
+    // lstat reports the symlink itself, so a dangling link counts as existing,
+    // matching exists()' contract of "anything at p exists".
+    if (::lstat(p.str().c_str(), &st) == 0) {
         return true;
     }
     if (errno == ENOENT || errno == ENOTDIR) {
@@ -728,7 +730,9 @@ status atomic_write_stage(const path& temp, span<const std::byte> data,
     }
     return status();
 #else
-    const int fd = ::open(temp.str().c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+    // Staging starts as a private file (0600), consistent with
+    // create_new_empty_file; default writes are not group/other readable.
+    const int fd = ::open(temp.str().c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0) {
         return detail::classify_errno(errno, "atomic_stage", temp.str());
     }

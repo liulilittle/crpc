@@ -10,6 +10,12 @@
 #include <type_traits>
 #include <utility>
 
+#if !defined(CRPC_OS_WINDOWS)
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
+
 #include "test_framework.hpp"
 
 using namespace crpc;
@@ -157,6 +163,40 @@ CRPC_TEST(fs_file_missing_is_not_found) {
     CRPC_CHECK_FALSE(st.ok());
     CRPC_CHECK_EQ(rpc_code::not_found, st.code());
 }
+
+#if !defined(CRPC_OS_WINDOWS)
+// A symlink is itself a directory entry: `exists` must report it as present
+// even when the target it names does not exist (a dangling link). The requested
+// answer is about the link, not about what the link resolves to.
+CRPC_TEST(fs_file_exists_counts_dangling_symlink) {
+    scratch s;
+    const path link = s.file("dangling-link");
+    const path missing = s.file("missing-target");
+    CRPC_REQUIRE(::symlink(missing.str().c_str(), link.str().c_str()) == 0);
+
+    result<bool> found = exists(link);
+    CRPC_CHECK(found.ok());
+    CRPC_CHECK_EQ(true, found.value());
+
+    CRPC_CHECK(::unlink(link.str().c_str()) == 0);
+}
+
+// An atomic write creates a fresh private file by default: the bytes it leaves
+// at the target must not be readable by group or others. Under the same umask,
+// the resulting permissions match a privately-created file.
+CRPC_TEST(fs_file_atomic_write_is_private_by_default) {
+    scratch s;
+    const path p = s.file("private");
+    const mode_t old_mask = ::umask(0022);
+    const status written = write_all_bytes_atomic(p, bytes_of(std::string("secret")));
+    ::umask(old_mask);
+    CRPC_REQUIRE(written.ok());
+
+    struct stat st = {};
+    CRPC_REQUIRE(::stat(p.str().c_str(), &st) == 0);
+    CRPC_CHECK_EQ(static_cast<mode_t>(0600), static_cast<mode_t>(st.st_mode & 0777));
+}
+#endif
 
 CRPC_TEST(fs_file_directory_as_file_is_invalid) {
     scratch s;
