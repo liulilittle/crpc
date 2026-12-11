@@ -193,6 +193,22 @@ result<memory_mapped_file> memory_mapped_file::open_read_only(const path& p, u64
     if (fd < 0) {
         return detail::classify_errno(errno, "mmap: open", p.str());
     }
+    // stat() above uses lstat on POSIX: for a symlink its size is the link
+    // string length, while ::open follows the link. fstat on the opened fd
+    // gives the target's real size; re-check the range and map against that so
+    // a symlink to a larger file is not truncated to the link string length.
+    struct stat fst = {};
+    if (::fstat(fd, &fst) != 0) {
+        const int saved = errno;
+        (void)::close(fd);
+        return detail::classify_errno(saved, "mmap: fstat", p.str());
+    }
+    result<range> opened = checked_range(static_cast<u64>(fst.st_size), offset, size);
+    if (!opened) {
+        (void)::close(fd);
+        return opened.error();
+    }
+    r = opened.value();
     std::unique_ptr<impl> state(new (std::nothrow) impl());
     if (state == nullptr) {
         (void)::close(fd);
@@ -300,6 +316,22 @@ result<memory_mapped_file> memory_mapped_file::open_read_write(const path& p, u6
     if (fd < 0) {
         return detail::classify_errno(errno, "mmap: open write", p.str());
     }
+    // stat() above uses lstat on POSIX: for a symlink its size is the link
+    // string length, while ::open follows the link. fstat on the opened fd
+    // gives the target's real size; re-check the range and map against that so
+    // a symlink to a larger file is not truncated to the link string length.
+    struct stat fst = {};
+    if (::fstat(fd, &fst) != 0) {
+        const int saved = errno;
+        (void)::close(fd);
+        return detail::classify_errno(saved, "mmap: fstat write", p.str());
+    }
+    result<range> opened = checked_range(static_cast<u64>(fst.st_size), offset, size);
+    if (!opened) {
+        (void)::close(fd);
+        return opened.error();
+    }
+    r = opened.value();
     std::unique_ptr<impl> state(new (std::nothrow) impl());
     if (state == nullptr) {
         (void)::close(fd);

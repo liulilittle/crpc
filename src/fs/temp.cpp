@@ -2,6 +2,8 @@
 #include <crpc/fs/directory.hpp>
 #include <crpc/fs/file.hpp>
 
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include "os.hpp"
@@ -51,6 +53,33 @@ result<temp_file> temp_file::create(const path& dir, std::string_view prefix) {
     result<path> parent = temp_parent(dir);
     if (!parent) {
         return parent.error();
+    }
+    // prefix must be a relative path with no `..` component. operator/ drops
+    // the base when its right-hand side is absolute and never normalises `..`,
+    // so an escaping prefix would create the file outside `parent` no matter
+    // how many names the loop below tries.
+    {
+        const path prefix_path{std::string(prefix)};
+        if (prefix_path.is_absolute()) {
+            return rpc_error(rpc_code::invalid_argument,
+                             "fs: temp_file: prefix must be relative");
+        }
+        const std::string generic = prefix_path.generic_string();
+        std::size_t begin = 0;
+        for (;;) {
+            const std::size_t end = generic.find('/', begin);
+            const std::string_view segment(
+                generic.data() + begin,
+                (end == std::string::npos ? generic.size() : end) - begin);
+            if (segment == "..") {
+                return rpc_error(rpc_code::invalid_argument,
+                                 "fs: temp_file: prefix must not contain '..'");
+            }
+            if (end == std::string::npos) {
+                break;
+            }
+            begin = end + 1;
+        }
     }
     // Exclusive-create loop: the name is random, but a collision (or an
     // attacker racing us in the same directory) must not clobber anything.
@@ -126,6 +155,33 @@ result<temp_dir> temp_dir::create(const path& dir, std::string_view prefix) {
     result<path> parent = temp_parent(dir);
     if (!parent) {
         return parent.error();
+    }
+    // prefix must be a relative path with no `..` component. operator/ drops
+    // the base when its right-hand side is absolute and never normalises `..`,
+    // so an escaping prefix would create the directory outside `parent` no
+    // matter how many names the loop below tries.
+    {
+        const path prefix_path{std::string(prefix)};
+        if (prefix_path.is_absolute()) {
+            return rpc_error(rpc_code::invalid_argument,
+                             "fs: temp_dir: prefix must be relative");
+        }
+        const std::string generic = prefix_path.generic_string();
+        std::size_t begin = 0;
+        for (;;) {
+            const std::size_t end = generic.find('/', begin);
+            const std::string_view segment(
+                generic.data() + begin,
+                (end == std::string::npos ? generic.size() : end) - begin);
+            if (segment == "..") {
+                return rpc_error(rpc_code::invalid_argument,
+                                 "fs: temp_dir: prefix must not contain '..'");
+            }
+            if (end == std::string::npos) {
+                break;
+            }
+            begin = end + 1;
+        }
     }
     for (int attempt = 0; attempt < 16; ++attempt) {
         const path candidate = parent.value() /

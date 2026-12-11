@@ -375,12 +375,22 @@ result<byte_buffer> read_all_bytes(const path& p) {
     if (fd < 0) {
         return detail::classify_errno(errno, "read_all", p.str());
     }
+    // stat() above uses lstat on POSIX to report symlink metadata, so its size
+    // is the link string length, not the target length. ::open follows symlinks;
+    // fstat on the opened descriptor reports the real file's size, which is the
+    // right bound for the reads below. A plain file has the same size in both.
+    struct stat fst = {};
+    if (::fstat(fd, &fst) != 0) {
+        const int saved = errno;
+        ::close(fd);
+        return detail::classify_errno(saved, "read_all", p.str());
+    }
     byte_buffer out;
-    if (i.value().size != 0) {
-        (void)out.reserve(static_cast<std::size_t>(i.value().size));
+    if (fst.st_size != 0) {
+        (void)out.reserve(static_cast<std::size_t>(fst.st_size));
     }
     std::vector<std::byte> chunk(kIoChunk);
-    u64 remaining = i.value().size;
+    u64 remaining = static_cast<u64>(fst.st_size);
     while (remaining != 0) {
         const std::size_t want = static_cast<std::size_t>(
             remaining < kIoChunk ? remaining : kIoChunk);
@@ -523,13 +533,16 @@ result<std::size_t> read_range(const path& p, u64 offset, span<std::byte> out) {
         return rpc_error(rpc_code::invalid_argument,
                          "fs: read_range: '" + p.str() + "' is a directory");
     }
-    if (out.empty() || offset >= i.value().size) {
+    if (out.empty()) {
+        return std::size_t{0};
+    }
+#if defined(CRPC_OS_WINDOWS)
+    if (offset >= i.value().size) {
         return std::size_t{0};
     }
     const u64 want_u64 = i.value().size - offset;
     const std::size_t want =
         static_cast<std::size_t>((want_u64 < out.size()) ? want_u64 : out.size());
-#if defined(CRPC_OS_WINDOWS)
     result<std::wstring> w = wide(p, "read_range");
     if (!w) {
         return w.error();
@@ -568,6 +581,23 @@ result<std::size_t> read_range(const path& p, u64 offset, span<std::byte> out) {
     if (fd < 0) {
         return detail::classify_errno(errno, "read_range", p.str());
     }
+    // stat() above uses lstat on POSIX: for a symlink its size is the link
+    // string length, while ::open follows the link. fstat on the opened fd
+    // gives the target's real size, which is the correct range bound here.
+    struct stat fst = {};
+    if (::fstat(fd, &fst) != 0) {
+        const int saved = errno;
+        ::close(fd);
+        return detail::classify_errno(saved, "read_range", p.str());
+    }
+    const u64 real_size = static_cast<u64>(fst.st_size);
+    if (offset >= real_size) {
+        ::close(fd);
+        return std::size_t{0};
+    }
+    const u64 want_u64 = real_size - offset;
+    const std::size_t want =
+        static_cast<std::size_t>((want_u64 < out.size()) ? want_u64 : out.size());
     if (::lseek(fd, static_cast<off_t>(offset), SEEK_SET) < 0) {
         const int saved = errno;
         ::close(fd);

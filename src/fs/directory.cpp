@@ -271,7 +271,10 @@ result<std::vector<directory_entry>> list_directory(const path& p, bool recursiv
         e.name = name;
         e.full_path = p / path(name);
         struct stat st = {};
-        if (::stat(e.full_path.str().c_str(), &st) == 0) {
+        // lstat: report the symlink itself, never recurse into its target. A
+        // following stat would mark a symlink-to-directory as a directory and
+        // the recursive walk below would escape the requested subtree.
+        if (::lstat(e.full_path.str().c_str(), &st) == 0) {
             e.is_directory = S_ISDIR(st.st_mode);
             e.size = S_ISREG(st.st_mode) ? static_cast<u64>(st.st_size) : 0;
         }
