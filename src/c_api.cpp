@@ -509,6 +509,10 @@ crpc_status crpc_server_register(crpc_server* server, uint64_t service_id,
         return fail(CRPC_STATUS_INVALID_ARGUMENT, "method already registered");
     }
     try {
+        if (service_id == 0 || method_id == 0) {
+            return fail(CRPC_STATUS_INVALID_ARGUMENT,
+                        "service_id and method_id must be nonzero");
+        }
         auto method = std::make_unique<c_method>();
         method->fn = fn;
         method->user = user;
@@ -585,6 +589,7 @@ crpc_status crpc_server_stop(crpc_server* server, uint32_t drain_ms) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             server->facade->stop();
+            server->started = false;
         }
         return CRPC_STATUS_OK;
     } catch (...) {
