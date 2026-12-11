@@ -1166,6 +1166,20 @@ call_slot* client::begin_call(u64 service_id, u64 method_id, const call_context&
         slot->has_deadline = true;
         slot->deadline = now + options_.default_timeout;
     }
+    if (slot->has_deadline) {
+        // `slot->deadline` is expressed on the injected clock (`options_.clock`,
+        // which may be a frozen manual clock). get()'s condition_variable wait
+        // interprets its time_point on the real steady_clock, so project the
+        // remaining duration onto the real clock: wait_deadline = real_now +
+        // (injected_deadline - injected_now). When the clock is the real one this
+        // is the same instant; when it is injected it yields a bounded real wait
+        // without corrupting the wire deadline (which still uses slot->deadline).
+        const auto remaining = slot->deadline > now
+                                   ? std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         slot->deadline - now)
+                                   : std::chrono::nanoseconds{0};
+        slot->wait_deadline = std::chrono::steady_clock::now() + remaining;
+    }
     slot->stream_id = allocate_stream_id(stream_seq_, &client::in_flight_probe, this);
     slot->owner = this;
     slot->owner_cancel = &client::cancel_thunk;

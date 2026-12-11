@@ -323,6 +323,12 @@ public:
 
     // --- Context projection ---
     std::chrono::steady_clock::time_point deadline{};
+    // Wall-clock (real steady_clock) instant at which get()'s timed wait must
+    // expire. `deadline` above is expressed on the *caller's* clock, which may
+    // be an injected manual clock; a condition_variable wait always interprets
+    // its time_point on the real steady_clock. These two are kept separate so a
+    // frozen injected clock cannot make get() time out immediately.
+    std::chrono::steady_clock::time_point wait_deadline{};
     bool has_deadline = false;
     bool idempotent = false;
     bool one_way = false;
@@ -596,9 +602,33 @@ public:
             // carry different codes, so callers can tell them apart.
             return rpc_result<T>(rpc_error(rpc_code::invalid_argument, "invalid call handle"));
         }
+        bool timed_out = false;
         {
             std::unique_lock<std::mutex> lock(slot_->wait_mutex);
-            slot_->wait_cv.wait(lock, [this] { return result_ready(*slot_); });
+            if (slot_->has_deadline) {
+                // wait_until(lock, time_point, pred) returns bool (predicate
+                // value), NOT cv_status. false == deadline elapsed before ready.
+                // wait_deadline is on the real steady_clock (the clock the CV
+                // interprets); slot_->deadline may be on an injected clock.
+                const bool ready = slot_->wait_cv.wait_until(
+                    lock, slot_->wait_deadline, [this] { return result_ready(*slot_); });
+                if (!ready) {
+                    timed_out = true;
+                }
+            } else {
+                slot_->wait_cv.wait(lock, [this] { return result_ready(*slot_); });
+            }
+        }
+        if (timed_out) {
+            // Lock released: cancel() -> cancel_slot -> finish_slot locks
+            // wait_mutex (:86); calling it under the lock would self-deadlock.
+            // cancel() is synchronous and claims the terminal state, removing
+            // the in-flight entry so a late response is discarded. We return
+            // deadline_exceeded DIRECTLY (not build_result), so the canceled
+            // terminal state is not observed by the caller.
+            cancel();
+            return rpc_result<T>(
+                rpc_error(rpc_code::deadline_exceeded, "deadline exceeded"));
         }
         return build_result();
     }

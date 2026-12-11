@@ -97,6 +97,7 @@ void call_slot::reset() noexcept {
     service_id = 0;
     method_id = 0;
     deadline = std::chrono::steady_clock::time_point{};
+    wait_deadline = std::chrono::steady_clock::time_point{};
     has_deadline = false;
     idempotent = false;
     one_way = false;
