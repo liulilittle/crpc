@@ -30,6 +30,7 @@
 #include <new>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -50,17 +51,26 @@
 
 namespace {
 
-thread_local std::string g_last_error;
+thread_local char g_last_error[256] = {};
 
-void set_error(std::string message) { g_last_error = std::move(message); }
+void set_error(std::string_view message) noexcept {
+    const std::size_t n = message.size() < sizeof(g_last_error) - 1
+                              ? message.size()
+                              : sizeof(g_last_error) - 1;
+    std::memcpy(g_last_error, message.data(), n);
+    g_last_error[n] = '\0';
+}
 
-// Every status-returning entry point clears the thread-local error first, so a
-// successful call always leaves `crpc_last_error_message()` empty (R4a). Fail
-// paths re-populate it through `fail()`/`set_error()`.
-void clear_error() { g_last_error.clear(); }
+// The thread-local error lives in a fixed 256-byte buffer, so recording it
+// never allocates: set_error() copies at most 255 bytes and appends a NUL, and
+// set_error()/clear_error()/fail() are all noexcept, so no C++ exception can
+// escape these extern "C" helpers. Every status-returning entry point clears
+// the error first, so a successful call leaves `crpc_last_error_message()` empty
+// (R4a); fail paths re-populate it via `fail()`/`set_error()`.
+void clear_error() noexcept { g_last_error[0] = '\0'; }
 
-crpc_status fail(crpc_status status, std::string message) {
-    set_error(std::move(message));
+crpc_status fail(crpc_status status, std::string_view message) noexcept {
+    set_error(message);
     return status;
 }
 
@@ -241,7 +251,7 @@ extern "C" {
 
 const char* crpc_version_string(void) { return "2.0.0"; }
 
-const char* crpc_last_error_message(void) { return g_last_error.c_str(); }
+const char* crpc_last_error_message(void) { return g_last_error; }
 
 crpc_client* crpc_client_create(const char* endpoint, size_t endpoint_len) {
     clear_error();
