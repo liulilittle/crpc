@@ -277,6 +277,29 @@ struct is_byte_sequence<std::vector<std::int8_t, Alloc>> : std::true_type {};
 template <std::size_t N>
 struct is_byte_sequence<std::array<std::byte, N>> : std::true_type {};
 
+// std::array is a fixed-size sequence: it has value_type/begin/end but no
+// resize()/clear()/push_back(). std::is_array_v is false for it, so both the
+// byte-sequence and the sequence decode paths need an explicit trait to select
+// the fixed-size (index/size-preserving) handling instead of the resizable one.
+template <typename T>
+struct is_std_array : std::false_type {};
+template <typename U, std::size_t N>
+struct is_std_array<std::array<U, N>> : std::true_type {};
+template <typename T>
+inline constexpr bool is_std_array_v = is_std_array<T>::value;
+
+// Detects whether a map-like container supports insert_or_assign (std::map,
+// std::unordered_map). std::multimap / std::unordered_multimap expose mapped_type
+// and match rtti::is_map but have no insert_or_assign; they use insert() instead
+// so duplicate keys are preserved rather than overwritten.
+template <typename T, typename = void>
+struct has_insert_or_assign : std::false_type {};
+template <typename T>
+struct has_insert_or_assign<
+    T, std::void_t<decltype(std::declval<T&>().insert_or_assign(
+           std::declval<typename T::key_type>(),
+           std::declval<typename T::mapped_type>()))>> : std::true_type {};
+
 template <typename T>
 struct is_text : std::false_type {};
 template <typename Traits, typename Alloc>
@@ -306,19 +329,44 @@ status encode_value(buffer& out, const T& value, std::size_t depth,
 // than in a constant expression is deliberate: std::tuple_cat is not a constant
 // expression on every supported compiler.
 
+// A base member pointer normally converts to a pointer-to-member of the derived
+// type. For a *virtual* base that conversion is ill-formed on GCC/Clang (MSVC
+// permits it). rtti::detail::is_member_cast_ok is the SFINAE probe rtti itself
+// uses to tell the two apart; when the cast is not allowed we keep the member
+// pointer anchored on the declaring (base) class. Applying `M Base::*` to a
+// Derived object is always well-formed and performs the virtual-base adjustment,
+// so both platforms are safe without a blind static_cast.
+template <typename Derived, typename Member, bool CastOk>
+struct as_derived_member_impl;
+template <typename Derived, typename Owner, typename Member>
+struct as_derived_member_impl<Derived, Member Owner::*, true> {
+    using type = Member Derived::*;
+    static type convert(Member Owner::* member) {
+        return static_cast<type>(member);
+    }
+};
+template <typename Derived, typename Owner, typename Member>
+struct as_derived_member_impl<Derived, Member Owner::*, false> {
+    using type = Member Owner::*;
+    static type convert(Member Owner::* member) {
+        return member;
+    }
+};
+
 template <typename Derived, typename Member>
 struct as_derived_member;
 template <typename Derived, typename Owner, typename Member>
-struct as_derived_member<Derived, Member Owner::*> {
-    using type = Member Derived::*;
-};
+struct as_derived_member<Derived, Member Owner::*>
+    : as_derived_member_impl<
+          Derived, Member Owner::*,
+          rtti::detail::is_member_cast_ok<Derived, Owner, Member>::value> {};
 
 template <typename Derived, typename Tuple, std::size_t... I>
 auto convert_members_impl(const Tuple& tuple, std::index_sequence<I...>) {
     return std::tuple<typename as_derived_member<
         Derived, std::tuple_element_t<I, Tuple>>::type...>{
-        static_cast<typename as_derived_member<
-            Derived, std::tuple_element_t<I, Tuple>>::type>(std::get<I>(tuple))...};
+        as_derived_member<Derived, std::tuple_element_t<I, Tuple>>::convert(
+            std::get<I>(tuple))...};
 }
 
 template <typename Derived, typename Tuple>
@@ -739,7 +787,7 @@ status decode_value(byte_reader& reader, T& value, std::size_t depth,
         }
         return status{};
     } else if constexpr (is_byte_sequence<type>::value) {
-        if constexpr (std::is_array_v<type>) {
+        if constexpr (std::is_array_v<type> || is_std_array_v<type>) {
             const span<const std::byte> bytes = reader.remaining_bytes();
             if (bytes.size() != value.size()) {
                 return status{rpc_code::decode_error};
@@ -834,7 +882,12 @@ status decode_value(byte_reader& reader, T& value, std::size_t depth,
             if (strict && value_reader.remaining() != 0) {
                 return status{rpc_code::decode_error};
             }
-            value.insert_or_assign(std::move(key), std::move(mapped));
+            if constexpr (has_insert_or_assign<type>::value) {
+                value.insert_or_assign(std::move(key), std::move(mapped));
+            } else {
+                value.insert(typename type::value_type(std::move(key),
+                                                       std::move(mapped)));
+            }
         }
         return status{};
     } else if constexpr (rtti::is_sequence<type>::value ||
@@ -849,7 +902,7 @@ status decode_value(byte_reader& reader, T& value, std::size_t depth,
         if (count > static_cast<u64>(reader.remaining())) {
             return status{rpc_code::decode_error};
         }
-        if constexpr (std::is_array_v<type>) {
+        if constexpr (std::is_array_v<type> || is_std_array_v<type>) {
             if (count != static_cast<u64>(value.size())) {
                 return status{rpc_code::decode_error};
             }
@@ -865,7 +918,7 @@ status decode_value(byte_reader& reader, T& value, std::size_t depth,
                 if (!element_status.ok()) {
                     return element_status;
                 }
-                if constexpr (std::is_array_v<type>) {
+                if constexpr (std::is_array_v<type> || is_std_array_v<type>) {
                     value[static_cast<std::size_t>(i)] = element;
                 } else {
                     value.push_back(std::move(element));
@@ -893,7 +946,7 @@ status decode_value(byte_reader& reader, T& value, std::size_t depth,
                 if (strict && element_reader.remaining() != 0) {
                     return status{rpc_code::decode_error};
                 }
-                if constexpr (std::is_array_v<type>) {
+                if constexpr (std::is_array_v<type> || is_std_array_v<type>) {
                     value[static_cast<std::size_t>(i)] = std::move(element);
                 } else {
                     value.push_back(std::move(element));

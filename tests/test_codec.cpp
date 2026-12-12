@@ -13,6 +13,7 @@
 #include <crpc/codec.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -121,6 +122,32 @@ struct leave_missing {
     std::int32_t b;
 };
 RTTI_DEFINE_TYPE(leave_missing, a, b)
+
+// C1/C2: fixed-size arrays (std::array) are byte sequences / fixed sequences.
+// They have no resize()/clear()/push_back(); the codec must decode them by
+// writing into the existing fixed-size storage.
+struct fixed_arrays {
+    std::array<std::byte, 4> raw;
+    std::array<std::uint8_t, 4> octets;
+};
+RTTI_DEFINE_TYPE(fixed_arrays, raw, octets)
+
+// C3: virtual-base derived type. flattening base member pointers must not
+// static_cast a virtual-base member pointer (ill-formed on GCC/Clang).
+struct virtual_base {
+    std::int32_t a;
+};
+RTTI_DEFINE_TYPE(virtual_base, a)
+struct virtual_derived : virtual virtual_base {
+    std::int32_t b;
+};
+RTTI_DEFINE_TYPE_DERIVED(virtual_derived, virtual_base, b)
+
+// C4: multimap matches rtti::is_map but has no insert_or_assign().
+struct multimap_holder {
+    std::multimap<std::string, double> values;
+};
+RTTI_DEFINE_TYPE(multimap_holder, values)
 
 namespace codec_test {
 
@@ -645,6 +672,66 @@ CRPC_TEST(default_registry_contains_builtins) {
     CRPC_CHECK(registry.find(codec_id::json) != nullptr);
     CRPC_CHECK(registry.find("application/json") != nullptr);
 #endif
+}
+
+CRPC_TEST(binary_fixed_arrays_roundtrip) {
+    fixed_arrays input{};
+    input.raw = {std::byte{0x01}, std::byte{0x7F}, std::byte{0x80},
+                 std::byte{0xFF}};
+    input.octets = {0x11, 0x22, 0x33, 0x44};
+
+    buffer encoded;
+    CRPC_CHECK(crpc::encode_into(binary(), input, encoded).ok());
+
+    fixed_arrays output{};
+    CRPC_CHECK(crpc::decode_from(binary(), encoded.readable(), output).ok());
+    CRPC_CHECK_EQ(input.raw, output.raw);
+    CRPC_CHECK_EQ(input.octets, output.octets);
+
+    const std::array<std::byte, 3> wrong_size{std::byte{0x01}, std::byte{0x02},
+                                              std::byte{0x03}};
+    buffer truncated;
+    CRPC_CHECK(crpc::encode_into(binary(), wrong_size, truncated).ok());
+    std::array<std::byte, 4> too_small{};
+    CRPC_CHECK(!crpc::decode_from(binary(), truncated.readable(), too_small)
+                    .ok());
+}
+
+CRPC_TEST(binary_virtual_derived_roundtrip) {
+    virtual_derived input{};
+    input.a = 0x12345678;
+    input.b = -0x1234;
+
+    buffer encoded;
+    CRPC_CHECK(crpc::encode_into(binary(), input, encoded).ok());
+
+    virtual_derived output{};
+    CRPC_CHECK(crpc::decode_from(binary(), encoded.readable(), output).ok());
+    CRPC_CHECK_EQ(input.a, output.a);
+    CRPC_CHECK_EQ(input.b, output.b);
+}
+
+CRPC_TEST(binary_multimap_roundtrip) {
+    multimap_holder input{};
+    input.values.emplace("alpha", 1.5);
+    input.values.emplace("alpha", 2.5);
+    input.values.emplace("beta", -3.0);
+
+    buffer encoded;
+    CRPC_CHECK(crpc::encode_into(binary(), input, encoded).ok());
+
+    multimap_holder output{};
+    CRPC_CHECK(crpc::decode_from(binary(), encoded.readable(), output).ok());
+    CRPC_CHECK_EQ(std::size_t{3}, output.values.size());
+    std::vector<double> alphas;
+    for (const auto& entry : output.values) {
+        if (entry.first == "alpha") {
+            alphas.push_back(entry.second);
+        }
+    }
+    CRPC_CHECK_EQ(std::size_t{2}, alphas.size());
+    CRPC_CHECK(std::find(alphas.begin(), alphas.end(), 1.5) != alphas.end());
+    CRPC_CHECK(std::find(alphas.begin(), alphas.end(), 2.5) != alphas.end());
 }
 
 CRPC_TEST_MAIN()
