@@ -39,8 +39,10 @@ channel::channel(channel&& other) noexcept
       inbound_(std::move(other.inbound_)),
       capacity_(other.capacity_),
       creator_(other.creator_),
+      shard_(other.shard_),
       name_(std::move(other.name_)) {
     other.capacity_ = 0;
+    other.shard_ = nullptr;
     other.name_.clear();
     // The views carry raw pointers into the old mapping; after the move those
     // addresses are only valid if the mapping itself did not move its pages, which it
@@ -58,8 +60,10 @@ channel& channel::operator=(channel&& other) noexcept {
     inbound_ = std::move(other.inbound_);
     capacity_ = other.capacity_;
     creator_ = other.creator_;
+    shard_ = other.shard_;
     name_ = std::move(other.name_);
     other.capacity_ = 0;
+    other.shard_ = nullptr;
     other.name_.clear();
     bind_views();
     return *this;
@@ -90,9 +94,10 @@ void channel::bind_views() {
 }
 
 result<channel> channel::create(std::string_view name, std::size_t capacity) {
-    if (capacity == 0) {
+    if (capacity == 0 || capacity > channel_max_capacity) {
         return rpc_error{rpc_code::invalid_argument,
-                         "a channel ring must have room for at least one byte"};
+                         "a channel ring must have room for at least one byte and "
+                         "its mapping size must not overflow"};
     }
     // Create the mapping at the full size; `open` with `create` refuses an existing
     // name, which is what keeps two creators from racing into one region.
@@ -135,18 +140,24 @@ result<channel> channel::join(std::string_view name) {
                          "the mapping is too small to be a channel"};
     }
     const channel_header* header = reinterpret_cast<const channel_header*>(base);
-    if (header->magic != channel_magic) {
-        return rpc_error{rpc_code::failed_precondition,
-                         "the mapping was not created by ipc::channel"};
-    }
-    // Acquire pairs with the creator's release: seeing ready == 1 means the two ring
-    // controls are visible too.
+    // Acquire pairs with the creator's release: seeing ready == 1 means every other
+    // field (including magic) is visible. Check readiness FIRST -- before magic --
+    // so a joiner that catches the creation window always gets the retryable
+    // `unavailable`, never a misleading `failed_precondition` (C3).
     if (header->ready.load(std::memory_order_acquire) != 1) {
         return rpc_error{rpc_code::unavailable,
                          "the channel exists but is still being initialised"};
     }
+    if (header->magic != channel_magic) {
+        return rpc_error{rpc_code::failed_precondition,
+                         "the mapping was not created by ipc::channel"};
+    }
     const std::size_t capacity = static_cast<std::size_t>(header->capacity);
-    if (capacity == 0 || mapping.value().size() < channel_mapping_size(capacity)) {
+    // Safe arithmetic against a hostile/foreign header: reject before any
+    // `2 * capacity` or `channel_mapping_size` call that could wrap size_t and
+    // turn an oversized span into a seemingly valid one (C1b).
+    if (capacity == 0 || capacity > channel_max_capacity ||
+        mapping.value().size() < channel_mapping_size(capacity)) {
         return rpc_error{rpc_code::failed_precondition,
                          "the channel's capacity does not fit its mapping"};
     }
@@ -244,6 +255,11 @@ status channel::send(span<const std::byte> data, std::chrono::nanoseconds timeou
         while (std::chrono::steady_clock::now() < deadline) {
             std::this_thread::yield();
             if (outbound_.try_write(data)) {
+                // The bounded fallback is still a successful write: a reader parked
+                // on our runtime must be woken just as on the fast path (C4).
+                if (shard_ != nullptr) {
+                    shard_->notify();
+                }
                 return {};
             }
         }

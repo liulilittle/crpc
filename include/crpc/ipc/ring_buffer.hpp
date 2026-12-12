@@ -50,8 +50,10 @@ namespace crpc {
 namespace ipc {
 
 // The header a ring needs, laid out so it is valid inside shared memory on both
-// platforms: only integers, no pointers, `alignas(64)` so the two indices do not
-// share a cache line with each other or with the payload. `capacity` is stored
+// platforms: only integers, no pointers. The struct's natural alignment is 8 and
+// its size is 32 bytes (two 8-byte atomics, two 8-byte integers); it is NOT
+// `alignas(64)` -- the two indices may share a cache line with each other and with
+// the payload. `capacity` is stored
 // because the two sides must not disagree about it -- a peer that mapped the object
 // with a different size would otherwise scribble outside its own view.
 struct ring_control {

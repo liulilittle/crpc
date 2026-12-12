@@ -18,6 +18,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -270,6 +273,30 @@ CRPC_TEST(ipc_async_shard_thread_parks_without_blocking_the_shard) {
     joined.value().bind_runtime(nullptr);
     shard.stop();
     shard.join();
+}
+
+// C4: every successful write path in send() must ring the bound runtime. There are
+// three: try_send, send's fast path, and send's bounded-fallback write. The last one
+// historically returned `{}` without notify(), so a reader parked on the same runtime
+// could sleep until its timeout even though bytes were already visible. A runtime
+// trigger for that exact path is not reliably schedulable in-process (W5), so this
+// case pins the source-level invariant: three `shard_->notify()` calls in channel.cpp.
+CRPC_TEST(ipc_send_fallback_path_rings_bound_runtime) {
+    namespace fs = std::filesystem;
+    const fs::path source = fs::path(__FILE__).parent_path().parent_path() /
+                            "src" / "ipc" / "channel.cpp";
+    std::ifstream in(source, std::ios::binary);
+    CRPC_REQUIRE(in.good());
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    const std::string needle = "shard_->notify()";
+    std::size_t count = 0;
+    std::size_t pos = 0;
+    while ((pos = text.find(needle, pos)) != std::string::npos) {
+        ++count;
+        pos += needle.size();
+    }
+    CRPC_CHECK_EQ(static_cast<std::size_t>(3), count);
 }
 
 CRPC_TEST_MAIN()

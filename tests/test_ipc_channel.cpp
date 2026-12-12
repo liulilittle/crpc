@@ -14,6 +14,9 @@
 
 #include <atomic>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -257,6 +260,148 @@ CRPC_TEST(channel_carries_a_stream_between_threads_in_order) {
         }
     }
     CRPC_CHECK(in_order);
+}
+
+// --- I-group defect regression cases -------------------------------------------
+// These define the RED evidence for the double-audited C1/C1b/C3/C5/C6/C7 defects.
+// Each must FAIL against the unfixed product code and PASS after the minimal fix.
+
+// C1[C1b]: create() must reject a capacity whose mapping size would overflow size_t.
+// cap=2^63 makes `channel_fixed_size + 2*cap` wrap to 88 bytes, so the unfixed
+// create() maps 88 bytes while claiming 2^63 and then writes ring controls past the
+// end -> access violation. The fixed create() rejects it with invalid_argument and
+// leaves no name behind. This case never dereferences the result on the fixed path.
+CRPC_TEST(channel_create_rejects_overflowing_capacity) {
+    session s;
+    constexpr std::size_t huge = std::size_t{1} << (sizeof(std::size_t) * 8 - 1);
+    auto bad = channel::create(s.name, huge);
+    CRPC_CHECK_FALSE(bad.ok());
+    if (!bad.ok()) {
+        CRPC_CHECK_EQ(static_cast<int>(rpc_code::invalid_argument),
+                      static_cast<int>(bad.error().code));
+    }
+    auto exists = fs::shared_memory::exists(s.name);
+    CRPC_CHECK(exists.ok());
+    if (exists.ok()) {
+        CRPC_CHECK_FALSE(exists.value());
+    }
+}
+
+// C1b boundary: the largest accepted capacity is (SIZE_MAX - fixed)/2. One past it
+// also wraps (to fixed+2) and must be rejected; the exact bound must be accepted
+// without overflow. We check the arithmetic and rejection without actually mapping
+// the (astronomically large) bound mapping.
+CRPC_TEST(channel_create_rejects_capacity_at_overflow_boundary) {
+    session s;
+    constexpr std::size_t fixed = channel_fixed_size;
+    constexpr std::size_t bound = (std::numeric_limits<std::size_t>::max() - fixed) / 2;
+    CRPC_CHECK_EQ(fixed, channel_mapping_size(0));
+    CRPC_CHECK_EQ(fixed + 2 * bound, channel_mapping_size(bound));
+    auto over = channel::create(s.name, bound + 1);
+    CRPC_CHECK_FALSE(over.ok());
+    if (!over.ok()) {
+        CRPC_CHECK_EQ(static_cast<int>(rpc_code::invalid_argument),
+                      static_cast<int>(over.error().code));
+    }
+}
+
+// C1b join half: a malicious/foreign header that claims capacity=2^63 in a tiny
+// mapping must be rejected. The unfixed join checks
+// `size < channel_mapping_size(capacity)` with a wrapped size (216/88 bytes) and
+// accepts the oversized span -> later reads are out of bounds. Fixed join uses
+// safe arithmetic and rejects with failed_precondition.
+CRPC_TEST(channel_join_rejects_capacity_that_overflows_its_mapping) {
+    session s;
+    (void)fs::shared_memory::remove(s.name);
+    // A minimal valid channel mapping (capacity 64) to get a name on the host.
+    auto seed = channel::create(s.name, 64);
+    CRPC_REQUIRE(seed.ok());
+    // Keep seed alive: on Windows the named mapping exists only while a handle is
+    // open. Open a second view and corrupt the header capacity in place.
+    auto raw = fs::shared_memory::open(s.name, 0, fs::shared_memory_mode::open_existing);
+    CRPC_REQUIRE(raw.ok());
+    CRPC_REQUIRE(raw.value().size() >= channel_fixed_size);
+    auto* header = reinterpret_cast<channel_header*>(raw.value().bytes().data());
+    header->magic = channel_magic;
+    header->capacity = std::size_t{1} << (sizeof(std::size_t) * 8 - 1);
+    header->ready.store(1, std::memory_order_release);
+
+    auto joined = channel::join(s.name);
+    CRPC_CHECK_FALSE(joined.ok());
+    if (!joined.ok()) {
+        CRPC_CHECK_EQ(static_cast<int>(rpc_code::failed_precondition),
+                      static_cast<int>(joined.error().code));
+    }
+}
+
+// C3: during the creation window BEFORE the creator publishes magic, join must
+// report the retryable `unavailable`, not `failed_precondition`. The unfixed code
+// checks magic first: a header with magic != channel_magic returns
+// failed_precondition even when ready==0 ("still being created"). The fixed code
+// checks ready FIRST, so any not-yet-ready header yields unavailable.
+CRPC_TEST(channel_join_reports_unavailable_during_ready_window) {
+    session s;
+    (void)fs::shared_memory::remove(s.name);
+    auto seed = channel::create(s.name, 64);
+    CRPC_REQUIRE(seed.ok());
+    auto raw = fs::shared_memory::open(s.name, 0, fs::shared_memory_mode::open_existing);
+    CRPC_REQUIRE(raw.ok());
+    auto* header = reinterpret_cast<channel_header*>(raw.value().bytes().data());
+    header->magic = 0; // creator has not published magic yet
+    header->ready.store(0, std::memory_order_release);
+
+    auto joined = channel::join(s.name);
+    CRPC_CHECK_FALSE(joined.ok());
+    if (!joined.ok()) {
+        CRPC_CHECK_EQ(static_cast<int>(rpc_code::unavailable),
+                      static_cast<int>(joined.error().code));
+    }
+}
+
+// C5: a move must transfer shard_ to the destination and null it in the source.
+// With the bug, the destination keeps shard_==nullptr (notify lost) and the source
+// retains the pointer (dangling binding). Both are asserted white-box via the
+// CRPC_TESTING seam exposed on channel. This is the C5 structural red evidence.
+CRPC_TEST(channel_move_transfers_and_clears_runtime_binding) {
+    session s;
+    auto created = channel::create(s.name, 64);
+    CRPC_REQUIRE(created.ok());
+    auto joined = channel::join(s.name);
+    CRPC_REQUIRE(joined.ok());
+
+    crpc::runtime_options options;
+    crpc::runtime shard(options);
+    created.value().bind_runtime(&shard);
+    CRPC_CHECK(&shard == created.value().test_runtime_binding());
+
+    channel moved = std::move(created.value());
+    CRPC_CHECK(&shard == moved.test_runtime_binding());
+    CRPC_CHECK(nullptr == created.value().test_runtime_binding());
+
+    // Move-assignment path too.
+    channel assigned;
+    assigned = std::move(moved);
+    CRPC_CHECK(&shard == assigned.test_runtime_binding());
+    CRPC_CHECK(nullptr == moved.test_runtime_binding());
+}
+
+// C6: ring_control is NOT 64-byte aligned; the comment claiming alignas(64) is
+// wrong. Pin the real ABI so a future accidental alignas change is caught.
+CRPC_TEST(channel_ring_control_abi_is_documented_actual_alignment) {
+    CRPC_CHECK_EQ(static_cast<std::size_t>(8), alignof(ring_control));
+    CRPC_CHECK_EQ(static_cast<std::size_t>(32), sizeof(ring_control));
+    CRPC_CHECK_EQ(static_cast<std::size_t>(88), channel_fixed_size);
+}
+
+// C7: an atomic u64 shared across processes must be lock-free on this platform;
+// the product header must carry a static_assert guard. The guard is a compile-time
+// property; this case asserts the platform fact it relies on at runtime too.
+CRPC_TEST(channel_atomic_u64_is_lock_free) {
+    CRPC_CHECK(std::atomic<std::uint64_t>::is_always_lock_free);
+    std::atomic<std::uint64_t> value{0};
+    value.store(1, std::memory_order_relaxed);
+    CRPC_CHECK_EQ(static_cast<std::uint64_t>(1),
+                  value.load(std::memory_order_relaxed));
 }
 
 CRPC_TEST_MAIN()

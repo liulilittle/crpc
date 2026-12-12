@@ -58,6 +58,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -90,9 +91,26 @@ inline constexpr std::size_t channel_fixed_size =
 
 // Number of payload bytes `create` must ask `shared_memory` for, given a ring
 // capacity. Exposed so a caller sizing a mapping knows the real length.
+//
+// Precondition: `capacity` must satisfy
+//   capacity <= (SIZE_MAX - channel_fixed_size) / 2
+// i.e. `channel_mapping_size(capacity)` must not overflow size_t. `create` enforces
+// this and rejects larger values with `invalid_argument`; a direct call with an
+// out-of-range capacity has an undefined (wrapped) result.
 [[nodiscard]] constexpr std::size_t channel_mapping_size(std::size_t capacity) noexcept {
     return channel_fixed_size + 2 * capacity;
 }
+
+// Largest ring capacity whose mapping size does not overflow size_t. The division
+// is the safe form: no intermediate `2 * capacity` can wrap before the bound check.
+inline constexpr std::size_t channel_max_capacity =
+    (std::numeric_limits<std::size_t>::max() - channel_fixed_size) / 2;
+
+// A u64 atomic stored in a cross-process mapping must be lock-free: a process-shared
+// lock would not be visible to the peer. x86-64 and ARM64 satisfy this; a platform
+// where it does not must fail to build rather than silently corrupt the channel.
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
+              "ipc::channel requires a lock-free 64-bit atomic");
 
 // One end of a full-duplex channel. `send` writes to the peer, `receive` reads what
 // the peer sent; a single end never does both to the same ring.
@@ -165,6 +183,12 @@ public:
     [[nodiscard]] bool valid() const noexcept { return mapping_.valid(); }
     [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
     [[nodiscard]] std::string_view name() const noexcept { return name_; }
+
+#if defined(CRPC_TESTING)
+    // Test-only seam (mirrors the 6+1 registry seams): exposes the runtime binding
+    // so a case can assert that a move migrated it and reset the source.
+    [[nodiscard]] runtime* test_runtime_binding() const noexcept { return shard_; }
+#endif
 
 private:
     // Re-binds the two views to the current mapping. Called after a move, because a
