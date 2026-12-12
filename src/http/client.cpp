@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <system_error>
 #include <utility>
@@ -157,11 +158,34 @@ private:
 };
 
 [[nodiscard]] bool is_chunked(const header_list& headers) {
-    const std::string* value = headers.find("transfer-encoding");
-    if (value == nullptr) {
+    // Transfer-Encoding is a comma-separated list that may be split across several
+    // field lines; only the last coding in the combined sequence decides framing
+    // (RFC 9112 6.1). Match the final token exactly, ignoring case and OWS, so a
+    // substring such as "xchunked" is never mistaken for the chunked coding.
+    std::vector<std::string_view> values = headers.get_all("transfer-encoding");
+    if (values.empty()) {
         return false;
     }
-    return lower(*value).find("chunked") != std::string::npos;
+    std::string_view last;
+    for (const std::string_view field : values) {
+        std::size_t start = 0;
+        while (start <= field.size()) {
+            const std::size_t comma = field.find(',', start);
+            last = field.substr(
+                start, comma == std::string_view::npos ? std::string_view::npos : comma - start);
+            while (!last.empty() && (last.front() == ' ' || last.front() == '\t')) {
+                last.remove_prefix(1);
+            }
+            while (!last.empty() && (last.back() == ' ' || last.back() == '\t')) {
+                last.remove_suffix(1);
+            }
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            start = comma + 1;
+        }
+    }
+    return lower(last) == "chunked";
 }
 
 // True when a comma-separated Connection value carries the token. HTTP
@@ -610,6 +634,10 @@ result<response> client::send(method verb, std::string_view target, span<const s
                         rpc_error{rpc_code::protocol_error, "a malformed chunk size"});
                 }
                 saw_digit = true;
+                if (size > (std::numeric_limits<std::size_t>::max() - digit) / 16u) {
+                    return fail_after_request(rpc_error{
+                        rpc_code::protocol_error, "a chunk size that overflows"});
+                }
                 size = size * 16 + static_cast<std::size_t>(digit);
             }
             if (!saw_digit) {

@@ -174,11 +174,14 @@ private:
 class reader;
 
 [[nodiscard]] status decode_document_body(reader& in, std::size_t body_length,
-                                          bson_document& out);
-[[nodiscard]] status decode_embedded(reader& in, bson_document& out);
+                                           bson_document& out, std::size_t depth,
+                                           std::size_t max_depth);
+[[nodiscard]] status decode_embedded(reader& in, bson_document& out, std::size_t depth,
+                                     std::size_t max_depth);
 
 // Decodes one value whose type byte has already been read.
-[[nodiscard]] status decode_value(reader& in, std::uint8_t type, bson_value& value) {
+[[nodiscard]] status decode_value(reader& in, std::uint8_t type, bson_value& value,
+                                  std::size_t depth, std::size_t max_depth) {
     value = bson_value{};
     value.type = static_cast<bson_type>(type);
     switch (value.type) {
@@ -192,7 +195,7 @@ class reader;
         break;
     case bson_type::document: {
         bson_document nested;
-        const status decoded = decode_embedded(in, nested);
+        const status decoded = decode_embedded(in, nested, depth + 1, max_depth);
         if (!decoded) {
             return decoded;
         }
@@ -203,7 +206,7 @@ class reader;
         // An array is a document whose keys are "0", "1", ...; the keys are ignored on
         // decode and the values taken in order, which is what the format guarantees.
         bson_document nested;
-        const status decoded = decode_embedded(in, nested);
+        const status decoded = decode_embedded(in, nested, depth + 1, max_depth);
         if (!decoded) {
             return decoded;
         }
@@ -283,7 +286,7 @@ class reader;
         }
         (void)in.string_value();
         bson_document scope;
-        const status decoded = decode_embedded(in, scope);
+        const status decoded = decode_embedded(in, scope, depth + 1, max_depth);
         if (!decoded) {
             return decoded;
         }
@@ -298,7 +301,8 @@ class reader;
 
 // Decodes a document body (the elements and the trailing NUL), given the total length.
 [[nodiscard]] status decode_document_body(reader& in, std::size_t body_length,
-                                          bson_document& out) {
+                                           bson_document& out, std::size_t depth,
+                                           std::size_t max_depth) {
     const std::size_t end = in.offset() + body_length;
     while (in.offset() < end) {
         const std::uint8_t type = in.u8();
@@ -319,7 +323,7 @@ class reader;
             return status{rpc_code::decode_error, "a BSON key is unterminated"};
         }
         bson_value value;
-        const status decoded = decode_value(in, type, value);
+        const status decoded = decode_value(in, type, value, depth, max_depth);
         if (!decoded) {
             return decoded;
         }
@@ -331,7 +335,13 @@ class reader;
     return status{rpc_code::decode_error, "a BSON document has no terminator"};
 }
 
-[[nodiscard]] status decode_embedded(reader& in, bson_document& out) {
+[[nodiscard]] status decode_embedded(reader& in, bson_document& out, std::size_t depth,
+                                     std::size_t max_depth) {
+    // All three recursive branches (document, array, code-with-scope) come
+    // through here, so one check at the single recursion entry covers them.
+    if (depth > max_depth) {
+        return status{rpc_code::decode_error, "a BSON document is nested too deeply"};
+    }
     const std::int32_t declared = in.i32();
     if (in.failed() || declared < 5) {
         return status{rpc_code::decode_error, "a BSON sub-document length is impossible"};
@@ -340,7 +350,7 @@ class reader;
     if (!in.need(length - 4)) {
         return status{rpc_code::decode_error, "a BSON sub-document runs past its parent"};
     }
-    return decode_document_body(in, length - 4, out);
+    return decode_document_body(in, length - 4, out, depth, max_depth);
 }
 
 } // namespace
@@ -675,7 +685,8 @@ result<std::size_t> peek_bson_size(span<const std::byte> data) {
     return static_cast<std::size_t>(declared);
 }
 
-status decode_bson(span<const std::byte> data, bson_document& out, std::size_t& consumed) {
+status decode_bson_limited(span<const std::byte> data, bson_document& out,
+                           std::size_t& consumed, std::size_t max_depth) {
     consumed = 0;
     out = bson_document{};
     result<std::size_t> size = peek_bson_size(data);
@@ -691,7 +702,7 @@ status decode_bson(span<const std::byte> data, bson_document& out, std::size_t& 
         return status{rpc_code::decode_error, "a BSON document length could not be read"};
     }
     const std::size_t length = static_cast<std::size_t>(declared);
-    const status body = decode_document_body(in, length - 4, out);
+    const status body = decode_document_body(in, length - 4, out, 0, max_depth);
     if (!body) {
         out = bson_document{};
         return body;
@@ -703,6 +714,10 @@ status decode_bson(span<const std::byte> data, bson_document& out, std::size_t& 
     }
     consumed = length;
     return status{};
+}
+
+status decode_bson(span<const std::byte> data, bson_document& out, std::size_t& consumed) {
+    return decode_bson_limited(data, out, consumed, bson_default_max_depth);
 }
 
 } // namespace mongo

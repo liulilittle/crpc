@@ -1600,4 +1600,130 @@ CRPC_TEST(hbase_rest_redials_after_the_gateway_retires_the_connection) {
     CRPC_CHECK_EQ(std::size_t{2}, server.accepted());
 }
 
+// A client backed by one scripted channel. No sockets, so the framing cases below are
+// exact: the whole response is handed to the reader and EOF follows it.
+[[nodiscard]] std::unique_ptr<http::client> client_of(std::string script) {
+    http::client_options options;
+    options.host = "fake";
+    options.keep_alive = true;
+    return std::unique_ptr<http::client>(
+        new http::client(std::move(options), fake_channel::serving(std::move(script))));
+}
+
+// --- Batch 8: chunk-size overflow and Transfer-Encoding framing --------------
+
+// C1: a chunk size whose hexadecimal accumulation wraps around 2^64 back to zero
+// is a request-smuggling primitive: the wrapped zero is read as the terminating
+// chunk, yielding a 200 with an empty body. Accumulation must be checked and
+// fail with protocol_error before it wraps.
+CRPC_TEST(chunk_size_overflow_is_rejected_not_smuggled) {
+    // 17 hex digits: 0x10000000000000000 wraps to 0 on a 64-bit size_t, but
+    // overflows any narrower size_t too. One more digit keeps it unambiguous.
+    const std::string huge_size = "100000000000000000";
+    const std::string script =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n" +
+        huge_size + "\r\n"
+        "X\r\n"
+        "0\r\n"
+        "\r\n";
+    std::unique_ptr<http::client> link = client_of(script);
+    const result<http::response> reply = link->send(http::method::get, "/x", {});
+    CRPC_CHECK_FALSE(reply.ok());
+    if (!reply) {
+        CRPC_CHECK_EQ(rpc_code::protocol_error, reply.error().code);
+    }
+}
+
+// C2: two Transfer-Encoding fields (gzip then chunked) must be combined in order:
+// the chunk framing is removed and the gzip-coded body is handed back as bytes
+// the caller decodes. The vulnerable client saw only the first field, decided
+// "not chunked", and returned the raw chunked wire string as the body.
+CRPC_TEST(multiple_transfer_encoding_fields_frame_as_chunked) {
+    const std::string script =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: gzip\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "3\r\n"
+        "abc\r\n"
+        "0\r\n"
+        "\r\n";
+    std::unique_ptr<http::client> link = client_of(script);
+    const result<http::response> reply = link->send(http::method::get, "/x", {});
+    CRPC_CHECK(reply.ok());
+    if (reply) {
+        CRPC_CHECK_EQ(std::string("abc"), reply.value().body);
+    }
+}
+
+// Control group: one field whose last token is chunked must frame identically.
+CRPC_TEST(transfer_encoding_comma_list_frames_as_chunked) {
+    const std::string script =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: gzip, chunked\r\n"
+        "\r\n"
+        "3\r\n"
+        "abc\r\n"
+        "0\r\n"
+        "\r\n";
+    std::unique_ptr<http::client> link = client_of(script);
+    const result<http::response> reply = link->send(http::method::get, "/x", {});
+    CRPC_CHECK(reply.ok());
+    if (reply) {
+        CRPC_CHECK_EQ(std::string("abc"), reply.value().body);
+    }
+}
+
+// A substring match must not treat "xchunked" as the chunked coding.
+CRPC_TEST(transfer_encoding_substring_is_not_chunked) {
+    const std::string script =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: xchunked\r\n"
+        "Content-Length: 2\r\n"
+        "\r\n"
+        "hi";
+    std::unique_ptr<http::client> link = client_of(script);
+    const result<http::response> reply = link->send(http::method::get, "/x", {});
+    CRPC_CHECK(reply.ok());
+    if (reply) {
+        CRPC_CHECK_EQ(std::string("hi"), reply.value().body);
+    }
+}
+
+// Case and optional whitespace on the final token are insignificant.
+CRPC_TEST(transfer_encoding_last_token_case_and_ows) {
+    const std::string script =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: gzip,\t ChUnKeD  \r\n"
+        "\r\n"
+        "3\r\n"
+        "abc\r\n"
+        "0\r\n"
+        "\r\n";
+    std::unique_ptr<http::client> link = client_of(script);
+    const result<http::response> reply = link->send(http::method::get, "/x", {});
+    CRPC_CHECK(reply.ok());
+    if (reply) {
+        CRPC_CHECK_EQ(std::string("abc"), reply.value().body);
+    }
+}
+
+// Chunked not in the final position is close-delimited (RFC 9112 6.3); the
+// client must not reject it and must not try to parse a chunk body.
+CRPC_TEST(transfer_encoding_non_final_chunked_is_close_delimited) {
+    const std::string script =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked, gzip\r\n"
+        "\r\n"
+        "plain body until close";
+    std::unique_ptr<http::client> link = client_of(script);
+    const result<http::response> reply = link->send(http::method::get, "/x", {});
+    CRPC_CHECK(reply.ok());
+    if (reply) {
+        CRPC_CHECK_EQ(std::string("plain body until close"), reply.value().body);
+    }
+}
+
 CRPC_TEST_MAIN()

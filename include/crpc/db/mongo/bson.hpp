@@ -33,6 +33,10 @@ namespace crpc {
 namespace db {
 namespace mongo {
 
+// Default nesting limit for recursive BSON documents, arrays and code-with-scope
+// values. A hostile network stream must not be able to exhaust the stack.
+inline constexpr std::size_t bson_default_max_depth = 128;
+
 // The element type bytes. The names follow the specification, with a trailing
 // underscore where the name would collide with a C++ keyword.
 enum class bson_type : std::uint8_t {
@@ -155,7 +159,16 @@ private:
 // A truncated or malformed document is an error, never a partial value: half a document
 // is indistinguishable from a different document.
 [[nodiscard]] CRPC_API status decode_bson(span<const std::byte> data,
-                                          bson_document& out, std::size_t& consumed);
+                                           bson_document& out, std::size_t& consumed);
+
+// Depth-limited variant. `max_depth` caps how deeply documents, arrays and
+// code-with-scope values may nest; a hostile stream past the limit returns a
+// clean decode_error instead of exhausting the stack. The three-argument
+// decode_bson keeps its signature and delegates here with
+// bson_default_max_depth.
+[[nodiscard]] CRPC_API status decode_bson_limited(span<const std::byte> data,
+                                                  bson_document& out, std::size_t& consumed,
+                                                  std::size_t max_depth);
 
 // The size the document at the front of `data` claims. Useful for framing before
 // decoding; a claim smaller than five bytes is refused.

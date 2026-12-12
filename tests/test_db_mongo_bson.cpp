@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,30 @@ using bytes = std::vector<std::byte>;
         out.push_back(digits[value >> 4]);
         out.push_back(digits[value & 0x0fu]);
     }
+    return out;
+}
+
+void put_u32_le(bytes& out, std::size_t value) {
+    for (int i = 0; i < 4; ++i) {
+        out.push_back(static_cast<std::byte>((value >> (8 * i)) & 0xffu));
+    }
+}
+
+// A document nested `depth` levels deep. The innermost document holds one int32
+// field; every wrapper is an embedded document under key "x". Filled in one
+// forward pass so even a very large depth is O(n) to build.
+[[nodiscard]] bytes nested_document(std::size_t depth) {
+    const bytes inner = document({0x10, 'v', 0x00, 0x00, 0x00, 0x00, 0x00});
+    bytes out;
+    out.reserve(inner.size() + 8 * depth);
+    for (std::size_t i = 0; i < depth; ++i) {
+        put_u32_le(out, inner.size() + 8 * (depth - i));
+        out.push_back(std::byte{0x03});
+        out.push_back(std::byte{'x'});
+        out.push_back(std::byte{0});
+    }
+    out.insert(out.end(), inner.begin(), inner.end());
+    out.insert(out.end(), depth, std::byte{0});
     return out;
 }
 
@@ -275,6 +300,38 @@ CRPC_TEST(bson_decodes_a_document_with_a_leading_and_trailing_field) {
         crpc::db::mongo::decode_bson(view(encoded), decoded, consumed)));
     CRPC_CHECK_EQ(std::string("$db"), decoded.fields().front().first);
     CRPC_CHECK_EQ(std::string("ok"), decoded.fields().back().first);
+}
+
+CRPC_TEST(bson_decodes_a_shallow_nested_document) {
+    // Nesting well under the depth ceiling still decodes.
+    const bytes encoded = nested_document(100);
+    bson_document decoded;
+    std::size_t consumed = 0;
+    const crpc::status read = crpc::db::mongo::decode_bson(view(encoded), decoded, consumed);
+    CRPC_CHECK(static_cast<bool>(read));
+    CRPC_CHECK_EQ(encoded.size(), consumed);
+    const bson_document* cursor = &decoded;
+    for (int i = 0; i < 100; ++i) {
+        const bson_value* child = cursor->find("x");
+        CRPC_REQUIRE(child != nullptr);
+        CRPC_REQUIRE(child->document != nullptr);
+        cursor = child->document.get();
+    }
+    CRPC_CHECK(cursor->find("v") != nullptr);
+}
+
+CRPC_TEST(bson_refuses_an_overly_deep_document) {
+    // A hostile stream nesting far past the ceiling must come back as a clean
+    // decode_error, not exhaust the stack. This case is guarded by the harness'
+    // SEH filter, so a regression that removes the depth limit fails the suite
+    // with a CRASH line rather than hanging CI behind a dialog.
+    const bytes encoded = nested_document(512);
+    bson_document decoded;
+    std::size_t consumed = 0;
+    const crpc::status read = crpc::db::mongo::decode_bson(view(encoded), decoded, consumed);
+    CRPC_CHECK_FALSE(static_cast<bool>(read));
+    CRPC_CHECK_EQ(crpc::rpc_code::decode_error, read.code());
+    CRPC_CHECK_EQ(std::size_t{0}, consumed);
 }
 
 CRPC_TEST_MAIN()
