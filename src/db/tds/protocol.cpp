@@ -363,17 +363,22 @@ namespace {
 // pairs, a six-byte client id, and three more pairs plus the SSPI length.
 constexpr std::size_t login7_fixed_size = 94;
 
-void write_pair(std::vector<std::byte>& out, std::size_t& cursor, const std::string& text,
-                std::vector<std::byte>& variables) {
-    const std::uint16_t offset = static_cast<std::uint16_t>(login7_fixed_size + variables.size());
+status write_pair(std::vector<std::byte>& out, std::size_t& cursor, const std::string& text,
+                  std::vector<std::byte>& variables) {
     const std::vector<std::byte> encoded = utf16le(text);
-    // The length field counts characters, not bytes: a two-byte difference per
-    // character is the classic off-by-double bug.
-    const auto characters = static_cast<std::uint16_t>(text.size());
+    const std::size_t units = encoded.size() / 2;
+    if (units > 0xFFFFu) {
+        return status{rpc_code::invalid_argument, "a LOGIN7 string exceeds 65535 characters"};
+    }
+    const std::uint16_t offset = static_cast<std::uint16_t>(login7_fixed_size + variables.size());
+    // The length field counts UTF-16 code units, not UTF-8 bytes (protocol.hpp:14-15).
+    // A supplementary code point is a surrogate pair: two units for one character.
+    const auto characters = static_cast<std::uint16_t>(units);
     patch_le16(out, cursor, offset);
     patch_le16(out, cursor + 2, characters);
     cursor += 4;
     variables.insert(variables.end(), encoded.begin(), encoded.end());
+    return status{};
 }
 
 } // namespace
@@ -400,32 +405,52 @@ status encode_login7(std::vector<std::byte>& out, const login7& value) {
     // ClientTimeZone and ClientLCID stay zero.
 
     std::size_t cursor = 36;
-    write_pair(out, cursor, value.host_name, variables);
-    write_pair(out, cursor, value.user_name, variables);
+    if (const status written = write_pair(out, cursor, value.host_name, variables); !written) {
+        return written;
+    }
+    if (const status written = write_pair(out, cursor, value.user_name, variables); !written) {
+        return written;
+    }
 
     // Password: length in characters, bytes obfuscated.
     {
+        const std::size_t units = utf16le(value.password).size() / 2;
+        if (units > 0xFFFFu) {
+            return status{rpc_code::invalid_argument, "a LOGIN7 password exceeds 65535 characters"};
+        }
         const auto offset = static_cast<std::uint16_t>(login7_fixed_size + variables.size());
         const std::vector<std::uint8_t> encoded = obfuscate_password(value.password);
         patch_le16(out, cursor, offset);
-        patch_le16(out, cursor + 2, static_cast<std::uint16_t>(value.password.size()));
+        patch_le16(out, cursor + 2, static_cast<std::uint16_t>(units));
         cursor += 4;
         for (const std::uint8_t byte : encoded) {
             variables.push_back(byte_of(byte));
         }
     }
 
-    write_pair(out, cursor, value.application_name, variables);
-    write_pair(out, cursor, value.server_name, variables);
+    if (const status written = write_pair(out, cursor, value.application_name, variables);
+        !written) {
+        return written;
+    }
+    if (const status written = write_pair(out, cursor, value.server_name, variables); !written) {
+        return written;
+    }
 
     // Extension / unused pair stays zero-length.
     patch_le16(out, cursor, 0);
     patch_le16(out, cursor + 2, 0);
     cursor += 4;
 
-    write_pair(out, cursor, value.client_interface_name, variables);
-    write_pair(out, cursor, value.language, variables);
-    write_pair(out, cursor, value.database, variables);
+    if (const status written = write_pair(out, cursor, value.client_interface_name, variables);
+        !written) {
+        return written;
+    }
+    if (const status written = write_pair(out, cursor, value.language, variables); !written) {
+        return written;
+    }
+    if (const status written = write_pair(out, cursor, value.database, variables); !written) {
+        return written;
+    }
 
     // ClientID: six bytes, zero when the caller has none.
     for (std::size_t i = 0; i < 6; ++i) {
@@ -438,8 +463,14 @@ status encode_login7(std::vector<std::byte>& out, const login7& value) {
     patch_le16(out, cursor + 2, 0);
     cursor += 4;
 
-    write_pair(out, cursor, value.attach_db_file, variables);
-    write_pair(out, cursor, value.change_password, variables);
+    if (const status written = write_pair(out, cursor, value.attach_db_file, variables);
+        !written) {
+        return written;
+    }
+    if (const status written = write_pair(out, cursor, value.change_password, variables);
+        !written) {
+        return written;
+    }
 
     // SSPI long length.
     patch_le16(out, cursor, 0);
@@ -880,20 +911,22 @@ status encode_rpc(std::vector<std::byte>& out, const rpc_request& request) {
         put_le16(out, 0xFFFFu);
         put_le16(out, request.proc_id);
     } else {
-        if (request.proc_name.size() > 0xFFFFu / 2) {
+        const std::vector<std::byte> name = utf16le(request.proc_name);
+        const std::size_t units = name.size() / 2;
+        if (units > 0xFFFFu) {
             return status{rpc_code::invalid_argument, "the RPC name is too long"};
         }
-        put_le16(out, static_cast<std::uint16_t>(request.proc_name.size()));
-        const std::vector<std::byte> name = utf16le(request.proc_name);
+        put_le16(out, static_cast<std::uint16_t>(units));
         out.insert(out.end(), name.begin(), name.end());
     }
     put_le16(out, request.option_flags);
     for (const rpc_parameter& param : request.params) {
-        if (param.name.size() > 0xFFu) {
+        const std::vector<std::byte> name = utf16le(param.name);
+        const std::size_t units = name.size() / 2;
+        if (units > 0xFFu) {
             return status{rpc_code::invalid_argument, "an RPC parameter name is too long"};
         }
-        put_u8(out, static_cast<std::uint8_t>(param.name.size()));
-        const std::vector<std::byte> name = utf16le(param.name);
+        put_u8(out, static_cast<std::uint8_t>(units));
         out.insert(out.end(), name.begin(), name.end());
         put_u8(out, param.status);
         put_type_info(out, param.info);

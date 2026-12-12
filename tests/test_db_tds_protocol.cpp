@@ -25,6 +25,8 @@ using crpc::db::tds::packet_header;
 using crpc::db::tds::packet_type;
 using crpc::db::tds::prelogin;
 using crpc::db::tds::prelogin_option;
+using crpc::db::tds::rpc_parameter;
+using crpc::db::tds::rpc_request;
 using crpc::db::tds::token;
 using crpc::db::tds::token_reader;
 using crpc::db::tds::token_type;
@@ -74,6 +76,16 @@ void put_be32(std::vector<std::byte>& out, std::uint32_t value) {
 void put_text(std::vector<std::byte>& out, std::string_view text) {
     const std::vector<std::byte> encoded = crpc::db::tds::utf16le(text);
     out.insert(out.end(), encoded.begin(), encoded.end());
+}
+
+[[nodiscard]] std::uint16_t le16_at(const std::vector<std::byte>& data, std::size_t at) noexcept {
+    return static_cast<std::uint16_t>(
+        static_cast<std::uint8_t>(data[at]) |
+        (static_cast<std::uint16_t>(static_cast<std::uint8_t>(data[at + 1])) << 8));
+}
+
+[[nodiscard]] std::uint8_t u8_at(const std::vector<std::byte>& data, std::size_t at) noexcept {
+    return static_cast<std::uint8_t>(data[at]);
 }
 
 } // namespace
@@ -210,6 +222,117 @@ CRPC_TEST(tds_login7_layout) {
                            static_cast<std::uint8_t>(packet[i + 1]) == 'w';
         CRPC_CHECK_FALSE(plain);
     }
+}
+
+CRPC_TEST(tds_login7_length_fields_count_utf16_units) {
+    // Every LOGIN7 string carries a USHORT *character* count measured in UTF-16
+    // code units, not UTF-8 bytes and not Unicode code points (protocol.hpp:14-15).
+    // A BMP character outside ASCII is 2 UTF-8 bytes but 1 UTF-16 code unit.
+    const std::string umlauts = "\xC3\x84\xC3\x84\xC3\x84\xC3\x84\xC3\x84\xC3\x84\xC3\x84\xC3\x84"; // 8 x U+00C4
+    CRPC_CHECK_EQ(std::size_t{16}, umlauts.size());  // UTF-8 byte count
+    CRPC_CHECK_EQ(std::size_t{8},
+                  crpc::db::tds::utf16le(umlauts).size() / 2); // UTF-16 code-unit count
+
+    login7 value;
+    value.user_name = umlauts;
+    value.password = umlauts;
+    std::vector<std::byte> packet;
+    CRPC_REQUIRE(crpc::db::tds::encode_login7(packet, value).ok());
+
+    // LOGIN7 fixed layout: host pair @36, user pair @40 (length @42),
+    // password pair @44 (length @46). See tds_login7_layout.
+    CRPC_CHECK_EQ(8, static_cast<int>(le16_at(packet, 42)));  // user_name
+    CRPC_CHECK_EQ(8, static_cast<int>(le16_at(packet, 46)));  // password
+}
+
+CRPC_TEST(tds_login7_surrogate_pair_is_two_units) {
+    // The decisive discriminant: U+1F600 is ONE Unicode code point and FOUR UTF-8
+    // bytes, but TWO UTF-16 code units. Writing a byte count (4) or a code-point
+    // count (1) would both be wrong; the wire field must read 2.
+    const std::string emoji = "\xF0\x9F\x98\x80"; // U+1F600
+    CRPC_CHECK_EQ(std::size_t{4}, emoji.size());
+    CRPC_CHECK_EQ(std::size_t{2}, crpc::db::tds::utf16le(emoji).size() / 2);
+
+    login7 value;
+    value.user_name = emoji;
+    value.password = emoji;
+    std::vector<std::byte> packet;
+    CRPC_REQUIRE(crpc::db::tds::encode_login7(packet, value).ok());
+    CRPC_CHECK_EQ(2, static_cast<int>(le16_at(packet, 42)));  // user_name
+    CRPC_CHECK_EQ(2, static_cast<int>(le16_at(packet, 46)));  // password
+}
+
+CRPC_TEST(tds_login7_ascii_and_empty_lengths_regression) {
+    // Normal paths must stay correct: ASCII is one unit per byte, empty is zero.
+    login7 ascii;
+    ascii.host_name = "abcdefgh";
+    ascii.user_name = "abcd";
+    ascii.password = "abcdefgh";
+    std::vector<std::byte> packet;
+    CRPC_REQUIRE(crpc::db::tds::encode_login7(packet, ascii).ok());
+    CRPC_CHECK_EQ(8, static_cast<int>(le16_at(packet, 38)));  // host_name
+    CRPC_CHECK_EQ(4, static_cast<int>(le16_at(packet, 42)));  // user_name
+    CRPC_CHECK_EQ(8, static_cast<int>(le16_at(packet, 46)));  // password
+
+    login7 empty;
+    std::vector<std::byte> empty_packet;
+    CRPC_REQUIRE(crpc::db::tds::encode_login7(empty_packet, empty).ok());
+    CRPC_CHECK_EQ(0, static_cast<int>(le16_at(empty_packet, 42)));
+    CRPC_CHECK_EQ(0, static_cast<int>(le16_at(empty_packet, 46)));
+}
+
+CRPC_TEST(tds_rpc_name_length_fields_count_utf16_units) {
+    // RPC carries the same class of field: ProcName is a US_VARCHAR whose count
+    // is the number of UTF-16 code units (MS-TDS 2.2.6.13 / 2.2.5.5.2), and a
+    // parameter name is a B_VARCHAR with the same unit basis.
+    const std::string umlauts = "\xC3\x84\xC3\x84\xC3\x84\xC3\x84\xC3\x84\xC3\x84\xC3\x84\xC3\x84"; // 8 x U+00C4
+    rpc_request req;
+    req.proc_name = umlauts;
+    rpc_parameter param;
+    param.name = umlauts;
+    param.info.type = 0x38; // INT4: fixed width, no value length prefix
+    req.params.push_back(param);
+    std::vector<std::byte> body;
+    CRPC_REQUIRE(crpc::db::tds::encode_rpc(body, req).ok());
+    // ProcName: USHORT count at byte 0, then 16 UTF-16LE bytes, then option flags.
+    CRPC_CHECK_EQ(8, static_cast<int>(le16_at(body, 0)));
+    // Param name: BYTE count at byte 20 (2 + 16 + 2 flags).
+    CRPC_CHECK_EQ(8, static_cast<int>(u8_at(body, 20)));
+}
+
+CRPC_TEST(tds_rpc_name_surrogate_pair_is_two_units) {
+    // Same discriminant for RPC: emoji is 1 code point / 4 UTF-8 bytes / 2 units.
+    const std::string emoji = "\xF0\x9F\x98\x80"; // U+1F600
+    rpc_request req;
+    req.proc_name = emoji;
+    rpc_parameter param;
+    param.name = emoji;
+    param.info.type = 0x38;
+    req.params.push_back(param);
+    std::vector<std::byte> body;
+    CRPC_REQUIRE(crpc::db::tds::encode_rpc(body, req).ok());
+    // ProcName count at 0, 4 UTF-16LE bytes, option flags at 6, param name at 8.
+    CRPC_CHECK_EQ(2, static_cast<int>(le16_at(body, 0)));
+    CRPC_CHECK_EQ(2, static_cast<int>(u8_at(body, 8)));
+}
+
+CRPC_TEST(tds_rpc_ascii_and_empty_name_lengths_regression) {
+    rpc_request req;
+    req.proc_name = "dbo.usp_Test";
+    rpc_parameter param;
+    param.name = "@p1";
+    param.info.type = 0x38;
+    req.params.push_back(param);
+    std::vector<std::byte> body;
+    CRPC_REQUIRE(crpc::db::tds::encode_rpc(body, req).ok());
+    CRPC_CHECK_EQ(12, static_cast<int>(le16_at(body, 0)));
+    CRPC_CHECK_EQ(3, static_cast<int>(u8_at(body, 28))); // 2 + 24 name + 2 flags
+
+    rpc_request empty;
+    std::vector<std::byte> empty_body;
+    CRPC_REQUIRE(crpc::db::tds::encode_rpc(empty_body, empty).ok());
+    // Empty proc name writes a zero-length US_VARCHAR (no proc-id switch when proc_id == 0).
+    CRPC_CHECK_EQ(0, static_cast<int>(le16_at(empty_body, 0)));
 }
 
 CRPC_TEST(tds_tokens_login_phase) {
