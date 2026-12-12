@@ -375,6 +375,13 @@ void flow_controller::on_probe_reply(u64 token_ns, u64 now_ns) noexcept {
     if (!enabled_) {
         return;
     }
+    // Only the single outstanding probe may be acknowledged, and only once:
+    // the PONG token is unauthenticated on the wire, so a half-trusted peer
+    // could otherwise forge an in-range token to crush the baseline, and a
+    // duplicate/late PONG would feed a second sample for the same probe.
+    if (!probe_outstanding_ || token_ns != probe_token_) {
+        return;
+    }
     probe_outstanding_ = false;
     u64 sample = 0;
     if (!tracker_.on_ack(now_ns, token_ns, sample)) {

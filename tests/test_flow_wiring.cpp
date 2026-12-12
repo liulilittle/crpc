@@ -410,6 +410,62 @@ CRPC_TEST(flow_probe_rearms_after_staged_drop) {
 // The window is self-clocked: it grows only on a real acknowledgement. A
 // cancellation, a timeout or a teardown returns the bytes but says nothing about
 // the path, so it must not grow the window.
+// A PONG whose token does not match the one outstanding probe must be ignored
+// entirely: no sample fed to the estimator, no clearing of the outstanding flag,
+// no window change. A half-trusted peer can forge the 8-byte PONG token, so
+// accepting an arbitrary in-range token lets it crush the baseline and pin the
+// window at the floor.
+CRPC_TEST(flow_forged_probe_token_is_ignored) {
+    flow_control_options opts;
+    opts.estimator.initial_baseline_ns = 1'000'000;
+    flow_controller controller(opts);
+    controller.observe_now(5'000'000'000ull);
+    const u64 real_token = controller.begin_probe();
+    CRPC_REQUIRE(real_token != ~0ull);
+    const u64 baseline_before = controller.snapshot().baseline_ns;
+    const u64 window_before = controller.snapshot().window_bytes;
+
+    // A forged token one nanosecond before "now" yields an in-range 1 ns
+    // sample, but it is not the token we sent -- it must be rejected.
+    const u64 forged = 5'000'000'000ull - 1;
+    CRPC_CHECK(forged != real_token);
+    for (int i = 0; i < 4; ++i) {
+        controller.on_probe_reply(forged, 5'000'000'000ull + static_cast<u64>(i) + 1);
+    }
+    CRPC_CHECK_EQ(baseline_before, controller.snapshot().baseline_ns);
+    CRPC_CHECK_EQ(0ull, controller.snapshot().probe_samples);
+    CRPC_CHECK_EQ(window_before, controller.snapshot().window_bytes);
+    // The forged PONG must not have consumed the outstanding probe: a real
+    // begin_probe() is still refused until the genuine reply (or abort) clears it.
+    CRPC_CHECK_EQ(~0ull, controller.begin_probe());
+
+    // Control: the genuine token is still accepted and produces one sample.
+    controller.on_probe_reply(real_token, 6'000'000'000ull);
+    CRPC_CHECK_EQ(1ull, controller.snapshot().probe_samples);
+    CRPC_CHECK_EQ(1'000'000ull, controller.snapshot().baseline_ns);
+}
+
+// A duplicate / late PONG for an already-consumed probe must be idempotent: the
+// outstanding flag is the serialization point, so once it is clear a second
+// reply cannot feed another sample into the estimator (C6).
+CRPC_TEST(flow_duplicate_probe_reply_is_idempotent) {
+    flow_control_options opts;
+    opts.estimator.initial_baseline_ns = 1'000'000;
+    flow_controller controller(opts);
+    controller.observe_now(1'000'000'000ull);
+    const u64 real = controller.begin_probe();
+    CRPC_REQUIRE(real != ~0ull);
+
+    controller.on_probe_reply(real, 1'001'000'000ull);
+    CRPC_CHECK_EQ(1ull, controller.snapshot().probe_samples);
+    // The probe is consumed; a late duplicate with the same token is ignored.
+    controller.on_probe_reply(real, 1'002'000'000ull);
+    CRPC_CHECK_EQ(1ull, controller.snapshot().probe_samples);
+    // And a reply with no probe outstanding at all is ignored too.
+    controller.on_probe_reply(real + 1'000ull, 1'003'000'000ull);
+    CRPC_CHECK_EQ(1ull, controller.snapshot().probe_samples);
+}
+
 CRPC_TEST(flow_cancel_does_not_grow_window) {
     client_fixture f;
     f.cli->set_flow_control(flow_control_options{});

@@ -785,6 +785,35 @@ CRPC_TEST(flow_lane_pin_survives_congestion_refusal) {
     CRPC_CHECK(controller.can_admit(kLane, 100));
 }
 
+// A flow_controller configured with extreme-but-legal pacer values (all-ones
+// u64) must still expose a bounded burst credit. The config reaches the pacer
+// unfiltered through `flow_control_options` (client/facade set_flow_control do
+// not clamp it), so without the constructor clamp the raw u64 multiply wraps and
+// the credit collapses to zero -- the lane window would then never be paced.
+CRPC_TEST(flow_lane_extreme_pacer_credit_stays_bounded) {
+    constexpr u64 kMaxRate = 8ull * 1024ull * 1024ull * 1024ull;
+    constexpr u64 kMaxBurstNs = 2'000'000ull;
+    const u64 safe_credit = kMaxRate * kMaxBurstNs / 1'000'000'000ull;
+
+    flow_control_options opts;
+    opts.lane_quota_bytes = 4096;
+    opts.pacer.initial_rate_bytes_per_second = ~0ull;
+    opts.pacer.min_rate_bytes_per_second = 0;
+    opts.pacer.max_rate_bytes_per_second = ~0ull;
+    opts.pacer.burst_ns = ~0ull;
+    flow_controller controller(opts);
+
+    const u64 credit = controller.snapshot().pacer_credit_bytes;
+    CRPC_CHECK(credit > 0);
+    // flow_controller derives the pacer rate from window/baseline, so credit is
+    // bounded by (but need not equal) the maximum-rate burst.
+    CRPC_CHECK(credit <= safe_credit);
+    // Admission still works: the lane quota and byte window are independent of
+    // the pacer's credit arithmetic.
+    controller.observe_now(1'000'000);
+    CRPC_CHECK(controller.can_admit(kLane, 512));
+}
+
 // Plain calls (lane 0) are not pinned: they must still be spread by the load
 // balancer, otherwise pinning would silently disable load balancing for every
 // non-lane caller.

@@ -157,6 +157,39 @@ CRPC_TEST(pacer_rate_is_clamped) {
     CRPC_CHECK_EQ(p.rate_bytes_per_second(), 2000ull);
 }
 
+CRPC_TEST(pacer_extreme_config_credit_is_bounded) {
+    // The internal multiplications (rate * burst_ns / 1e9) are only proven safe
+    // for the documented bounds: <= 8 GiB/s and <= 2 ms. A public config built
+    // from raw u64 extremes must be clamped to those bounds, otherwise the
+    // product wraps and the token bucket admits unlimited bytes (or none).
+    constexpr u64 kMaxRate = 8ull * 1024ull * 1024ull * 1024ull;
+    constexpr u64 kMaxBurstNs = 2'000'000ull;
+    const u64 safe_credit = kMaxRate * kMaxBurstNs / 1'000'000'000ull;
+
+    // Control: the default config yields the documented default burst credit.
+    {
+        pacer p;
+        const u64 default_credit = 1ull * 1024 * 1024 * kMaxBurstNs / 1'000'000'000ull;
+        CRPC_CHECK_EQ(default_credit, p.available());
+        CRPC_CHECK(p.available() > 0);
+    }
+
+    // Extreme config: every rate/burst field is all-ones.
+    pacer::config cfg;
+    cfg.initial_rate_bytes_per_second = ~0ull;
+    cfg.min_rate_bytes_per_second = 0;
+    cfg.max_rate_bytes_per_second = ~0ull;
+    cfg.burst_ns = ~0ull;
+    pacer p(cfg);
+    CRPC_CHECK(p.available() > 0);
+    CRPC_CHECK(p.available() <= safe_credit);
+    CRPC_CHECK_EQ(safe_credit, p.available());
+    // Refill with a huge elapsed interval must not re-expand credit past the
+    // burst either.
+    p.refill(2'000'000'000ull);
+    CRPC_CHECK(p.available() <= safe_credit);
+}
+
 CRPC_TEST(window_slow_start_grows_per_ack) {
     congestion_window w;
     const u64 initial = w.bytes();

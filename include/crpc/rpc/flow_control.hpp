@@ -58,6 +58,9 @@ struct flow_control_options {
     // Congestion window (byte window, slow start, decrease factor).
     flow::congestion_window::config window{};
     // Pacer (token bucket). Its rate is refilled from window/baseline below.
+    // The token-bucket arithmetic is only defined for max_rate <= 8 GiB/s and
+    // burst_ns <= 2 ms (pacer::kMaxRateBytesPerSecond / kMaxBurstNs); values
+    // above those bounds are silently clamped when the pacer is constructed.
     flow::pacer::config pacer{};
     // Per-lane byte quota. Zero disables the quota.
     //

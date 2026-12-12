@@ -129,11 +129,17 @@ private:
 // of "send at the rate of the bottleneck, not as fast as the window allows".
 class CRPC_API pacer {
 public:
+    // Safe upper bounds the token-bucket arithmetic is proven for. Custom
+    // configurations above these are silently clamped in the constructor;
+    // see flow_control_options.pacer for the documented contract.
+    static constexpr u64 kMaxRateBytesPerSecond = 8ull * 1024ull * 1024ull * 1024ull;
+    static constexpr u64 kMaxBurstNs = 2'000'000; // 2 ms of credit
+
     struct config {
         u64 initial_rate_bytes_per_second = 1u * 1024u * 1024u;
         u64 min_rate_bytes_per_second = 16u * 1024u;
-        u64 max_rate_bytes_per_second = 8ull * 1024ull * 1024ull * 1024ull;
-        u64 burst_ns = 2'000'000; // 2 ms of credit
+        u64 max_rate_bytes_per_second = kMaxRateBytesPerSecond;
+        u64 burst_ns = kMaxBurstNs; // 2 ms of credit
     };
 
     pacer() noexcept;

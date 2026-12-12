@@ -137,6 +137,23 @@ void rtt_estimator::reset() noexcept {
 // --- pacer -------------------------------------------------------------------
 
 pacer::pacer(const config& cfg) noexcept : cfg_(cfg) {
+    // Clamp custom configurations to the bounds the internal arithmetic is
+    // proven safe for (see the "No overflow" note in set_rate): raw u64 fields
+    // can otherwise wrap in `rate * burst_ns / 1e9` and defeat the token bucket.
+    // Clamping the stored cfg_ once here covers construction, set_rate, refill
+    // and reset. Values above the bounds are silently clamped.
+    if (cfg_.max_rate_bytes_per_second > kMaxRateBytesPerSecond) {
+        cfg_.max_rate_bytes_per_second = kMaxRateBytesPerSecond;
+    }
+    if (cfg_.initial_rate_bytes_per_second > kMaxRateBytesPerSecond) {
+        cfg_.initial_rate_bytes_per_second = kMaxRateBytesPerSecond;
+    }
+    if (cfg_.min_rate_bytes_per_second > kMaxRateBytesPerSecond) {
+        cfg_.min_rate_bytes_per_second = kMaxRateBytesPerSecond;
+    }
+    if (cfg_.burst_ns > kMaxBurstNs) {
+        cfg_.burst_ns = kMaxBurstNs;
+    }
     rate_ = cfg_.initial_rate_bytes_per_second;
     if (rate_ < cfg_.min_rate_bytes_per_second) {
         rate_ = cfg_.min_rate_bytes_per_second;
