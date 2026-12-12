@@ -185,8 +185,15 @@ std::size_t connection::peer_open_stream_count() const noexcept {
     std::size_t count = 0;
     for (const auto& item : streams_) {
         const stream_entry& entry = item.second;
-        if (entry.peer_initiated && entry.state != stream_state::closed &&
-            entry.state != stream_state::idle) {
+        // Only open/half-closed streams count toward MAX_CONCURRENT_STREAMS
+        // (RFC 9113 5.1.2). Reserved streams created by PUSH_PROMISE must not
+        // be included, otherwise a legitimate peer HEADERS gets REFUSED_STREAM.
+        if (!entry.peer_initiated) {
+            continue;
+        }
+        const stream_state state = entry.state;
+        if (state != stream_state::reserved_local && state != stream_state::reserved_remote &&
+            state != stream_state::closed && state != stream_state::idle) {
             ++count;
         }
     }
@@ -644,9 +651,19 @@ h2_error connection::receive_headers(const frame_header& header, span<const std:
 }
 
 h2_error connection::receive_continuation(const frame_header& header,
-                                          span<const std::byte> payload) {
+                                           span<const std::byte> payload) {
     if (header.stream_id != continuation_stream_) {
         return connection_error(error_code::protocol_error);
+    }
+    // FIX-C4: consume a PUSH_PROMISE owner marker now (before any early return)
+    // so a decode failure or an over-cap block cannot leak it into a later
+    // header block. present==false with a non-zero id is a state only the
+    // PUSH_PROMISE non-END_HEADERS path produces.
+    const u32 pushed_owner = (!last_headers_present_ && last_headers_stream_ != 0)
+                                 ? last_headers_stream_
+                                 : 0;
+    if (pushed_owner != 0) {
+        last_headers_stream_ = 0;
     }
     if (header_block_.size() + payload.size() >
         header_block_cap(local_settings_.max_header_list_size)) {
@@ -656,7 +673,8 @@ h2_error connection::receive_continuation(const frame_header& header,
     }
     header_block_.insert(header_block_.end(), payload.begin(), payload.end());
     if ((header.flags & flags::end_headers) != 0) {
-        return finish_header_block(header.stream_id, span<const std::byte>());
+        return finish_header_block(pushed_owner != 0 ? pushed_owner : header.stream_id,
+                                   span<const std::byte>());
     }
     return h2_error{};
 }
@@ -671,6 +689,23 @@ h2_error connection::receive_push_promise(const frame_header& header,
         return connection_error(error_code::protocol_error);
     }
     if (!local_settings_.enable_push) {
+        return connection_error(error_code::protocol_error);
+    }
+    // FIX-C1: a PUSH_PROMISE must be received on a locally-initiated stream that
+    // is open or half-closed(local) from the receiver's perspective
+    // (RFC 9113 6.6). The sending-side state set (open|half-closed(remote)) does
+    // not apply to the receiver.
+    {
+        const stream_entry* assoc = find_stream(header.stream_id);
+        if (assoc == nullptr || !is_local_id(header.stream_id) ||
+            (assoc->state != stream_state::open &&
+             assoc->state != stream_state::half_closed_local)) {
+            return connection_error(error_code::protocol_error);
+        }
+    }
+    // FIX-C3: do not allocate a promised stream once GOAWAY has been received;
+    // open_peer_stream() applies the same guard to ordinary peer streams.
+    if (goaway_received_) {
         return connection_error(error_code::protocol_error);
     }
     push_promise_payload decoded;
@@ -692,7 +727,8 @@ h2_error connection::receive_push_promise(const frame_header& header,
     streams_.emplace(promised, std::move(entry));
 
     if ((header.flags & flags::end_headers) != 0) {
-        return finish_header_block(header.stream_id, decoded.header_block);
+        // FIX-C4: the header block belongs to the promised stream.
+        return finish_header_block(promised, decoded.header_block);
     }
     if (header_block_.size() + decoded.header_block.size() >
         header_block_cap(local_settings_.max_header_list_size)) {
@@ -700,6 +736,11 @@ h2_error connection::receive_push_promise(const frame_header& header,
     }
     continuation_pending_ = true;
     continuation_stream_ = header.stream_id;
+    // FIX-C4: stage the promised stream id for receive_continuation. present==false
+    // with a non-zero id is a state only this PUSH_PROMISE path produces, so
+    // receive_continuation can tell a pushed block from an ordinary HEADERS one.
+    last_headers_stream_ = promised;
+    last_headers_present_ = false;
     header_block_.assign(decoded.header_block.begin(), decoded.header_block.end());
     return h2_error{};
 }

@@ -134,6 +134,40 @@ std::vector<std::byte> window_update_bytes(u32 increment) {
     return out;
 }
 
+std::vector<std::byte> push_promise_bytes(
+    u32 promised, std::initializer_list<std::pair<const char*, const char*>> fields) {
+    const std::vector<std::byte> block = block_of(fields);
+    std::vector<std::byte> out(4 + block.size());
+    out[0] = static_cast<std::byte>((promised >> 24) & 0xFFu);
+    out[1] = static_cast<std::byte>((promised >> 16) & 0xFFu);
+    out[2] = static_cast<std::byte>((promised >> 8) & 0xFFu);
+    out[3] = static_cast<std::byte>(promised & 0xFFu);
+    for (std::size_t i = 0; i < block.size(); ++i) {
+        out[4 + i] = block[i];
+    }
+    return out;
+}
+
+std::vector<std::byte> goaway_bytes(u32 last_stream_id) {
+    std::vector<std::byte> out(8, std::byte{0});
+    out[0] = static_cast<std::byte>((last_stream_id >> 24) & 0xFFu);
+    out[1] = static_cast<std::byte>((last_stream_id >> 16) & 0xFFu);
+    out[2] = static_cast<std::byte>((last_stream_id >> 8) & 0xFFu);
+    out[3] = static_cast<std::byte>(last_stream_id & 0xFFu);
+    return out;
+}
+
+connection_options client_push_options(u32 max_concurrent = 100) {
+    connection_options options;
+    options.role = connection_role::client;
+    options.local_settings.max_concurrent_streams = max_concurrent;
+    return options;
+}
+
+bool is_connection_protocol_error(const h2_error& error) {
+    return error.scope == error_scope::connection && error.code == error_code::protocol_error;
+}
+
 bool has_field(const http::header_list& list, std::string_view name, std::string_view value) {
     for (const http::header& field : list) {
         if (field.name == name && field.value == value) {
@@ -1162,6 +1196,122 @@ CRPC_TEST(flow_control_parked_remainder_over_cap_rejected) {
     CRPC_CHECK(error.code == error_code::enhance_your_calm);
     CRPC_CHECK_FALSE(parked);
     CRPC_CHECK_EQ(conn.parked_bytes(1), 0u);
+}
+
+// --- Connection: PUSH_PROMISE (H group) --------------------------------------
+
+CRPC_TEST(connection_push_promise_associated_stream_state) {
+    const auto pp = push_promise_bytes(2, {{":method", "GET"}, {":path", "/x"}});
+
+    // C1a: an idle (never opened) associated stream must be rejected.
+    {
+        connection conn(client_push_options());
+        const h2_error error = deliver(conn, frame_type::push_promise, flags::end_headers, 1, pp);
+        CRPC_CHECK(is_connection_protocol_error(error));
+    }
+    // C1b: a peer-initiated (even) associated stream must be rejected.
+    {
+        connection conn(client_push_options());
+        CRPC_CHECK(deliver(conn, frame_type::headers, flags::end_headers, 2,
+                           block_of({{":method", "GET"}, {":path", "/"}}))
+                       .ok());
+        CRPC_CHECK(conn.state_of(2) == stream_state::open);
+        const h2_error error = deliver(conn, frame_type::push_promise, flags::end_headers, 2,
+                                       push_promise_bytes(4, {{":method", "GET"}, {":path", "/x"}}));
+        CRPC_CHECK(is_connection_protocol_error(error));
+    }
+    // C1c: a half_closed_remote associated stream must be rejected. From the
+    // receiver's perspective RFC 9113 6.6 permits only open or half_closed_local.
+    {
+        connection conn(client_push_options());
+        CRPC_CHECK(conn.open_stream(1).ok());
+        CRPC_CHECK(deliver(conn, frame_type::data, flags::end_stream, 1, std::vector<std::byte>()).ok());
+        CRPC_CHECK(conn.state_of(1) == stream_state::half_closed_remote);
+        const h2_error error = deliver(conn, frame_type::push_promise, flags::end_headers, 1, pp);
+        CRPC_CHECK(is_connection_protocol_error(error));
+    }
+    // C1d: a legitimate open locally-initiated associated stream is accepted.
+    {
+        connection conn(client_push_options());
+        CRPC_CHECK(conn.open_stream(1).ok());
+        CRPC_CHECK(deliver(conn, frame_type::push_promise, flags::end_headers, 1, pp).ok());
+        CRPC_CHECK(conn.state_of(2) == stream_state::reserved_remote);
+    }
+}
+
+CRPC_TEST(connection_push_promise_reserved_not_counted) {
+    // C2-a: reserved streams created by PUSH_PROMISE must not inflate the
+    // peer-open count; a legitimate peer HEADERS is not REFUSED_STREAM.
+    connection_options options = client_push_options(1);
+    options.local_settings.enable_push = true;
+    connection conn(options);
+    CRPC_CHECK(conn.open_stream(1).ok());
+    CRPC_CHECK(deliver(conn, frame_type::push_promise, flags::end_headers, 1,
+                       push_promise_bytes(2, {{":method", "GET"}}))
+                   .ok());
+    CRPC_CHECK_EQ(conn.peer_open_stream_count(), 0u);
+    const h2_error accepted =
+        deliver(conn, frame_type::headers, flags::end_headers, 4,
+                block_of({{":method", "GET"}, {":path", "/"}}));
+    CRPC_CHECK(accepted.ok());
+    CRPC_CHECK(conn.state_of(4) == stream_state::open);
+}
+
+CRPC_TEST(connection_push_promise_after_goaway_rejected) {
+    // C3: no new promised streams after GOAWAY (guard matches open_peer_stream).
+    connection conn(client_push_options());
+    CRPC_CHECK(conn.open_stream(1).ok());
+    CRPC_CHECK(deliver(conn, frame_type::goaway, 0, 0, goaway_bytes(1)).ok());
+    CRPC_CHECK(conn.goaway_received());
+    const h2_error error = deliver(conn, frame_type::push_promise, flags::end_headers, 1,
+                                   push_promise_bytes(2, {{":method", "GET"}}));
+    CRPC_CHECK(is_connection_protocol_error(error));
+    CRPC_CHECK_FALSE(conn.stream_exists(2));
+}
+
+CRPC_TEST(connection_push_promise_last_headers_stream_is_promised) {
+    // C4: the promised request header block belongs to the promised stream.
+    {
+        connection conn(client_push_options());
+        CRPC_CHECK(conn.open_stream(1).ok());
+        CRPC_CHECK(deliver(conn, frame_type::push_promise, flags::end_headers, 1,
+                           push_promise_bytes(2, {{":method", "GET"}, {":path", "/style.css"}}))
+                       .ok());
+        CRPC_CHECK(conn.last_headers_present());
+        CRPC_CHECK_EQ(conn.last_headers_stream(), 2u);
+        CRPC_CHECK(has_field(conn.last_headers(), ":path", "/style.css"));
+    }
+    {
+        connection conn(client_push_options());
+        CRPC_CHECK(conn.open_stream(1).ok());
+        CRPC_CHECK(deliver(conn, frame_type::push_promise, 0, 1,
+                           push_promise_bytes(2, {}))
+                       .ok());
+        CRPC_CHECK(deliver(conn, frame_type::continuation, flags::end_headers, 1,
+                           block_of({{":method", "GET"}, {":path", "/app.js"}}))
+                       .ok());
+        CRPC_CHECK(conn.last_headers_present());
+        CRPC_CHECK_EQ(conn.last_headers_stream(), 2u);
+        CRPC_CHECK(has_field(conn.last_headers(), ":path", "/app.js"));
+    }
+    {
+        // A completed PUSH_PROMISE must not poison the next ordinary
+        // HEADERS+CONTINUATION block's stream attribution.
+        connection conn(client_push_options());
+        CRPC_CHECK(conn.open_stream(1).ok());
+        CRPC_CHECK(deliver(conn, frame_type::push_promise, flags::end_headers, 1,
+                           push_promise_bytes(2, {{":method", "GET"}}))
+                       .ok());
+        const std::vector<std::byte> block =
+            block_of({{":status", "200"}, {":path", "/next"}});
+        const std::size_t split = block.size() / 2;
+        const std::vector<std::byte> first(block.begin(), block.begin() + static_cast<std::ptrdiff_t>(split));
+        const std::vector<std::byte> second(block.begin() + static_cast<std::ptrdiff_t>(split), block.end());
+        CRPC_CHECK(deliver(conn, frame_type::headers, 0, 4, first).ok());
+        CRPC_CHECK(deliver(conn, frame_type::continuation, flags::end_headers, 4, second).ok());
+        CRPC_CHECK_EQ(conn.last_headers_stream(), 4u);
+        CRPC_CHECK(has_field(conn.last_headers(), ":path", "/next"));
+    }
 }
 
 // --- Fuzzing -----------------------------------------------------------------
