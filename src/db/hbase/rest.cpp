@@ -2,6 +2,7 @@
 #include <crpc/db/hbase/rest.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -64,9 +65,8 @@ namespace {
     return out;
 }
 
-[[nodiscard]] std::string base64_to_text(std::string_view text) {
-    result<std::string> decoded = crypto::base64_decode(text);
-    return decoded ? decoded.value() : std::string{};
+[[nodiscard]] result<std::string> base64_to_text(std::string_view text) {
+    return crypto::base64_decode(text);
 }
 
 void put_json_string(std::string& out, std::string_view value) {
@@ -233,12 +233,28 @@ public:
         if (position_ >= text_.size() || text_[position_] < '0' || text_[position_] > '9') {
             return rpc_error{rpc_code::decode_error, "a JSON number was expected"};
         }
-        std::int64_t value = 0;
+        // Accumulate the magnitude in an unsigned type so an out-of-range number can be
+        // detected instead of overflowing a signed integer (undefined behaviour). The
+        // largest magnitude is 2^63 (INT64_MIN); anything larger is malformed.
+        constexpr std::uint64_t positive_limit = static_cast<std::uint64_t>(
+            std::numeric_limits<std::int64_t>::max());
+        const std::uint64_t limit = negative ? positive_limit + 1u : positive_limit;
+        std::uint64_t magnitude = 0;
         while (position_ < text_.size() && text_[position_] >= '0' && text_[position_] <= '9') {
-            value = value * 10 + (text_[position_] - '0');
+            const std::uint64_t digit = static_cast<std::uint64_t>(text_[position_] - '0');
+            if (magnitude > (limit - digit) / 10u) {
+                return rpc_error{rpc_code::decode_error, "a JSON number is out of range"};
+            }
+            magnitude = magnitude * 10u + digit;
             ++position_;
         }
-        return negative ? -value : value;
+        if (!negative) {
+            return static_cast<std::int64_t>(magnitude);
+        }
+        if (magnitude == positive_limit + 1u) {
+            return std::numeric_limits<std::int64_t>::min();
+        }
+        return -static_cast<std::int64_t>(magnitude);
     }
 
     // Skips any value, for members this adapter does not model.
@@ -312,14 +328,19 @@ private:
             if (!column) {
                 return column.error();
             }
-            // The column is base64 of "family" or "family:qualifier".
-            const std::string decoded = base64_to_text(column.value());
-            const std::size_t colon = decoded.find(':');
+            // The column is base64 of "family" or "family:qualifier". An invalid base64
+            // column is a decode error, just like the `$` and `key` fields; "Og==" decodes
+            // to ":" and is a legal empty-family column.
+            result<std::string> decoded = base64_to_text(column.value());
+            if (!decoded) {
+                return decoded.error();
+            }
+            const std::size_t colon = decoded.value().find(':');
             if (colon == std::string::npos) {
-                out.family = decoded;
+                out.family = decoded.value();
             } else {
-                out.family = decoded.substr(0, colon);
-                out.qualifier = decoded.substr(colon + 1);
+                out.family = decoded.value().substr(0, colon);
+                out.qualifier = decoded.value().substr(colon + 1);
             }
         } else if (key.value() == "$") {
             result<std::string> value = reader.string();

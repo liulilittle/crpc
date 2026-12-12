@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -299,6 +300,90 @@ CRPC_TEST(hbase_http_status_maps_to_library_codes) {
                   static_cast<int>(crpc::db::hbase::map_http_status(503)));
     CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::deadline_exceeded),
                   static_cast<int>(crpc::db::hbase::map_http_status(504)));
+}
+
+CRPC_TEST(hbase_cell_set_rejects_timestamp_beyond_int64) {
+    // INT64_MAX + 1 must be a decode error. The old signed accumulator overflowed here
+    // (undefined behaviour; on a wrap it became INT64_MIN and was silently accepted).
+    const auto decoded = crpc::db::hbase::decode_cell_set(
+        "{\"Row\":[{\"key\":\"cjE=\",\"Cell\":[{\"column\":\"Y2Y=\","
+        "\"timestamp\":9223372036854775808,\"$\":\"YWRh\"}]}]}");
+    CRPC_CHECK_FALSE(static_cast<bool>(decoded));
+    if (!decoded) {
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::decode_error),
+                      static_cast<int>(decoded.error().code));
+    }
+}
+
+CRPC_TEST(hbase_cell_set_accepts_int64_timestamp_boundaries) {
+    // INT64_MAX stays exact; the bound check must not reject the largest valid value.
+    {
+        const auto decoded = crpc::db::hbase::decode_cell_set(
+            "{\"Row\":[{\"key\":\"cjE=\",\"Cell\":[{\"column\":\"Y2Y=\","
+            "\"timestamp\":9223372036854775807,\"$\":\"YWRh\"}]}]}");
+        CRPC_REQUIRE(static_cast<bool>(decoded));
+        CRPC_REQUIRE(decoded.value().size() == 1);
+        CRPC_REQUIRE(decoded.value()[0].cells.size() == 1);
+        CRPC_CHECK_EQ(std::numeric_limits<std::int64_t>::max(),
+                      decoded.value()[0].cells[0].timestamp);
+    }
+    // INT64_MIN is the one negative value whose magnitude is INT64_MAX + 1; it must be
+    // mapped explicitly instead of overflowing when the magnitude is negated.
+    {
+        const auto decoded = crpc::db::hbase::decode_cell_set(
+            "{\"Row\":[{\"key\":\"cjE=\",\"Cell\":[{\"column\":\"Y2Y=\","
+            "\"timestamp\":-9223372036854775808,\"$\":\"YWRh\"}]}]}");
+        CRPC_REQUIRE(static_cast<bool>(decoded));
+        CRPC_REQUIRE(decoded.value().size() == 1);
+        CRPC_REQUIRE(decoded.value()[0].cells.size() == 1);
+        CRPC_CHECK_EQ(std::numeric_limits<std::int64_t>::min(),
+                      decoded.value()[0].cells[0].timestamp);
+    }
+    // -1 is an ordinary negative timestamp.
+    {
+        const auto decoded = crpc::db::hbase::decode_cell_set(
+            "{\"Row\":[{\"key\":\"cjE=\",\"Cell\":[{\"column\":\"Y2Y=\","
+            "\"timestamp\":-1,\"$\":\"YWRh\"}]}]}");
+        CRPC_REQUIRE(static_cast<bool>(decoded));
+        CRPC_REQUIRE(decoded.value().size() == 1);
+        CRPC_REQUIRE(decoded.value()[0].cells.size() == 1);
+        CRPC_CHECK_EQ(std::int64_t{-1}, decoded.value()[0].cells[0].timestamp);
+    }
+}
+
+CRPC_TEST(hbase_cell_set_rejects_illegal_base64_column) {
+    // The column uses base64_to_text, which used to swallow decode errors as an empty
+    // family. It must report decode_error like the `$` and `key` base64 fields do.
+    const auto decoded = crpc::db::hbase::decode_cell_set(
+        "{\"Row\":[{\"key\":\"cjE=\",\"Cell\":[{\"column\":\"!!!!\",\"$\":\"YWRh\"}]}]}");
+    CRPC_CHECK_FALSE(static_cast<bool>(decoded));
+    if (!decoded) {
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::decode_error),
+                      static_cast<int>(decoded.error().code));
+    }
+}
+
+CRPC_TEST(hbase_cell_set_decodes_column_qualifier_and_empty_family) {
+    // "cf:q" -> Y2Y6cQ==: family and qualifier split at the colon (normal path).
+    {
+        const auto decoded = crpc::db::hbase::decode_cell_set(
+            "{\"Row\":[{\"key\":\"cjE=\",\"Cell\":[{\"column\":\"Y2Y6cQ==\",\"$\":\"YWRh\"}]}]}");
+        CRPC_REQUIRE(static_cast<bool>(decoded));
+        CRPC_REQUIRE(decoded.value().size() == 1);
+        CRPC_REQUIRE(decoded.value()[0].cells.size() == 1);
+        CRPC_CHECK_EQ(std::string("cf"), decoded.value()[0].cells[0].family);
+        CRPC_CHECK_EQ(std::string("q"), decoded.value()[0].cells[0].qualifier);
+    }
+    // "Og==" decodes to ":", a legal column with an empty family; it must stay accepted.
+    {
+        const auto decoded = crpc::db::hbase::decode_cell_set(
+            "{\"Row\":[{\"key\":\"cjE=\",\"Cell\":[{\"column\":\"Og==\",\"$\":\"YWRh\"}]}]}");
+        CRPC_REQUIRE(static_cast<bool>(decoded));
+        CRPC_REQUIRE(decoded.value().size() == 1);
+        CRPC_REQUIRE(decoded.value()[0].cells.size() == 1);
+        CRPC_CHECK_EQ(std::string(""), decoded.value()[0].cells[0].family);
+        CRPC_CHECK_EQ(std::string(""), decoded.value()[0].cells[0].qualifier);
+    }
 }
 
 CRPC_TEST_MAIN()
