@@ -920,6 +920,13 @@ CRPC_TEST(cluster_transaction_success_still_commits_and_captures) {
 // unmodified `bool closed`; once it is an atomic the race disappears. The
 // go/done gates are atomics so they do not introduce a happens-before edge
 // between the writer and the readers.
+//
+// Each reader performs one unconditional read BEFORE waiting on `go`, making
+// `reads > 0` deterministic. Do NOT add a `ready` counter that the closer
+// waits on: even relaxed fetch_add/load on such a counter gives TSan a
+// synchronises-before edge that hides the very race this case must detect.
+// A pre-`go` read stays unordered with the closer's write, so the race is
+// observable again once `closed` is reverted to a plain bool.
 CRPC_TEST(cluster_close_race_with_readers_is_data_race_free) {
     auto* primary = new fake_factory;
     primary->tag = "p";
@@ -930,6 +937,8 @@ CRPC_TEST(cluster_close_race_with_readers_is_data_race_free) {
     std::atomic<int> reads{0};
 
     std::thread reader([&] {
+        (void)b.db->is_closed();
+        reads.fetch_add(1, std::memory_order_relaxed);
         while (!go.load(std::memory_order_acquire)) {
         }
         for (int i = 0; i < 50000 && !done.load(std::memory_order_relaxed); ++i) {
@@ -938,6 +947,7 @@ CRPC_TEST(cluster_close_race_with_readers_is_data_race_free) {
         }
     });
     std::thread querier([&] {
+        drop(b.db->query("SELECT 1"));
         while (!go.load(std::memory_order_acquire)) {
         }
         for (int i = 0; i < 2000 && !done.load(std::memory_order_relaxed); ++i) {
