@@ -173,6 +173,7 @@ status decompress_payload(compression_algorithm algorithm, span<const std::byte>
         break;
     }
     if (!result.ok()) {
+        written = 0;
         if (stats != nullptr) {
             ++stats->decode_failures;
         }

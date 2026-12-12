@@ -231,6 +231,7 @@ struct frame_compression_info {
 //     compressed/plain ratio exceeds limits.max_compression_ratio (a CPU guard,
 //     not the memory bound; see default_max_compression_ratio).
 // A decode failure increments statistics::decode_failures when `stats` is set.
+// On failure `written` is zero.
 [[nodiscard]] CRPC_API status decompress_payload(
     compression_algorithm algorithm, span<const std::byte> in, std::size_t expected_size,
     span<std::byte> out, std::size_t& written, const compression_limits& limits = {},

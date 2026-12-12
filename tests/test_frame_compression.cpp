@@ -2616,10 +2616,13 @@ CRPC_TEST(tc47_gzip_and_deflate_interop_golden_vectors) {
         static_cast<std::byte>(static_cast<unsigned>(bad_crc[bad_crc.size() - 5]) ^ 0x10u);
     decoded_size = 0;
     CRPC_CHECK_EQ(static_cast<int>(decompress_payload(compression_algorithm::gzip,
-                                                      as_span(bad_crc), plain.size(),
-                                                      as_writable_span(decoded), decoded_size)
-                                           .code()),
-                  static_cast<int>(rpc_code::protocol_error));
+                                                       as_span(bad_crc), plain.size(),
+                                                       as_writable_span(decoded), decoded_size)
+                                            .code()),
+                   static_cast<int>(rpc_code::protocol_error));
+    // The checksum is rejected after the deflate stage has already produced
+    // output, but a failed decode must not claim those bytes were decoded.
+    CRPC_CHECK_EQ(decoded_size, std::size_t{0});
 
     // The raw DEFLATE payload of the same member is 38 bytes (56 - 10 - 8).
     const std::vector<std::byte> deflate_stream = hex_bytes(
@@ -2632,6 +2635,39 @@ CRPC_TEST(tc47_gzip_and_deflate_interop_golden_vectors) {
                    .ok());
     CRPC_CHECK_EQ(decoded_size, plain.size());
     CRPC_CHECK(bytes_equal(as_span(deflate_decoded), plain));
+}
+
+CRPC_TEST(tc48_container_crc_failure_zero_written) {
+    // A container checksum is verified after the deflate stage has already
+    // filled `written`. A failed decode must still report zero bytes decoded,
+    // for every container codec, independent of the frame path.
+    const std::vector<std::byte> plain = text_bytes(512);
+
+    for (const auto codec : {compression_algorithm::gzip, compression_algorithm::zip}) {
+        const std::size_t bound = compressed_payload_bound(codec, plain.size());
+        std::vector<std::byte> stream(bound);
+        std::size_t encoded = 0;
+        CRPC_CHECK(compress_payload(codec, as_span(plain), as_writable_span(stream), encoded).ok());
+        stream.resize(encoded);
+
+        std::vector<std::byte> corrupt = stream;
+        if (codec == compression_algorithm::gzip) {
+            // gzip trailer: CRC32 (4 bytes) then ISIZE (4 bytes); flip CRC.
+            CRPC_CHECK(corrupt.size() >= std::size_t{18});
+            corrupt[corrupt.size() - 8] ^= std::byte{0x01};
+        } else {
+            // zip local header: CRC32 lives at byte offset 14.
+            CRPC_CHECK(corrupt.size() > std::size_t{14});
+            corrupt[14] ^= std::byte{0x01};
+        }
+
+        std::vector<std::byte> decoded(plain.size(), std::byte{0x00});
+        std::size_t decoded_size = 123;
+        const status result = decompress_payload(codec, as_span(corrupt), plain.size(),
+                                                 as_writable_span(decoded), decoded_size);
+        CRPC_CHECK_EQ(static_cast<int>(result.code()), static_cast<int>(rpc_code::protocol_error));
+        CRPC_CHECK_EQ(decoded_size, std::size_t{0});
+    }
 }
 
 CRPC_TEST_MAIN()
