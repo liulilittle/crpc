@@ -5,12 +5,14 @@
 // executed-statement log of the fake sessions, not by timing.
 #include "test_framework.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -93,6 +95,10 @@ public:
     std::uint64_t rollbacks = 0;
     // An application-level error the query returns instead of succeeding.
     rpc_code app_fail = rpc_code::ok;
+    // A one-shot transport-level error returned by the next query, independent
+    // of `down()` so commit()/rollback() remain executable (isolates the
+    // cluster_txn decision from the pool's still-in-tx rollback fallback).
+    rpc_code query_transport_fail = rpc_code::ok;
 
     [[nodiscard]] bool down() const noexcept { return successes_remaining == 0; }
     [[nodiscard]] rpc_error transport_error() const {
@@ -153,6 +159,11 @@ public:
             return transport_error();
         }
         tick();
+        if (query_transport_fail != rpc_code::ok) {
+            const rpc_code code = query_transport_fail;
+            query_transport_fail = rpc_code::ok;
+            return status{code, name + " injected transport failure"};
+        }
         if (app_fail != rpc_code::ok) {
             return status{app_fail, name + " application error"};
         }
@@ -225,6 +236,16 @@ std::vector<std::string>& log(connection& conn) {
 
 std::vector<std::string>& log(fake_factory& factory) {
     return factory.created.front()->executed;
+}
+
+std::size_t count_statement(const std::vector<std::string>& statements, std::string_view needle) {
+    std::size_t hits = 0;
+    for (const std::string& statement : statements) {
+        if (statement == needle) {
+            ++hits;
+        }
+    }
+    return hits;
 }
 
 // A canned multi-column, multi-row result set for the topology parsers.
@@ -767,6 +788,180 @@ CRPC_TEST(cluster_transaction_after_close_is_refused) {
     CRPC_CHECK_FALSE(late.ok());
     if (!late.ok()) {
         CRPC_CHECK_EQ(static_cast<int>(rpc_code::failed_precondition),
+                      static_cast<int>(late.error().code));
+    }
+}
+
+CRPC_TEST(cluster_transaction_transport_failure_refuses_commit_and_rolls_back) {
+    auto* primary = new fake_factory;
+    primary->tag = "p";
+    auto consistency = std::make_shared<fake_consistency>();
+    built b = make_cluster(primary, {}, consistency);
+
+    auto tx = b.db->begin_transaction();
+    CRPC_REQUIRE(tx.ok());
+    fake_connection& conn = *primary->created.front();
+    CRPC_CHECK(tx.value().in_transaction());
+
+    // connection_reset is in is_transport_failure's set. Inject it on a query
+    // while leaving the connection able to commit/rollback, so the pool's
+    // still-in-tx fallback cannot mask the cluster_txn decision.
+    conn.query_transport_fail = rpc_code::connection_reset;
+    const status failed = tx.value().execute("INSERT INTO t VALUES (1)");
+    CRPC_CHECK_FALSE(failed.ok());
+    if (!failed.ok()) {
+        CRPC_CHECK_EQ(static_cast<int>(rpc_code::connection_reset),
+                      static_cast<int>(failed.error().code));
+    }
+
+    // Contract: a transaction that saw a transport failure refuses this commit.
+    const status ended = tx.value().commit();
+    CRPC_CHECK(ended.ok()); // refusing commit rolls back, and rollback succeeds
+    CRPC_CHECK_FALSE(tx.value().in_transaction());
+
+    const std::vector<std::string>& statements = log(conn);
+    CRPC_CHECK_EQ(std::size_t{0}, count_statement(statements, "COMMIT"));
+    CRPC_CHECK_EQ(std::size_t{1}, count_statement(statements, "ROLLBACK"));
+    CRPC_CHECK_EQ(std::uint64_t{1}, conn.rollbacks);
+    // The refused commit must not sample a write position either.
+    CRPC_CHECK(consistency->captured_on.empty());
+}
+
+CRPC_TEST(cluster_transaction_application_error_still_commits) {
+    auto* primary = new fake_factory;
+    primary->tag = "p";
+    auto consistency = std::make_shared<fake_consistency>();
+    built b = make_cluster(primary, {}, consistency);
+
+    auto tx = b.db->begin_transaction();
+    CRPC_REQUIRE(tx.ok());
+    fake_connection& conn = *primary->created.front();
+
+    // An application error proves the endpoint answered: it is NOT a transport
+    // failure, so it must not poison the transaction's commit decision.
+    conn.app_fail = rpc_code::invalid_argument;
+    const status failed = tx.value().execute("INSERT INTO t VALUES (1)");
+    CRPC_CHECK_FALSE(failed.ok());
+    if (!failed.ok()) {
+        CRPC_CHECK_EQ(static_cast<int>(rpc_code::invalid_argument),
+                      static_cast<int>(failed.error().code));
+    }
+
+    CRPC_CHECK(tx.value().commit().ok());
+    const std::vector<std::string>& statements = log(conn);
+    CRPC_CHECK_EQ(std::size_t{1}, count_statement(statements, "COMMIT"));
+    CRPC_CHECK_EQ(std::size_t{0}, count_statement(statements, "ROLLBACK"));
+    CRPC_CHECK_EQ(std::uint64_t{0}, conn.rollbacks);
+    CRPC_CHECK_EQ(std::size_t{1}, consistency->captured_on.size());
+}
+
+CRPC_TEST(cluster_transaction_transport_failure_survives_move) {
+    {
+        auto* primary = new fake_factory;
+        primary->tag = "pmove";
+        built b = make_cluster(primary, {});
+        auto tx = b.db->begin_transaction();
+        CRPC_REQUIRE(tx.ok());
+        fake_connection& conn = *primary->created.front();
+        conn.query_transport_fail = rpc_code::connection_reset;
+        (void)tx.value().execute("INSERT INTO t VALUES (1)");
+
+        cluster_txn moved(std::move(tx.value()));
+        CRPC_CHECK_FALSE(tx.value().in_transaction());
+        CRPC_CHECK(moved.in_transaction());
+        CRPC_CHECK(moved.commit().ok());
+        const std::vector<std::string>& statements = log(conn);
+        CRPC_CHECK_EQ(std::size_t{0}, count_statement(statements, "COMMIT"));
+        CRPC_CHECK_EQ(std::size_t{1}, count_statement(statements, "ROLLBACK"));
+    }
+    {
+        auto* primary = new fake_factory;
+        primary->tag = "passign";
+        built b = make_cluster(primary, {});
+        auto tx = b.db->begin_transaction();
+        CRPC_REQUIRE(tx.ok());
+        fake_connection& conn = *primary->created.front();
+        conn.query_transport_fail = rpc_code::connection_reset;
+        (void)tx.value().execute("INSERT INTO t VALUES (1)");
+
+        cluster_txn assigned;
+        assigned = std::move(tx.value());
+        CRPC_CHECK_FALSE(tx.value().in_transaction());
+        CRPC_CHECK(assigned.in_transaction());
+        CRPC_CHECK(assigned.commit().ok());
+        const std::vector<std::string>& statements = log(conn);
+        CRPC_CHECK_EQ(std::size_t{0}, count_statement(statements, "COMMIT"));
+        CRPC_CHECK_EQ(std::size_t{1}, count_statement(statements, "ROLLBACK"));
+    }
+}
+
+CRPC_TEST(cluster_transaction_success_still_commits_and_captures) {
+    auto* primary = new fake_factory;
+    primary->tag = "p";
+    auto consistency = std::make_shared<fake_consistency>();
+    built b = make_cluster(primary, {}, consistency);
+
+    auto tx = b.db->begin_transaction();
+    CRPC_REQUIRE(tx.ok());
+    fake_connection& conn = *primary->created.front();
+    CRPC_CHECK(tx.value().execute("INSERT INTO t VALUES (1)").ok());
+    CRPC_CHECK(tx.value().commit().ok());
+    CRPC_CHECK_FALSE(tx.value().in_transaction());
+
+    const std::vector<std::string>& statements = log(conn);
+    CRPC_CHECK_EQ(std::size_t{1}, count_statement(statements, "COMMIT"));
+    CRPC_CHECK_EQ(std::size_t{0}, count_statement(statements, "ROLLBACK"));
+    CRPC_CHECK_EQ(std::size_t{1}, consistency->captured_on.size());
+    CRPC_CHECK_EQ("p", consistency->captured_on.front());
+}
+
+// B: TSan red case. `impl_->closed` is read lock-free by query()/is_closed()
+// and written lock-free by close(). Under -fsanitize=thread this races on the
+// unmodified `bool closed`; once it is an atomic the race disappears. The
+// go/done gates are atomics so they do not introduce a happens-before edge
+// between the writer and the readers.
+CRPC_TEST(cluster_close_race_with_readers_is_data_race_free) {
+    auto* primary = new fake_factory;
+    primary->tag = "p";
+    built b = make_cluster(primary, {});
+
+    std::atomic<bool> go{false};
+    std::atomic<bool> done{false};
+    std::atomic<int> reads{0};
+
+    std::thread reader([&] {
+        while (!go.load(std::memory_order_acquire)) {
+        }
+        for (int i = 0; i < 50000 && !done.load(std::memory_order_relaxed); ++i) {
+            (void)b.db->is_closed();
+            reads.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    std::thread querier([&] {
+        while (!go.load(std::memory_order_acquire)) {
+        }
+        for (int i = 0; i < 2000 && !done.load(std::memory_order_relaxed); ++i) {
+            drop(b.db->query("SELECT 1"));
+        }
+    });
+    std::thread closer([&] {
+        while (!go.load(std::memory_order_acquire)) {
+        }
+        b.db->close();
+        done.store(true, std::memory_order_relaxed);
+    });
+
+    go.store(true, std::memory_order_release);
+    reader.join();
+    querier.join();
+    closer.join();
+
+    CRPC_CHECK(reads.load() > 0);
+    CRPC_CHECK(b.db->is_closed());
+    const result<result_set*> late = b.db->query("SELECT 1");
+    CRPC_CHECK_FALSE(late.ok());
+    if (!late.ok()) {
+        CRPC_CHECK_EQ(static_cast<int>(rpc_code::shutting_down),
                       static_cast<int>(late.error().code));
     }
 }

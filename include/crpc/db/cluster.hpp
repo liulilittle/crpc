@@ -276,6 +276,9 @@ private:
     std::shared_ptr<replica_consistency> consistency_;
     std::shared_ptr<void> write_state_;
     bool finished_ = true;
+    // Set when a statement in this transaction fails with a transport error.
+    // A transaction that saw one refuses commit and rolls back instead.
+    bool failed_ = false;
 };
 
 // The primary/replica facade. Owns the endpoint factories and their pools.

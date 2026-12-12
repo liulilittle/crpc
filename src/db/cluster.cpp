@@ -2,6 +2,7 @@
 #include <crpc/db/cluster.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <limits>
 #include <mutex>
@@ -292,7 +293,7 @@ struct cluster::impl {
     cluster_options options;
     mutable std::mutex health_mutex;
     std::uint64_t rotation = 0;
-    bool closed = false;
+    std::atomic<bool> closed{false};
 
     // --- health -------------------------------------------------------------
 
@@ -714,8 +715,10 @@ cluster_txn::cluster_txn(cluster_txn&& other) noexcept
     : lease_(std::move(other.lease_)),
       consistency_(std::move(other.consistency_)),
       write_state_(std::move(other.write_state_)),
-      finished_(other.finished_) {
+      finished_(other.finished_),
+      failed_(other.failed_) {
     other.finished_ = true;
+    other.failed_ = false;
 }
 
 cluster_txn& cluster_txn::operator=(cluster_txn&& other) noexcept {
@@ -727,7 +730,9 @@ cluster_txn& cluster_txn::operator=(cluster_txn&& other) noexcept {
         consistency_ = std::move(other.consistency_);
         write_state_ = std::move(other.write_state_);
         finished_ = other.finished_;
+        failed_ = other.failed_;
         other.finished_ = true;
+        other.failed_ = false;
     }
     return *this;
 }
@@ -745,6 +750,12 @@ result<result_set*> cluster_txn::query(std::string_view sql, span<const paramete
     result_set* rows = nullptr;
     const status ran = lease_.get()->query(sql, params, &rows);
     if (!ran) {
+        // Only a transport failure poisons the transaction: an application
+        // error proves the endpoint answered and must not change commit
+        // behaviour (contract at cluster.hpp:247).
+        if (is_transport_failure(ran.error().code)) {
+            failed_ = true;
+        }
         return ran.error();
     }
     return rows;
@@ -768,12 +779,13 @@ status cluster_txn::finish(bool commit_outcome) {
         return status{};
     }
     finished_ = true;
-    status outcome = commit_outcome ? lease_->commit() : lease_->rollback();
+    const bool do_commit = commit_outcome && !failed_;
+    status outcome = do_commit ? lease_->commit() : lease_->rollback();
     // A committed transaction's write position must be sampled before the
     // connection goes back to the pool, or a later consistent read has nothing
     // to wait on. A failed sample clears the token rather than keeping a stale
     // one (see `capture_or_clear`).
-    if (commit_outcome && outcome.ok() && consistency_) {
+    if (do_commit && outcome.ok() && consistency_) {
         capture_or_clear(std::static_pointer_cast<write_state>(write_state_), *consistency_,
                          *lease_.get());
     }
