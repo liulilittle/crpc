@@ -7,6 +7,7 @@
 
 #include <cctype>
 #include <cstddef>
+#include <limits>
 
 namespace crpc {
 namespace i18n {
@@ -520,7 +521,13 @@ result<std::string> message_catalog::format(
             // that index unless a named argument shadowed it above.
             std::size_t index = 0;
             for (const char digit : name) {
-                index = index * 10 + static_cast<std::size_t>(digit - '0');
+                const std::size_t value = static_cast<std::size_t>(digit - '0');
+                if (index > (std::numeric_limits<std::size_t>::max() - value) /
+                                10) {
+                    return invalid("positional index out of range in message \"" +
+                                   std::string(key) + "\"");
+                }
+                index = index * 10 + value;
             }
             if (index < args.size()) {
                 match = &args[index];

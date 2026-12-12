@@ -73,6 +73,17 @@ base32hex_decode(std::string_view text);
 [[nodiscard]] CRPC_API result<std::vector<std::byte>>
 base58_decode(std::string_view text);
 
+// Base conversion here is schoolbook big-integer arithmetic: the work grows
+// with the square of the input length. `max_input` bounds that length so a
+// caller handling external data can refuse oversized input before doing the
+// quadratic work. Exceeding it returns `rpc_code::resource_exhausted`. The
+// un-bounded overloads above delegate with `SIZE_MAX` and keep their exact
+// historical behaviour.
+[[nodiscard]] CRPC_API result<std::string>
+base58_encode(span<const std::byte> data, std::size_t max_input);
+[[nodiscard]] CRPC_API result<std::vector<std::byte>>
+base58_decode(std::string_view text, std::size_t max_input);
+
 // --- base85 (RFC 1924) -------------------------------------------------------
 //
 // RFC 1924 treats the whole input as one big-endian integer and writes it in
@@ -90,6 +101,16 @@ base58_decode(std::string_view text);
 [[nodiscard]] CRPC_API std::string base85_encode(span<const std::byte> data);
 [[nodiscard]] CRPC_API result<std::vector<std::byte>>
 base85_decode(std::string_view text);
+
+// Length-bounded counterparts, with the same semantics as the base58 pair:
+// exceeding `max_input` returns `rpc_code::resource_exhausted` before any
+// quadratic conversion work. `base85_digit_count` is itself quadratic and is
+// shared by the encoder and decoder, so the bound must be checked at the entry
+// point to cover the whole operation.
+[[nodiscard]] CRPC_API result<std::string>
+base85_encode(span<const std::byte> data, std::size_t max_input);
+[[nodiscard]] CRPC_API result<std::vector<std::byte>>
+base85_decode(std::string_view text, std::size_t max_input);
 
 // --- ascii85 (Adobe) ---------------------------------------------------------
 //
@@ -161,6 +182,14 @@ quoted_printable_decode(std::string_view text);
 punycode_to_ascii(std::string_view utf8_text);
 [[nodiscard]] CRPC_API result<std::string>
 punycode_to_unicode(std::string_view ascii_text);
+
+// Punycode's selection of the next code point scans the whole input once per
+// code point, so encoding is quadratic in the number of code points. This
+// bounded overload checks the UTF-8 byte length before that work and returns
+// `rpc_code::resource_exhausted` when it exceeds `max_input`. The un-bounded
+// overload above delegates with `SIZE_MAX`.
+[[nodiscard]] CRPC_API result<std::string>
+punycode_to_ascii(std::string_view utf8_text, std::size_t max_input);
 
 // --- UTF-7 (RFC 2152) --------------------------------------------------------
 //

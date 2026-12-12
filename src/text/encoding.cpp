@@ -337,6 +337,23 @@ result<byte_vector> base58_decode(std::string_view text) {
     return out;
 }
 
+result<std::string> base58_encode(span<const std::byte> data,
+                                  std::size_t max_input) {
+    if (data.size() > max_input) {
+        return rpc_error{rpc_code::resource_exhausted,
+                         "base58_encode: input exceeds max_input"};
+    }
+    return base58_encode(data);
+}
+
+result<byte_vector> base58_decode(std::string_view text, std::size_t max_input) {
+    if (text.size() > max_input) {
+        return rpc_error{rpc_code::resource_exhausted,
+                         "base58_decode: input exceeds max_input"};
+    }
+    return base58_decode(text);
+}
+
 namespace {
 // --- base85 (RFC 1924) -------------------------------------------------------
 //
@@ -507,6 +524,23 @@ result<byte_vector> base85_decode(std::string_view text) {
             0xFFu)};
     }
     return out;
+}
+
+result<std::string> base85_encode(span<const std::byte> data,
+                                  std::size_t max_input) {
+    if (data.size() > max_input) {
+        return rpc_error{rpc_code::resource_exhausted,
+                         "base85_encode: input exceeds max_input"};
+    }
+    return base85_encode(data);
+}
+
+result<byte_vector> base85_decode(std::string_view text, std::size_t max_input) {
+    if (text.size() > max_input) {
+        return rpc_error{rpc_code::resource_exhausted,
+                         "base85_decode: input exceeds max_input"};
+    }
+    return base85_decode(text);
 }
 
 namespace {
@@ -1218,6 +1252,15 @@ result<std::string> punycode_to_ascii(std::string_view utf8_text) {
         return points.error();
     }
     return puny_encode(points.value());
+}
+
+result<std::string> punycode_to_ascii(std::string_view utf8_text,
+                                      std::size_t max_input) {
+    if (utf8_text.size() > max_input) {
+        return rpc_error{rpc_code::resource_exhausted,
+                         "punycode_to_ascii: input exceeds max_input"};
+    }
+    return punycode_to_ascii(utf8_text);
 }
 
 result<std::string> punycode_to_unicode(std::string_view ascii_text) {

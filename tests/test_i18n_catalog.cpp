@@ -190,6 +190,47 @@ CRPC_TEST(catalog_format_interpolates_named_and_positional_placeholders) {
                   catalog.format("positional", one).code());
 }
 
+CRPC_TEST(catalog_format_overflowing_positional_index_is_invalid_argument) {
+    // GIVEN a catalog whose messages use oversized numeric placeholders.
+    // 2^64 and 2^64+1 wrap to 0 and 1 in a bare size_t accumulator.
+    static constexpr std::string_view kOverflow =
+        "[en]\n"
+        "wrap0 = x={18446744073709551616}\n"  // 2^64   -> wraps to 0
+        "wrap1 = x={18446744073709551617}\n"  // 2^64+1 -> wraps to 1
+        "lead0 = x={00001}\n"                  // leading zeros, value 1
+        "zero  = x={0}\n";
+    const auto loaded = crpc::i18n::message_catalog::load(kOverflow, "ini");
+    CRPC_REQUIRE(loaded.ok());
+
+    using pair_t = std::pair<std::string_view, std::string_view>;
+    const std::vector<pair_t> two = {{"0", "A"}, {"1", "B"}};
+
+    // WHEN an overflowing index is formatted, THEN it is invalid_argument,
+    // not a wrapped reference to an unrelated argument.
+    CRPC_CHECK_EQ(crpc::rpc_code::invalid_argument,
+                  loaded.value().format("wrap0", two).code());
+    CRPC_CHECK_EQ(crpc::rpc_code::invalid_argument,
+                  loaded.value().format("wrap1", two).code());
+}
+
+CRPC_TEST(catalog_format_leading_zero_index_is_valid) {
+    // GIVEN a catalog whose message uses a leading-zero numeric placeholder.
+    static constexpr std::string_view kLeading =
+        "[en]\n"
+        "lead0 = x={00001}\n"
+        "zero  = x={0}\n";
+    const auto loaded = crpc::i18n::message_catalog::load(kLeading, "ini");
+    CRPC_REQUIRE(loaded.ok());
+
+    using pair_t = std::pair<std::string_view, std::string_view>;
+    const std::vector<pair_t> two = {{"0", "A"}, {"1", "B"}};
+
+    // WHEN formatted with two arguments, THEN the leading-zero index resolves
+    // to argument 1 (normal path stays GREEN) and {0} to argument 0.
+    CRPC_CHECK_EQ(std::string("x=B"), loaded.value().format("lead0", two).value());
+    CRPC_CHECK_EQ(std::string("x=A"), loaded.value().format("zero", two).value());
+}
+
 CRPC_TEST(catalog_load_rejects_broken_input) {
     // Unsupported format name.
     CRPC_CHECK_EQ(crpc::rpc_code::invalid_argument,

@@ -14,6 +14,8 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <cstring>
@@ -355,6 +357,84 @@ CRPC_TEST(base85_roundtrip_random) {
             CRPC_CHECK(data == back.value());
         }
     }
+}
+
+// --- bounded (max_input) overloads: defense against unbounded O(n^2) work ----
+//
+// The un-bounded CRPC_API entry points delegate to these overloads with
+// SIZE_MAX, so their behaviour is unchanged. Callers that accept external
+// input can pass an explicit byte/character budget; exceeding it returns
+// resource_exhausted before any quadratic conversion work begins.
+
+CRPC_TEST(base58_budget_overload_rejects_oversized_input) {
+    // GIVEN a 32-byte payload and a budget of 16 bytes.
+    const std::string payload(32, 'a');
+    // WHEN encoding / decoding with max_input = 16.
+    const auto encoded = enc::base58_encode(bytes_of(payload), 16);
+    const auto decoded = enc::base58_decode(std::string_view(payload), 16);
+    // THEN both refuse the work with resource_exhausted.
+    expect_error(encoded.code(), rpc_code::resource_exhausted);
+    expect_error(decoded.code(), rpc_code::resource_exhausted);
+}
+
+CRPC_TEST(base85_budget_overload_rejects_oversized_input) {
+    // GIVEN a 32-byte payload and a budget of 16 bytes.
+    const std::string payload(32, 'a');
+    // WHEN encoding / decoding with max_input = 16.
+    const auto encoded = enc::base85_encode(bytes_of(payload), 16);
+    const auto decoded = enc::base85_decode(std::string_view(payload), 16);
+    // THEN both refuse the work with resource_exhausted.
+    expect_error(encoded.code(), rpc_code::resource_exhausted);
+    expect_error(decoded.code(), rpc_code::resource_exhausted);
+}
+
+CRPC_TEST(budget_overloads_accept_input_at_or_under_budget) {
+    // GIVEN inputs whose length equals the supplied budget.
+    const std::vector<std::byte> data = bytes_of("hello world").to_vector();
+    const std::string b58 = "StV1DL6CwTryKyV";
+    const std::string b85 = enc::base85_encode(span_of(data));
+    // WHEN every budgeted overload is called with max_input == input length.
+    const auto b58e = enc::base58_encode(span_of(data), data.size());
+    const auto b58d = enc::base58_decode(b58, b58.size());
+    const auto b85e = enc::base85_encode(span_of(data), data.size());
+    const auto b85d = enc::base85_decode(b85, b85.size());
+    // THEN all succeed and agree with the unbounded CRPC_API entry points.
+    CRPC_CHECK(b58e.ok());
+    CRPC_CHECK(b58d.ok());
+    CRPC_CHECK(b85e.ok());
+    CRPC_CHECK(b85d.ok());
+    if (b58e.ok()) CRPC_CHECK_EQ(b58, b58e.value());
+    if (b58d.ok()) CRPC_CHECK(data == b58d.value());
+    if (b85e.ok()) CRPC_CHECK_EQ(b85, b85e.value());
+    if (b85d.ok()) CRPC_CHECK(data == b85d.value());
+    CRPC_CHECK_EQ(b58, enc::base58_encode(span_of(data)));
+    CRPC_CHECK_EQ(b85, enc::base85_encode(span_of(data)));
+}
+
+CRPC_TEST(punycode_budget_overload_rejects_oversized_input) {
+    // GIVEN 1000 distinct non-ASCII code points encoded as UTF-8.
+    std::string text;
+    for (std::uint32_t cp = 0x1000u; cp < 0x1000u + 1000u; ++cp) {
+        append_utf8(text, cp);
+    }
+    // WHEN to_ascii is called with a byte budget far below the input length.
+    const auto result = enc::punycode_to_ascii(text, 256);
+    // THEN it refuses the work with resource_exhausted.
+    expect_error(result.code(), rpc_code::resource_exhausted);
+}
+
+CRPC_TEST(punycode_budget_overload_accepts_small_input) {
+    // GIVEN a short IDN label and a generous budget.
+    static constexpr std::string_view kLabel = "caf\xC3\xA9";
+    static constexpr std::string_view kExpected = "caf-dma";
+    // WHEN both the bounded overload and the unbounded API are called.
+    const auto bounded = enc::punycode_to_ascii(kLabel, 64);
+    const auto unbounded = enc::punycode_to_ascii(kLabel);
+    // THEN they agree and stay within budget.
+    CRPC_CHECK(bounded.ok());
+    CRPC_CHECK(unbounded.ok());
+    if (bounded.ok()) CRPC_CHECK_EQ(std::string(kExpected), bounded.value());
+    if (unbounded.ok()) CRPC_CHECK_EQ(std::string(kExpected), unbounded.value());
 }
 
 // --- ascii85 (Adobe) ----------------------------------------------------------
