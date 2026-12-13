@@ -282,42 +282,189 @@ const codec* preferred_codec(const codec_registry& registry) {
     return nullptr;
 }
 
+bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (to_lower_ascii(a[i]) != to_lower_ascii(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool parse_quality(std::string_view text, double& value) noexcept {
+    const std::string_view s = trim(text);
+    if (s.empty()) {
+        return false;
+    }
+    std::size_t index = 0;
+    double result = 0.0;
+    if (s[index] == '0' || s[index] == '1') {
+        result = static_cast<double>(s[index] - '0');
+        ++index;
+    } else {
+        return false;
+    }
+    if (index < s.size()) {
+        if (s[index] != '.') {
+            return false;
+        }
+        ++index;
+        double scale = 0.1;
+        int digits = 0;
+        while (index < s.size() && s[index] >= '0' && s[index] <= '9') {
+            if (digits < 4) {
+                result += static_cast<double>(s[index] - '0') * scale;
+                scale *= 0.1;
+            }
+            ++digits;
+            ++index;
+        }
+        if (digits == 0) {
+            return false;
+        }
+    }
+    if (index != s.size()) {
+        return false;
+    }
+    if (result < 0.0) {
+        result = 0.0;
+    }
+    if (result > 1.0) {
+        result = 1.0;
+    }
+    value = result;
+    return true;
+}
+
+struct accept_range {
+    std::string_view type;
+    std::string_view subtype;
+    int specificity = 0;
+    double quality = 1.0;
+};
+
 const codec* negotiate_response(const http::request& request,
-                                const codec_registry& registry) {
+                                 const codec_registry& registry) {
     const std::string* accept = request.headers.find("accept");
     if (accept == nullptr || accept->empty()) {
         return preferred_codec(registry);
     }
     const std::string_view text(*accept);
+    std::vector<accept_range> ranges;
     std::size_t pos = 0;
     while (pos <= text.size()) {
         const std::size_t comma = text.find(',', pos);
-        std::string_view token =
+        std::string_view element =
             comma == std::string_view::npos ? text.substr(pos)
                                             : text.substr(pos, comma - pos);
-        const std::size_t semicolon = token.find(';');
+        std::string_view name = trim(element);
+        double quality = 1.0;
+        const std::size_t semicolon = name.find(';');
         if (semicolon != std::string_view::npos) {
-            token = token.substr(0, semicolon);
-        }
-        token = trim(token);
-        if (!token.empty()) {
-            if (token == "*/*" || token == "application/*") {
-                const codec* fallback = preferred_codec(registry);
-                if (fallback != nullptr) {
-                    return fallback;
+            const std::string_view params = name.substr(semicolon + 1);
+            name = trim(name.substr(0, semicolon));
+            std::size_t p = 0;
+            while (p < params.size()) {
+                while (p < params.size() &&
+                       (params[p] == ' ' || params[p] == '\t' ||
+                        params[p] == ';')) {
+                    ++p;
                 }
+                if (p >= params.size()) {
+                    break;
+                }
+                const std::size_t param_end = params.find(';', p);
+                const std::string_view param = params.substr(
+                    p, param_end == std::string_view::npos
+                           ? std::string_view::npos
+                           : param_end - p);
+                const std::size_t equals = param.find('=');
+                if (equals != std::string_view::npos &&
+                    ascii_iequals(trim(param.substr(0, equals)), "q")) {
+                    if (!parse_quality(param.substr(equals + 1), quality)) {
+                        quality = 0.0;
+                    }
+                }
+                if (param_end == std::string_view::npos) {
+                    break;
+                }
+                p = param_end + 1;
             }
-            const codec* found = registry.find(token);
-            if (found != nullptr) {
-                return found;
+        }
+        const std::size_t slash = name.find('/');
+        if (slash != std::string_view::npos) {
+            accept_range range;
+            range.type = trim(name.substr(0, slash));
+            range.subtype = trim(name.substr(slash + 1));
+            if (range.type == "*" && range.subtype == "*") {
+                range.specificity = 0;
+            } else if (range.subtype == "*") {
+                range.specificity = 1;
+            } else {
+                range.specificity = 2;
             }
+            range.quality = quality;
+            ranges.push_back(range);
         }
         if (comma == std::string_view::npos) {
             break;
         }
         pos = comma + 1;
     }
-    return nullptr;
+
+    const codec* best = nullptr;
+    double best_q = 0.0;
+    int best_spec = -1;
+    for (const codec_id id : fallback_codecs) {
+        const codec* found = registry.find(id);
+        if (found == nullptr) {
+            continue;
+        }
+        const std::string_view content_type = found->content_type();
+        const std::size_t slash = content_type.find('/');
+        if (slash == std::string_view::npos) {
+            continue;
+        }
+        const std::string_view codec_type = content_type.substr(0, slash);
+        const std::string_view codec_subtype = content_type.substr(slash + 1);
+
+        int chosen_spec = -1;
+        double chosen_q = 0.0;
+        for (const accept_range& range : ranges) {
+            bool matches = false;
+            if (range.type == "*" && range.subtype == "*") {
+                matches = true;
+            } else if (ascii_iequals(range.type, codec_type) &&
+                       range.subtype == "*") {
+                matches = true;
+            } else if (ascii_iequals(range.type, codec_type) &&
+                       ascii_iequals(range.subtype, codec_subtype)) {
+                matches = true;
+            }
+            if (!matches) {
+                continue;
+            }
+            if (range.specificity > chosen_spec ||
+                (range.specificity == chosen_spec &&
+                 range.quality > chosen_q)) {
+                chosen_spec = range.specificity;
+                chosen_q = range.quality;
+            }
+        }
+        if (chosen_spec < 0 || chosen_q <= 0.0) {
+            continue;
+        }
+        if (chosen_q > best_q ||
+            (chosen_q == best_q && chosen_spec > best_spec)) {
+            best_q = chosen_q;
+            best_spec = chosen_spec;
+            best = found;
+        }
+    }
+    return best;
 }
 
 } // namespace

@@ -649,9 +649,71 @@ CRPC_TEST(mvc_dispatch_404_405_406) {
     }
 }
 
-CRPC_TEST(mvc_dispatch_bad_route_parameter) {
+namespace {
+
+std::string mvc_accept_content_type(const char* accept) {
     const crpc::mvc::router& routes = crpc::mvc::default_router();
     crpc::http::request request;
+    request.method = method::get;
+    request.path = "/users/7";
+    request.headers.add("accept", accept);
+    crpc::http::response response;
+    CRPC_CHECK(crpc::mvc::dispatch(routes, request, response).ok());
+    const std::string* content_type = response.headers.find("Content-Type");
+    return content_type != nullptr ? *content_type : std::string();
+}
+
+} // namespace
+
+CRPC_TEST(mvc_negotiate_q_zero_rejects_explicitly_refused) {
+    CRPC_CHECK_EQ(std::string("application/json"),
+                  mvc_accept_content_type("application/xml;q=0, application/json;q=1"));
+}
+
+CRPC_TEST(mvc_negotiate_q_zero_all_returns_406) {
+    const crpc::mvc::router& routes = crpc::mvc::default_router();
+    crpc::http::request request;
+    request.method = method::get;
+    request.path = "/users/7";
+    request.headers.add("accept", "application/json;q=0, application/xml;q=0");
+    crpc::http::response response;
+    CRPC_CHECK(crpc::mvc::dispatch(routes, request, response).ok());
+    CRPC_CHECK_EQ(406, response.status_code);
+}
+
+CRPC_TEST(mvc_negotiate_q_descending_prefers_higher_q) {
+    CRPC_CHECK_EQ(std::string("application/xml"),
+                  mvc_accept_content_type("application/json;q=0.2, application/xml;q=0.9"));
+}
+
+CRPC_TEST(mvc_negotiate_specificity_beats_wildcard) {
+    // RFC 9110 §12.5.1: the specific `application/json;q=0.2` outranks the
+    // wildcard `application/*;q=0.9` for JSON, so JSON's effective q is 0.2;
+    // XML only matches the wildcard at q=0.9 and must win. A pure max-q
+    // implementation (ignoring specificity) would wrongly pick JSON.
+    CRPC_CHECK_EQ(std::string("application/xml"),
+                  mvc_accept_content_type("application/json;q=0.2, application/*;q=0.9"));
+}
+
+CRPC_TEST(mvc_negotiate_q_case_insensitive) {
+    CRPC_CHECK_EQ(std::string("application/xml"),
+                  mvc_accept_content_type("APPLICATION/JSON;Q=0.4, application/xml;q=0.6"));
+}
+
+CRPC_TEST(mvc_negotiate_order_swapped_guard) {
+    CRPC_CHECK_EQ(std::string("application/xml"),
+                  mvc_accept_content_type("application/json;q=0, application/xml;q=1"));
+}
+
+CRPC_TEST(mvc_negotiate_unchanged_when_no_preference) {
+    CRPC_CHECK_EQ(std::string("application/json"),
+                  mvc_accept_content_type("application/json"));
+    CRPC_CHECK_EQ(std::string("application/xml"),
+                  mvc_accept_content_type("application/xml"));
+}
+
+CRPC_TEST(mvc_dispatch_bad_route_parameter) {
+    const crpc::mvc::router& routes = crpc::mvc::default_router();    crpc::http::request request;
     request.method = method::get;
     request.path = "/users/a%2Fb";
     crpc::http::response response;
