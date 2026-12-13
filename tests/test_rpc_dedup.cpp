@@ -896,4 +896,69 @@ CRPC_TEST(server_dedup_abandons_suspended_duplicate_on_disconnect) {
     shard.join();
 }
 
+// 14. A method-bulkhead rejection is a failed leader completion: its entry is
+// NOT retained, so a later same-key call becomes a fresh leader and re-runs the
+// handler instead of replaying a stale failure. This pins the public-API,
+// sequential shape of the fix in dispatcher.cpp (completion.code=overload on
+// the `enter()`-failed branch): the failed entry must not poison later calls.
+//
+// Scope note: this is deliberately a SEQUENTIAL test. The narrow path this fix
+// actually targets -- a payload-less ONE_WAY failed leader with a *suspended*
+// response-wanting duplicate reading its replay_code -- has a microsecond
+// window with no blocking point in stock code and is not deterministically
+// reachable through the public API alone. It is covered by the SEH-wrapped
+// timing-instrumentation probe in the execution report (W5). Do not mistake
+// this sequential case for narrow-path coverage.
+CRPC_TEST(dedup_bulkhead_rejected_leader_is_not_retained_and_reruns) {
+    dedup_options options;
+    options.max_wait = 2000ms;
+    service_registry registry;
+    handler_state state;
+    dispatcher dispatch{registry, options};
+    CRPC_CHECK(registry.register_service(1, "svc").ok());
+    method_options method;
+    method.max_concurrency = 1;
+    CRPC_CHECK(registry.register_method(1, 1, "op", &counting_handler, &state, method).ok());
+    CRPC_CHECK(registry.freeze().ok());
+
+    // A(K1) parks inside the handler, holding the sole bulkhead slot.
+    state.gate_release.store(false, std::memory_order_release);
+    const built_request a = make_call(1, 1, make_key(12), true);
+    std::atomic<bool> a_done{false};
+    std::thread ta([&] {
+        (void)run(dispatch, a);
+        a_done.store(true, std::memory_order_release);
+    });
+    CRPC_CHECK(crpc_test::wait_for([&state] { return state.gate_entered.load(); }, 3000));
+
+    // C(K2) becomes leader but the bulkhead is full: enter() fails and the
+    // dispatcher answers overload. Because the request wants a response, the
+    // overload frame is encoded into the payload (respond_error), so this call
+    // surfaces overload directly -- independent of completion.code.
+    const built_request c = make_call(1, 1, make_key(13), true);
+    const dispatch_result rejected = run(dispatch, c);
+    CRPC_CHECK(rejected.dispatched.ok());
+    CRPC_CHECK_EQ(rpc_code::overload, response_code(rejected));
+    CRPC_CHECK_FALSE(rejected.handler_ran);
+
+    state.gate_release.store(true, std::memory_order_release);
+    ta.join();
+    CRPC_CHECK(a_done.load());
+
+    // The failed leader was not retained: a sequential retry with the same key
+    // must claim a fresh leader and run the handler again, ending in ok rather
+    // than replaying the earlier overload/canceled failure.
+    const dispatch_result retry = run(dispatch, c);
+    CRPC_CHECK(retry.dispatched.ok());
+    CRPC_CHECK_EQ(rpc_code::ok, response_code(retry));
+    CRPC_CHECK(retry.handler_ran);
+    CRPC_CHECK_EQ(2, state.calls.load());
+
+    const dedup_statistics stats = dispatch.dedup().stats();
+    // A(K1), the rejected C(K2) and the re-running retry each claim a leader;
+    // none became a replay because the failed entry was never retained.
+    CRPC_CHECK_EQ(3u, stats.claims_leader);
+    CRPC_CHECK_EQ(0u, stats.claims_replay);
+}
+
 CRPC_TEST_MAIN()

@@ -561,6 +561,7 @@ status dispatcher::dispatch(const frame& request, buffer& response_out, bool& ha
         leader_completion completion(lease, response_out, has_response, leading);
 
         if (!method->enter()) {
+            completion.code = rpc_code::overload;
             return respond_error(response_out, has_response, wants_response,
                                  rpc_error(rpc_code::overload,
                                            "method concurrency limit reached"));
