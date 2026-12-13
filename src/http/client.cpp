@@ -32,6 +32,35 @@ namespace {
     return out;
 }
 
+// Mirrors message.cpp's valid_field_value (which is file-private there):
+// HTAB, SP, VCHAR and obs-text are legal; every other byte -- notably CR, LF
+// and NUL -- is rejected. Kept as an equivalent local copy so the H1 client
+// applies exactly the serializer's rule without exporting a new symbol.
+[[nodiscard]] bool h1_valid_field_value(std::string_view value) noexcept {
+    for (char c : value) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (u == 0x09u || u == 0x20u || (u >= 0x21u && u <= 0x7Eu) || u >= 0x80u) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+// Mirrors the control/whitespace rejection inside message.cpp's classify_target:
+// every byte <= 0x20 (NUL, CR, LF, SP and all other controls) and DEL are
+// refused. obs-text bytes >= 0x80 (including the UTF-8 of U+2028) are legal and
+// pass through unchanged -- no stricter than the serializer on this path.
+[[nodiscard]] bool h1_valid_target(std::string_view target) noexcept {
+    for (char c : target) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (u <= 0x20u || u == 0x7Fu) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // A CRLF-terminated line reader over the channel. Reading one byte at a time would be
 // correct but slow; this reads in chunks and keeps the remainder, which is what the body
 // reader then consumes.
@@ -423,6 +452,28 @@ result<response> client::send(method verb, std::string_view target, span<const s
             return opened.error();
         }
         return impl_->h2->finish(opened.value());
+    }
+
+    // Validate every untrusted byte that will be spliced into the request
+    // line/headers *before* the first write. All failures are encode_error and
+    // leave the connection untouched. These checks mirror the H1 serializer
+    // (message.cpp append_header_line / classify_target) so this hand-assembled
+    // path can never forge a request/header boundary (CRLF injection/smuggling).
+    const auto bad_header = [](const header& item) {
+        return !is_token(item.name) || !h1_valid_field_value(item.value);
+    };
+    if (!h1_valid_target(target) || !h1_valid_field_value(impl_->options.host)) {
+        return rpc_error{rpc_code::encode_error, "an HTTP/1.1 request carries an invalid target or Host"};
+    }
+    for (const header& item : impl_->options.default_headers) {
+        if (bad_header(item)) {
+            return rpc_error{rpc_code::encode_error, "an HTTP/1.1 default header is malformed"};
+        }
+    }
+    for (const header& item : extra_headers) {
+        if (bad_header(item)) {
+            return rpc_error{rpc_code::encode_error, "an HTTP/1.1 request header is malformed"};
+        }
     }
 
     std::string request;
