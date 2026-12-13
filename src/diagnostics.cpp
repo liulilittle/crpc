@@ -3,8 +3,10 @@
 #include <crpc/diagnostics.hpp>
 
 #include <atomic>
+#include <memory>
 #include <string>
 
+#include <crpc/detail/atomic_shared_ptr.hpp>
 #include <crpc/observability/interceptor.hpp>
 
 namespace crpc {
@@ -89,32 +91,62 @@ bool is_server(const rpc_error& err) noexcept {
 namespace diagnostics {
 namespace {
 
-// One process-wide hook, published as an atomic pair. The cookie is stored
-// first and the hook last, so a reader that observes the hook (acquire) also
-// observes the matching cookie (release). `on_completion` reads both without a
-// lock, so a hook may re-enter `set_completion_hook` or `on_completion` without
-// deadlocking, and a terminal `get()` with no observer installed takes no lock.
-std::atomic<completion_hook> g_hook{nullptr};
-std::atomic<void*> g_hook_self{nullptr};
+// One process-wide hook, published as an immutable snapshot. The hook and its
+// opaque cookie are packed into a single `shared_ptr` that is published with one
+// atomic store and read with one atomic load, so a reader can never observe a
+// hook paired with a cookie from a different installation (including a clear).
+//
+// The snapshot is held by the reader until the callback returns, so a hook that
+// re-enters `set_completion_hook` or `on_completion` (including clearing itself)
+// cannot free the snapshot underneath the in-flight callback. No library lock is
+// held while the hook runs, so such re-entry cannot deadlock either. When no
+// user hook is installed the empty snapshot is used, so the default hook falls
+// back to the interceptor chain and a terminal `get()` with no observer takes no
+// lock and allocates nothing on the read path.
+struct completion_snapshot {
+    completion_hook hook;
+    void* self;
+};
+
+const std::shared_ptr<completion_snapshot> k_empty_snapshot{
+    std::make_shared<completion_snapshot>(completion_snapshot{nullptr, nullptr})};
+
+// Kept as a plain `shared_ptr` with free-function atomic load/store (via
+// `detail::atomic_shared_ptr`) rather than `std::atomic<std::shared_ptr<T>>`:
+// the latter has alignof 16 on MSVC x64 while the former has 8, which would make
+// the layout depend on the consumer's language standard. See the comment in
+// `detail/atomic_shared_ptr.hpp`.
+detail::atomic_shared_ptr<completion_snapshot> g_hook_snapshot{k_empty_snapshot};
 
 } // namespace
 
 void set_completion_hook(completion_hook hook, void* self) noexcept {
-    g_hook_self.store(self, std::memory_order_release);
-    g_hook.store(hook, std::memory_order_release);
+    if (hook == nullptr) {
+        g_hook_snapshot.store(k_empty_snapshot, std::memory_order_release);
+        return;
+    }
+    g_hook_snapshot.store(std::make_shared<completion_snapshot>(
+                              completion_snapshot{hook, self}),
+                          std::memory_order_release);
 }
 
 bool has_completion_observer() noexcept {
-    if (g_hook.load(std::memory_order_acquire) != nullptr) {
+    const std::shared_ptr<completion_snapshot> snapshot =
+        g_hook_snapshot.load(std::memory_order_acquire);
+    if (snapshot != nullptr && snapshot->hook != nullptr) {
         return true;
     }
     return obs::default_interceptor_chain() != nullptr;
 }
 
 void on_completion(const rpc_error& err) noexcept {
-    const completion_hook hook = g_hook.load(std::memory_order_acquire);
-    if (hook != nullptr) {
-        hook(err, g_hook_self.load(std::memory_order_acquire));
+    // One acquire load takes the whole immutable (hook, self) pair. The local
+    // shared_ptr keeps that snapshot alive until the callback returns, even if
+    // the hook re-enters `set_completion_hook` (install or clear) meanwhile.
+    const std::shared_ptr<completion_snapshot> snapshot =
+        g_hook_snapshot.load(std::memory_order_acquire);
+    if (snapshot != nullptr && snapshot->hook != nullptr) {
+        snapshot->hook(err, snapshot->self);
         return;
     }
     // Default hook: trigger the installed observability interceptor chain, if
