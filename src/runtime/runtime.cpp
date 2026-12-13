@@ -587,7 +587,7 @@ std::size_t runtime::post_batch(task_fn fns[], void* ctxs[],
     if (fns == nullptr || ctxs == nullptr || n == 0) {
         return 0;
     }
-    std::size_t enqueued = 0;
+    std::size_t written = 0;
     {
         std::lock_guard<std::mutex> lk(impl_->inbox_mutex);
         if (impl_->stop_requested.load(std::memory_order_acquire)) {
@@ -597,23 +597,23 @@ std::size_t runtime::post_batch(task_fn fns[], void* ctxs[],
             impl_->opt.inbox_capacity > impl_->inbox.size()
                 ? impl_->opt.inbox_capacity - impl_->inbox.size()
                 : 0;
-        const std::size_t limit = std::min(n, room);
-        for (; enqueued < limit; ++enqueued) {
-            if (fns[enqueued] == nullptr) {
+        for (std::size_t i = 0; i < n && written < room; ++i) {
+            if (fns[i] == nullptr) {
                 continue;
             }
             inbox_entry entry;
             entry.k = inbox_entry::kind::task;
-            entry.task = fns[enqueued];
-            entry.ctx = ctxs[enqueued];
+            entry.task = fns[i];
+            entry.ctx = ctxs[i];
             entry.drop = nullptr;
             impl_->inbox.push_back(entry);
+            ++written;
         }
     }
-    if (enqueued != 0) {
+    if (written != 0) {
         impl_->wake();
     }
-    return enqueued;
+    return written;
 }
 
 bool runtime::submit(task_fn fn, void* ctx) noexcept {
