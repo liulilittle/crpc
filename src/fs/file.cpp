@@ -940,6 +940,17 @@ status copy_file(const path& from, const path& to, bool overwrite) {
     if (in < 0) {
         return detail::classify_errno(errno, "copy", from.str());
     }
+    struct stat src_st{};
+    if (::fstat(in, &src_st) == 0) {
+        struct stat dst_st{};
+        if (::stat(to.str().c_str(), &dst_st) == 0 &&
+            src_st.st_dev == dst_st.st_dev && src_st.st_ino == dst_st.st_ino) {
+            ::close(in);
+            return rpc_error(rpc_code::failed_precondition,
+                             "fs: copy_file: source and target are the same file: '" +
+                                 to.str() + "'");
+        }
+    }
     const int out =
         ::open(to.str().c_str(), O_WRONLY | O_CREAT | (overwrite ? O_TRUNC : O_EXCL),
                0644);

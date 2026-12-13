@@ -354,6 +354,103 @@ CRPC_TEST(fs_file_copy_missing) {
     CRPC_CHECK_EQ(rpc_code::not_found, r.code());
 }
 
+#if !defined(CRPC_OS_WINDOWS)
+// copy_file must refuse a target that resolves to the same inode as the source.
+// Otherwise O_TRUNC on the target empties the shared file before the read loop
+// runs, and the function still reports success while the data is gone. A mere
+// from==to string test is insufficient: hard links, symlinks and spelling
+// aliases all name the same inode through different strings.
+CRPC_TEST(fs_file_copy_self) {
+    const std::string payload = "self-copy must not truncate the source";
+
+    // Same path, overwrite=true (small and multi-chunk).
+    {
+        scratch s;
+        const path p = s.file("self");
+        CRPC_REQUIRE(write_all_text(p, payload).ok());
+        const status r = copy_file(p, p, true);
+        CRPC_CHECK_FALSE(r.ok());
+        CRPC_CHECK_EQ(rpc_code::failed_precondition, r.code());
+        CRPC_CHECK_EQ(payload, read_all_text(p).value());
+    }
+    {
+        scratch s;
+        const path p = s.file("self-large");
+        const std::string big(3 * 1024 * 1024, 'z');
+        CRPC_REQUIRE(write_all_text(p, big).ok());
+        const status r = copy_file(p, p, true);
+        CRPC_CHECK_FALSE(r.ok());
+        CRPC_CHECK_EQ(rpc_code::failed_precondition, r.code());
+        CRPC_CHECK_EQ(big, read_all_text(p).value());
+    }
+
+    // Hard-link alias: different path string, identical (st_dev, st_ino).
+    {
+        scratch s;
+        const path a = s.file("hard-a");
+        const path b = s.file("hard-b");
+        CRPC_REQUIRE(write_all_text(a, payload).ok());
+        CRPC_REQUIRE(::link(a.str().c_str(), b.str().c_str()) == 0);
+        const status r = copy_file(a, b, true);
+        CRPC_CHECK_FALSE(r.ok());
+        CRPC_CHECK_EQ(rpc_code::failed_precondition, r.code());
+        CRPC_CHECK_EQ(payload, read_all_text(a).value());
+        CRPC_CHECK_EQ(payload, read_all_text(b).value());
+    }
+
+    // Symlink alias: stat follows the link to the source inode.
+    {
+        scratch s;
+        const path real = s.file("real");
+        const path link = s.file("link");
+        CRPC_REQUIRE(write_all_text(real, payload).ok());
+        CRPC_REQUIRE(::symlink(real.str().c_str(), link.str().c_str()) == 0);
+        const status r = copy_file(real, link, true);
+        CRPC_CHECK_FALSE(r.ok());
+        CRPC_CHECK_EQ(rpc_code::failed_precondition, r.code());
+        CRPC_CHECK_EQ(payload, read_all_text(real).value());
+        CRPC_CHECK_EQ(payload, read_all_text(link).value());
+    }
+
+    // Spelling alias: dir/./self names the same inode as dir/self.
+    {
+        scratch s;
+        const path p = s.file("self");
+        const path spelled = path(s.dir().str() + "/./self");
+        CRPC_REQUIRE(write_all_text(p, payload).ok());
+        const status r = copy_file(p, spelled, true);
+        CRPC_CHECK_FALSE(r.ok());
+        CRPC_CHECK_EQ(rpc_code::failed_precondition, r.code());
+        CRPC_CHECK_EQ(payload, read_all_text(p).value());
+    }
+
+    // Controls that must behave identically before and after the fix.
+    {
+        scratch s;
+        const path p = s.file("self");
+        CRPC_REQUIRE(write_all_text(p, payload).ok());
+        // overwrite=false on the same path is a precondition failure already.
+        const status refused = copy_file(p, p, false);
+        CRPC_CHECK_FALSE(refused.ok());
+        CRPC_CHECK_EQ(rpc_code::failed_precondition, refused.code());
+        CRPC_CHECK_EQ(payload, read_all_text(p).value());
+
+        // Different files still copy normally, source preserved.
+        const path dst = s.file("dst");
+        CRPC_CHECK(copy_file(p, dst, true).ok());
+        CRPC_CHECK_EQ(payload, read_all_text(dst).value());
+        CRPC_CHECK_EQ(payload, read_all_text(p).value());
+
+        // Empty file copies to a different target normally.
+        const path empty = s.file("empty");
+        const path empty_dst = s.file("empty-dst");
+        CRPC_REQUIRE(write_all_text(empty, "").ok());
+        CRPC_CHECK(copy_file(empty, empty_dst, true).ok());
+        CRPC_CHECK_EQ(std::string(""), read_all_text(empty_dst).value());
+    }
+}
+#endif
+
 CRPC_TEST(fs_file_remove_is_idempotent) {
     scratch s;
     const path p = s.file("delete-me");
