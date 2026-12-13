@@ -181,6 +181,24 @@ struct blocking_exporter : obs::exporter {
     }
 };
 
+struct throwing_exporter_nonstd : obs::exporter {
+    std::atomic<int> calls{0};
+
+    void export_spans(::crpc::span<const obs::span_data>) override {
+        calls.fetch_add(1, std::memory_order_relaxed);
+        throw 42;
+    }
+};
+
+struct throwing_exporter_std : obs::exporter {
+    std::atomic<int> calls{0};
+
+    void export_spans(::crpc::span<const obs::span_data>) override {
+        calls.fetch_add(1, std::memory_order_relaxed);
+        throw std::runtime_error("exporter failure");
+    }
+};
+
 std::atomic<int> g_clock_calls{0};
 
 std::uint64_t counting_clock(void*) noexcept {
@@ -786,6 +804,110 @@ CRPC_TEST(tracer_tail_sampling_hook) {
 
     CRPC_CHECK_EQ(exported.spans.size(), std::size_t{0});
     CRPC_CHECK_EQ(tracer.tail_dropped_spans(), std::uint64_t{1});
+    tracer.reset();
+}
+
+CRPC_TEST(tracer_export_failure_is_not_counted_exported) {
+    obs::tracer& tracer = obs::tracer::instance();
+    tracer.reset();
+
+    throwing_exporter_nonstd exporter;
+    obs::tracer_config config;
+    config.sample_rate = 1.0;
+    config.queue_capacity = 4;
+    tracer.configure(config);
+    tracer.set_exporter(&exporter);
+
+    {
+        obs::span span = tracer.start_span("nonstd");
+        span.finish();
+    }
+    for (int attempt = 0;
+         attempt < 2000 && exporter.calls.load(std::memory_order_relaxed) == 0; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CRPC_CHECK(exporter.calls.load(std::memory_order_relaxed) > 0);
+    tracer.shutdown();
+
+    CRPC_CHECK_EQ(tracer.exported_spans(), std::uint64_t{0});
+    CRPC_CHECK(tracer.dropped_spans() >= 1);
+    tracer.reset();
+}
+
+CRPC_TEST(tracer_export_std_failure_is_not_counted_exported) {
+    obs::tracer& tracer = obs::tracer::instance();
+    tracer.reset();
+
+    throwing_exporter_std exporter;
+    obs::tracer_config config;
+    config.sample_rate = 1.0;
+    config.queue_capacity = 4;
+    tracer.configure(config);
+    tracer.set_exporter(&exporter);
+
+    {
+        obs::span span = tracer.start_span("std");
+        span.finish();
+    }
+    for (int attempt = 0;
+         attempt < 2000 && exporter.calls.load(std::memory_order_relaxed) == 0; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CRPC_CHECK(exporter.calls.load(std::memory_order_relaxed) > 0);
+    tracer.shutdown();
+
+    CRPC_CHECK_EQ(tracer.exported_spans(), std::uint64_t{0});
+    CRPC_CHECK(tracer.dropped_spans() >= 1);
+    tracer.reset();
+}
+
+CRPC_TEST(tracer_export_batch_failure_counts_all_dropped) {
+    obs::tracer& tracer = obs::tracer::instance();
+    tracer.reset();
+
+    throwing_exporter_nonstd exporter;
+    obs::tracer_config config;
+    config.sample_rate = 1.0;
+    config.queue_capacity = 256;
+    tracer.configure(config);
+    tracer.set_exporter(&exporter);
+
+    constexpr int kSpans = 5;
+    for (int i = 0; i < kSpans; ++i) {
+        obs::span span = tracer.start_span("batch");
+        span.finish();
+    }
+    for (int attempt = 0;
+         attempt < 2000 && exporter.calls.load(std::memory_order_relaxed) == 0; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CRPC_CHECK(exporter.calls.load(std::memory_order_relaxed) > 0);
+    tracer.shutdown();
+
+    CRPC_CHECK_EQ(tracer.exported_spans(), std::uint64_t{0});
+    CRPC_CHECK_EQ(tracer.dropped_spans(), std::uint64_t{kSpans});
+    tracer.reset();
+}
+
+CRPC_TEST(tracer_success_still_counts_exported) {
+    obs::tracer& tracer = obs::tracer::instance();
+    tracer.reset();
+
+    collecting_exporter exporter;
+    obs::tracer_config config;
+    config.sample_rate = 1.0;
+    config.queue_capacity = 64;
+    tracer.configure(config);
+    tracer.set_exporter(&exporter);
+
+    {
+        obs::span span = tracer.start_span("ok");
+        span.finish();
+    }
+    tracer.shutdown();
+
+    CRPC_CHECK_EQ(tracer.exported_spans(), std::uint64_t{1});
+    CRPC_CHECK_EQ(tracer.dropped_spans(), std::uint64_t{0});
     tracer.reset();
 }
 

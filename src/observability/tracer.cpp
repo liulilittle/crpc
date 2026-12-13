@@ -497,6 +497,10 @@ void tracer::export_batch(std::size_t count) noexcept {
         exporter_->export_spans(::crpc::span<const span_data>(batch_.data(), kept));
     } catch (...) {
         // An exporter must not take the process down from the worker thread.
+        // A failed export is not an export: make the loss visible and do not
+        // count these spans as successfully exported.
+        dropped_.fetch_add(kept, std::memory_order_relaxed);
+        return;
     }
     exported_.fetch_add(kept, std::memory_order_relaxed);
 }
