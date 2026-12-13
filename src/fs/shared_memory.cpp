@@ -104,7 +104,7 @@ void shared_memory::release(std::byte* base, impl* state) noexcept {
     }
 #else
     if (state != nullptr && base != nullptr) {
-        ::munmap(base, static_cast<std::size_t>(state->mapped_size));
+        ::munmap(base - k_header, static_cast<std::size_t>(state->mapped_size));
     }
     if (state != nullptr && state->fd >= 0) {
         ::close(state->fd);
