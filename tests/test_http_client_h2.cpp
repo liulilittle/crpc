@@ -300,6 +300,19 @@ public:
         return false;
     }
 
+    // Non-blocking check for a client-sent frame already on the wire (used to
+    // assert that a legal response did NOT provoke an RST_STREAM).
+    [[nodiscard]] bool has_frame(h2::frame_type type, u32 stream) {
+        std::lock_guard<std::mutex> lk(mu_);
+        pump_locked();
+        for (const captured_frame& frame : frames_) {
+            if (frame.header.type == type && frame.header.stream_id == stream) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // --- server -> client sends ----------------------------------------------
 
     [[nodiscard]] bool send_raw(std::string_view bytes) {
@@ -1139,6 +1152,120 @@ CRPC_TEST(content_length_mismatch_fails_explicitly) {
         CRPC_CHECK_EQ(rpc_code::protocol_error, reply.error().code);
         CRPC_CHECK(reply.error().message.find("content-length") != std::string::npos ||
                    reply.error().message.find("Content-Length") != std::string::npos);
+    }
+
+    client->close();
+    server.close();
+}
+
+CRPC_TEST(head_response_with_content_length_is_not_rejected) {
+    inproc_backend backend;
+    const std::string name = unique_name("h2-head-cl");
+    scripted_h2_server server(backend, name);
+
+    http::h2_client_options options;
+    options.host = "scripted.test";
+    auto made = http::make_h2_client(options, backend, endpoint::inproc(name));
+    CRPC_CHECK(made.ok());
+    if (!made) {
+        return;
+    }
+    CRPC_CHECK(server.adopt());
+    std::unique_ptr<http::h2_client>& client = made.value();
+
+    // A HEAD response may carry a non-zero Content-Length describing what the
+    // matching GET would return, while carrying NO DATA (RFC 9113 8.1.1).
+    const auto opened = client->begin(http::method::head, "/root", {});
+    CRPC_CHECK(opened.ok());
+    if (!opened) {
+        return;
+    }
+    captured_block request;
+    CRPC_CHECK(server.wait_headers(opened.value(), request));
+    CRPC_CHECK(server.send_headers(
+        opened.value(), {{":status", "200"}, {"content-length", "5"}}, true));
+    const auto reply = client->finish(opened.value());
+    CRPC_CHECK(reply.ok());
+    if (reply) {
+        CRPC_CHECK_EQ(200, reply.value().status_code);
+        CRPC_CHECK(reply.value().body.empty());
+    }
+    CRPC_CHECK_FALSE(server.has_frame(h2::frame_type::rst_stream, opened.value()));
+
+    client->close();
+    server.close();
+}
+
+CRPC_TEST(status_204_304_with_content_length_are_bodyless) {
+    inproc_backend backend;
+    const std::string name = unique_name("h2-bodyless-cl");
+    scripted_h2_server server(backend, name);
+
+    http::h2_client_options options;
+    options.host = "scripted.test";
+    auto made = http::make_h2_client(options, backend, endpoint::inproc(name));
+    CRPC_CHECK(made.ok());
+    if (!made) {
+        return;
+    }
+    CRPC_CHECK(server.adopt());
+    std::unique_ptr<http::h2_client>& client = made.value();
+
+    for (const char* status : {"204", "304"}) {
+        const auto opened = client->begin(http::method::get, "/root", {});
+        CRPC_CHECK(opened.ok());
+        if (!opened) {
+            return;
+        }
+        captured_block request;
+        CRPC_CHECK(server.wait_headers(opened.value(), request));
+        CRPC_CHECK(server.send_headers(
+            opened.value(), {{":status", status}, {"content-length", "5"}}, true));
+        const auto reply = client->finish(opened.value());
+        CRPC_CHECK(reply.ok());
+        if (reply) {
+            CRPC_CHECK_EQ(std::string(status) == "204" ? 204 : 304,
+                          reply.value().status_code);
+            CRPC_CHECK(reply.value().body.empty());
+        }
+        CRPC_CHECK_FALSE(server.has_frame(h2::frame_type::rst_stream, opened.value()));
+    }
+
+    client->close();
+    server.close();
+}
+
+CRPC_TEST(bodyless_status_with_data_is_tolerated) {
+    inproc_backend backend;
+    const std::string name = unique_name("h2-bodyless-data");
+    scripted_h2_server server(backend, name);
+
+    http::h2_client_options options;
+    options.host = "scripted.test";
+    auto made = http::make_h2_client(options, backend, endpoint::inproc(name));
+    CRPC_CHECK(made.ok());
+    if (!made) {
+        return;
+    }
+    CRPC_CHECK(server.adopt());
+    std::unique_ptr<http::h2_client>& client = made.value();
+
+    // Regression guard: a server that wrongly sends a body on a 204 must not
+    // make the fix regress into a different failure (still completed, body
+    // tolerated -- actively rejecting it is an out-of-scope design decision).
+    const auto opened = client->begin(http::method::get, "/root", {});
+    CRPC_CHECK(opened.ok());
+    if (!opened) {
+        return;
+    }
+    captured_block request;
+    CRPC_CHECK(server.wait_headers(opened.value(), request));
+    CRPC_CHECK(server.send_headers(opened.value(), {{":status", "204"}}, false));
+    CRPC_CHECK(server.send_data(opened.value(), "x", true));
+    const auto reply = client->finish(opened.value());
+    CRPC_CHECK(reply.ok());
+    if (reply) {
+        CRPC_CHECK_EQ(204, reply.value().status_code);
     }
 
     client->close();

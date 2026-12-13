@@ -455,6 +455,10 @@ status h2_session::handle_response_headers(u32 stream_id, const http::header_lis
         return status{rpc_code::protocol_error, message};
     }
 
+    if (slot.response.status_code == 204 || slot.response.status_code == 304) {
+        slot.bodyless = true;
+    }
+
     // Informational responses are interim: the final response follows on the
     // same stream (RFC 9110 15.2). Keep the assembly waiting for it.
     if (slot.response.status_code >= 100 && slot.response.status_code < 200) {
@@ -576,7 +580,7 @@ void h2_session::complete_stream(u32 stream_id) {
         return;
     }
     assembly& done = slot->second;
-    if (done.have_length && done.received != done.declared) {
+    if (!done.bodyless && done.have_length && done.received != done.declared) {
         const std::string message = "the HTTP/2 response content-length does not match "
                                     "the body: declared " +
                                     std::to_string(done.declared) + ", received " +
@@ -749,6 +753,9 @@ result<u32> h2_session::begin(method verb, std::string_view target,
                              h2::to_string(opened.code)};
     }
     inflight_.emplace(stream_id, assembly{});
+    if (verb == method::head) {
+        inflight_[stream_id].bodyless = true;
+    }
 
     const status head = send_header_block(stream_id, block, body.empty());
     if (!head.ok()) {

@@ -91,6 +91,9 @@ private:
         crpc::http::detail::h2_session::stage stage =
             crpc::http::detail::h2_session::stage::headers;
         bool have_length = false;
+        // HEAD responses and 204/304 carry no content even when they announce
+        // a Content-Length (RFC 9113 8.1.1); the length check is skipped.
+        bool bodyless = false;
         std::size_t declared = 0;
         std::size_t received = 0;
     };
