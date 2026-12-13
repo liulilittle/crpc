@@ -200,9 +200,7 @@ void classify(const parameter& value, bound_parameter& out) {
     case db_type::int64:
     case db_type::uint64:
     case db_type::boolean: {
-        const std::int64_t number = value.type == db_type::boolean
-                                        ? (value.int_value != 0 ? 1 : 0)
-                                        : static_cast<std::int64_t>(value.int_value);
+        const std::int64_t number = detail::odbc_integer_value(value);
         out.integer = number;
         // The narrowest type that holds the value. This is not an optimisation: the Access
         // (Jet) driver has no 64-bit integer and answers a SQL_BIGINT bind with HYC00
@@ -362,9 +360,9 @@ connection::connection(connection_options options) : impl_(new impl()) {
                                 0);
     }
 
-    const std::vector<SQLWCHAR> connection_string = to_wide(impl_->options.connection_string);
-    const std::vector<SQLWCHAR> user = to_wide(impl_->options.user);
-    const std::vector<SQLWCHAR> password = to_wide(impl_->options.password);
+    const std::string merged_connection_string = detail::append_credentials(
+        impl_->options.connection_string, impl_->options.user, impl_->options.password);
+    const std::vector<SQLWCHAR> connection_string = to_wide(merged_connection_string);
     SQLSMALLINT out_length = 0;
     const SQLRETURN connected =
         SQLDriverConnectW(impl_->dbc, nullptr, const_cast<SQLWCHAR*>(connection_string.data()),
@@ -382,8 +380,6 @@ connection::connection(connection_options options) : impl_(new impl()) {
         connect_error_ = rpc_error{code, message};
         return;
     }
-    (void)user;
-    (void)password;
 
     // The driver's own identity is worth reporting: an Access database opened through the
     // wrong driver fails in ways that look like SQL errors.
@@ -531,6 +527,14 @@ status connection::query(std::string_view sql, span<const parameter> params, res
     std::vector<bound_parameter> bound;
     bound.reserve(params.size());
     for (const parameter& value : params) {
+        // A uint64 above INT64_MAX has no signed 64-bit C type to bind to. Reject it here
+        // (classify has no error channel) rather than wrap it to a negative number silently.
+        if (detail::odbc_uint64_exceeds_int64(value)) {
+            release();
+            return status{rpc_code::invalid_argument,
+                          "a uint64 parameter exceeds the range ODBC can bind as a signed "
+                          "64-bit integer"};
+        }
         bound_parameter one;
         classify(value, one);
         bound.push_back(std::move(one));

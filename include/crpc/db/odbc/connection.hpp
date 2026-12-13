@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -28,6 +29,7 @@
 
 #include <crpc/config.hpp>
 #include <crpc/db/connection.hpp>
+#include <crpc/db/types.hpp>
 #include <crpc/error.hpp>
 #include <crpc/span.hpp>
 
@@ -40,6 +42,132 @@ namespace crpc {
 namespace db {
 namespace odbc {
 
+// The binding decisions the adapter makes, kept as pure functions so a case can pin them
+// without a live driver. `map_sqlstate` and these helpers are the parts of the bridge that
+// answer "what value goes on the wire" and "what connection string is handed over"; the
+// driver call that consumes the answer lives in connection.cpp. Keeping the decision apart
+// from the call is what lets a test catch a wrong-field read or a dropped credential in
+// either build form (with or without CRPC_HAVE_ODBC).
+namespace detail {
+
+// The integer ODBC binds for `value`. int64/boolean come from int_value; uint64 comes
+// from uint_value (the two are separate fields in `parameter`, not a union). A uint64
+// above INT64_MAX must be rejected by the caller before binding -- see
+// `odbc_uint64_exceeds_int64` -- because the C type ODBC binds is signed and there is no
+// unsigned 64-bit C type to preserve it.
+[[nodiscard]] inline std::int64_t odbc_integer_value(const parameter& value) noexcept {
+    if (value.type == db_type::uint64) {
+        return static_cast<std::int64_t>(value.uint_value);
+    }
+    if (value.type == db_type::boolean) {
+        return value.int_value != 0 ? 1 : 0;
+    }
+    return value.int_value;
+}
+
+// True when `value` is a uint64 that cannot be represented by the signed 64-bit bind.
+[[nodiscard]] inline bool odbc_uint64_exceeds_int64(const parameter& value) noexcept {
+    return value.type == db_type::uint64 &&
+           value.uint_value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+}
+
+// True when `connection_string` already declares the given keyword. ODBC keywords are
+// case-insensitive and may be embedded in a braced value, so this checks keyword tokens.
+[[nodiscard]] inline bool has_connection_keyword(std::string_view connection_string,
+                                                 std::string_view keyword) noexcept {
+    // ODBC keywords are case-insensitive. Compare with a fold rather than a locale (the
+    // keyword alphabet is ASCII, and a locale would make the result depend on the machine).
+    const auto equal_fold = [](char a, char b) noexcept {
+        const auto upper = [](char c) noexcept {
+            return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
+        };
+        return upper(a) == upper(b);
+    };
+    // A keyword starts at the beginning of the string or just after a ';', optionally
+    // preceded by whitespace, and ends at '=' (again optionally with whitespace).
+    for (std::size_t pos = 0; pos <= connection_string.size();) {
+        while (pos < connection_string.size() &&
+               (connection_string[pos] == ' ' || connection_string[pos] == '\t')) {
+            ++pos;
+        }
+        bool matched = pos + keyword.size() <= connection_string.size();
+        for (std::size_t i = 0; matched && i < keyword.size(); ++i) {
+            matched = equal_fold(connection_string[pos + i], keyword[i]);
+        }
+        if (matched) {
+            std::size_t end = pos + keyword.size();
+            while (end < connection_string.size() &&
+                   (connection_string[end] == ' ' || connection_string[end] == '\t')) {
+                ++end;
+            }
+            if (end < connection_string.size() && connection_string[end] == '=') {
+                return true;
+            }
+        }
+        const std::size_t next = connection_string.find(';', pos);
+        if (next == std::string_view::npos) {
+            break;
+        }
+        pos = next + 1;
+    }
+    return false;
+}
+
+// Escapes one UID/PWD value per the ODBC connection-string grammar: a value containing a
+// special character is wrapped in braces, and an embedded '}' is doubled.
+[[nodiscard]] inline std::string escape_connection_value(std::string_view value) {
+    bool needs_braces = false;
+    for (const char c : value) {
+        if (c == ';' || c == '{' || c == '}' || c == '(' || c == ')' || c == ',' || c == '?' ||
+            c == '*' || c == '=' || c == '!' || c == '@' || c == '[' || c == ']') {
+            needs_braces = true;
+            break;
+        }
+    }
+    if (!needs_braces) {
+        return std::string(value);
+    }
+    std::string out;
+    out.reserve(value.size() + 2);
+    out.push_back('{');
+    for (const char c : value) {
+        out.push_back(c);
+        if (c == '}') {
+            out.push_back('}');
+        }
+    }
+    out.push_back('}');
+    return out;
+}
+
+// Adds UID/PWD keywords to `connection_string` for the non-empty credentials, unless the
+// corresponding keyword is already present (first occurrence wins; do not duplicate).
+// Both fields empty leaves the string untouched, preserving pass-through behaviour.
+[[nodiscard]] inline std::string append_credentials(std::string_view connection_string,
+                                                    std::string_view user,
+                                                    std::string_view password) {
+    std::string out(connection_string);
+    const auto append = [&out](std::string_view keyword, std::string_view value) {
+        const bool needs_separator = !out.empty() && out.back() != ';';
+        if (needs_separator) {
+            out.push_back(';');
+        }
+        out.append(keyword);
+        out.push_back('=');
+        out.append(escape_connection_value(value));
+        out.push_back(';');
+    };
+    if (!user.empty() && !has_connection_keyword(connection_string, "UID")) {
+        append("UID", user);
+    }
+    if (!password.empty() && !has_connection_keyword(connection_string, "PWD")) {
+        append("PWD", password);
+    }
+    return out;
+}
+
+} // namespace detail
+
 struct connection_options {
     // The connection string handed to the driver verbatim, for example
     //   "Driver={Microsoft Access Driver (*.mdb)};Dbq=C:\\data\\app.mdb;"
@@ -47,6 +175,11 @@ struct connection_options {
     // keywords, and guessing them would break the ones that differ.
     std::string connection_string;
 
+    // Optional credentials. When non-empty and the connection string does not already
+    // carry the corresponding keyword, they are appended as UID=/PWD= before the string is
+    // handed to the driver. If the connection string already contains a UID= or PWD=
+    // keyword, that value wins and the field is ignored (the driver uses the first
+    // occurrence), so values embedded in the string take priority over these fields.
     std::string user;
     std::string password;
 
