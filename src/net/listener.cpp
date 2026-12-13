@@ -224,8 +224,9 @@ std::unique_ptr<listener> adopt_listener(native_socket s, address local,
 namespace detail {
 // TEST-ONLY seam: see the declaration in test_listener.cpp. The flag lives in
 // the anonymous namespace above; this named-namespace definition gives the
-// test TU a stable symbol to link against (as fs::detail seams do).
-void set_wake_pair_forced_failure(bool value) noexcept {
+// test TU a stable symbol to link against (as fs::detail seams do). CRPC_API is
+// required so the symbol is exported from a hidden-visibility shared library.
+CRPC_API void set_wake_pair_forced_failure(bool value) noexcept {
     g_force_wake_pair_failure.store(value, std::memory_order_relaxed);
 }
 } // namespace detail

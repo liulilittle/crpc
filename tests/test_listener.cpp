@@ -21,8 +21,10 @@ namespace crpc {
 namespace net {
 namespace detail {
 // TEST-ONLY seam: forces make_wake_pair() to fail. Defined in listener.cpp
-// only under CRPC_TESTING; production builds never see this symbol.
-void set_wake_pair_forced_failure(bool value) noexcept;
+// only under CRPC_TESTING; production builds never see this symbol. CRPC_API
+// keeps the declaration consistent with the definition so the seam is exported
+// from a hidden-visibility shared library.
+CRPC_API void set_wake_pair_forced_failure(bool value) noexcept;
 } // namespace detail
 } // namespace net
 } // namespace crpc
