@@ -615,13 +615,13 @@ void logger::rotate_file() noexcept {
     (void)open_file();
 }
 
-void logger::write_bytes(const char* data, std::size_t size) noexcept {
+std::size_t logger::write_bytes(const char* data, std::size_t size) noexcept {
     if (data == nullptr || size == 0) {
-        return;
+        return 0;
     }
 #if defined(CRPC_OS_WINDOWS)
     if (file_handle_ == nullptr) {
-        return;
+        return 0;
     }
     std::size_t offset = 0;
     while (offset < size) {
@@ -629,16 +629,16 @@ void logger::write_bytes(const char* data, std::size_t size) noexcept {
         const DWORD chunk = static_cast<DWORD>(remaining > 1024u * 1024u ? 1024u * 1024u : remaining);
         DWORD written = 0;
         if (!WriteFile(static_cast<HANDLE>(file_handle_), data + offset, chunk, &written, nullptr)) {
-            return;
+            return offset;
         }
         if (written == 0) {
-            return;
+            return offset;
         }
         offset += written;
     }
 #else
     if (file_fd_ < 0) {
-        return;
+        return 0;
     }
     std::size_t offset = 0;
     while (offset < size) {
@@ -647,11 +647,12 @@ void logger::write_bytes(const char* data, std::size_t size) noexcept {
         vector.iov_len = size - offset;
         const ssize_t written = ::writev(file_fd_, &vector, 1);
         if (written <= 0) {
-            return;
+            return offset;
         }
         offset += static_cast<std::size_t>(written);
     }
 #endif
+    return size;
 }
 
 void logger::write_batch(const char* data, std::size_t size) {
@@ -683,8 +684,7 @@ void logger::write_batch(const char* data, std::size_t size) {
         rotate_file();
     }
 
-    write_bytes(output, output_size);
-    file_size_ += output_size;
+    file_size_ += write_bytes(output, output_size);
 }
 
 // --- Event builder -----------------------------------------------------------

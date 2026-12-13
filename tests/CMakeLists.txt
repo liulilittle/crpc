@@ -109,6 +109,14 @@ foreach(source ${CRPC_TEST_SOURCES})
     set_tests_properties(${target} PROPERTIES TIMEOUT 120)
 endforeach()
 
+# --- C4 write-failure regression: the test TU uses a `#define private public`
+# hack to read logger::file_size_, so it must obtain the singleton from a helper
+# TU compiled WITHOUT the hack (private ctor/dtor keep production mangling).
+if(TARGET crpc_test_log_write_failure)
+    target_sources(crpc_test_log_write_failure PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/support/log_write_failure_helper.cpp")
+endif()
+
 # server_client is the slowest suite (55 s in Debug x86: it starts real
 # runtimes and waits for deadlines to expire). It needs more than the default
 # hang window, and it is a wall-clock-bound test rather than a compute one.

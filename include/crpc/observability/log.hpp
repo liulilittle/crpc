@@ -783,7 +783,7 @@ private:
     bool open_file() noexcept;
     void close_file() noexcept;
     void rotate_file() noexcept;
-    void write_bytes(const char* data, std::size_t size) noexcept;
+    std::size_t write_bytes(const char* data, std::size_t size) noexcept;
     void write_batch(const char* data, std::size_t size);
 
     mutable std::mutex config_mutex_;
