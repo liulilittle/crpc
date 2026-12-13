@@ -278,18 +278,19 @@ class reader;
         // No payload at all.
         break;
     case bson_type::javascript_scope: {
-        // An int32 total, then a string and a document. The total is not needed because
-        // both parts are self-describing; skipping the field keeps the stream aligned.
+        // An int32 total, then a string and a document. Both parts are the value:
+        // keep the code string and the scope document rather than discarding them.
         const std::int32_t total = in.i32();
         if (in.failed() || total < 14) {
             return status{rpc_code::decode_error, "a BSON code-with-scope is malformed"};
         }
-        (void)in.string_value();
+        value.text = in.string_value();
         bson_document scope;
         const status decoded = decode_embedded(in, scope, depth + 1, max_depth);
         if (!decoded) {
             return decoded;
         }
+        value.document.reset(new bson_document(std::move(scope)));
         break;
     }
     }
@@ -636,13 +637,25 @@ void encode_value(std::vector<std::byte>& out, const bson_value& value) {
         put_string(out, value.text);
         out.insert(out.end(), value.bytes.begin(), value.bytes.end());
         break;
-    case bson_type::javascript_scope:
-        // Unsupported in this slice; encoded as an empty scope rather than as garbage.
-        put_i32(out, 5);
-        put_u8(out, 0);
-        put_i32(out, 5);
-        put_u8(out, 0);
+    case bson_type::javascript_scope: {
+        // Wire layout: int32 total | string code | document scope. Write a
+        // placeholder for the total, then backfill it with the real byte count so
+        // the value is self-encoded exactly as the decoder expects.
+        const std::size_t total_at = out.size();
+        put_i32(out, 0);
+        put_string(out, value.text);
+        if (value.document) {
+            encode_document_into(out, *value.document);
+        } else {
+            encode_document_into(out, bson_document{});
+        }
+        const std::uint32_t bits = static_cast<std::uint32_t>(out.size() - total_at);
+        for (int i = 0; i < 4; ++i) {
+            out[total_at + static_cast<std::size_t>(i)] =
+                static_cast<std::byte>((bits >> (8 * i)) & 0xffu);
+        }
         break;
+    }
     }
 }
 
@@ -689,6 +702,12 @@ status decode_bson_limited(span<const std::byte> data, bson_document& out,
                            std::size_t& consumed, std::size_t max_depth) {
     consumed = 0;
     out = bson_document{};
+    // `max_depth` is a caller-supplied ceiling; a value beyond the library's
+    // safe ceiling would defeat the recursion guard and exhaust the stack.
+    // Refuse it visibly rather than silently changing the caller's semantics.
+    if (max_depth > bson_default_max_depth) {
+        return status{rpc_code::decode_error, "a BSON depth limit is too large"};
+    }
     result<std::size_t> size = peek_bson_size(data);
     if (!size) {
         return size.error();

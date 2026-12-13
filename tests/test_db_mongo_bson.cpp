@@ -78,6 +78,34 @@ void put_u32_le(bytes& out, std::size_t value) {
     return out;
 }
 
+// A hand-built code-with-scope (0x0F) document, derived byte by byte from the
+// specification: outer doc len=39 | 0x0F "cws\0" | total=29 |
+// string len=9 "return 1"\0 | scope doc len=12 {int32 "x"=42} | 0 | 0.
+[[nodiscard]] bytes code_with_scope_bytes() {
+    bytes out;
+    put_u32_le(out, 39);
+    out.push_back(std::byte{0x0F});
+    out.push_back(std::byte{'c'});
+    out.push_back(std::byte{'w'});
+    out.push_back(std::byte{'s'});
+    out.push_back(std::byte{0});
+    put_u32_le(out, 29);
+    put_u32_le(out, 9);
+    const char code[] = "return 1";
+    for (std::size_t i = 0; i < 8; ++i) {
+        out.push_back(static_cast<std::byte>(code[i]));
+    }
+    out.push_back(std::byte{0});
+    put_u32_le(out, 12);
+    out.push_back(std::byte{0x10});
+    out.push_back(std::byte{'x'});
+    out.push_back(std::byte{0});
+    put_u32_le(out, 42);
+    out.push_back(std::byte{0});
+    out.push_back(std::byte{0});
+    return out;
+}
+
 } // namespace
 
 CRPC_TEST(bson_encodes_an_empty_document) {
@@ -332,6 +360,103 @@ CRPC_TEST(bson_refuses_an_overly_deep_document) {
     CRPC_CHECK_FALSE(static_cast<bool>(read));
     CRPC_CHECK_EQ(crpc::rpc_code::decode_error, read.code());
     CRPC_CHECK_EQ(std::size_t{0}, consumed);
+}
+
+CRPC_TEST(bson_decodes_code_with_scope_preserving_code_and_scope) {
+    // Given a spec-derived code-with-scope value (code="return 1", scope={"x":42}).
+    const bytes encoded = code_with_scope_bytes();
+    CRPC_CHECK_EQ(std::string("270000000f637773001d0000000900000072657475726e2031000c0000001078002a0000000000"),
+                  hex(encoded));
+
+    // When it is decoded.
+    bson_document decoded;
+    std::size_t consumed = 0;
+    const crpc::status read = crpc::db::mongo::decode_bson(view(encoded), decoded, consumed);
+    CRPC_CHECK(static_cast<bool>(read));
+    CRPC_CHECK_EQ(encoded.size(), consumed);
+
+    // Then the field keeps its 0x0F tag, its code text and its embedded scope.
+    const bson_value* cws = decoded.find("cws");
+    CRPC_REQUIRE(cws != nullptr);
+    CRPC_CHECK_EQ(static_cast<int>(bson_type::javascript_scope), static_cast<int>(cws->type));
+    CRPC_CHECK_EQ(std::string("return 1"), cws->text);
+    CRPC_REQUIRE(cws->document != nullptr);
+    std::int64_t x = 0;
+    CRPC_CHECK(cws->document->get_int64("x", x));
+    CRPC_CHECK_EQ(std::int64_t{42}, x);
+}
+
+CRPC_TEST(bson_reencodes_code_with_scope_to_the_same_bytes) {
+    // Given a code-with-scope value built through the public value type.
+    bson_document scope;
+    scope.append("x", bson_value::make_int32(42));
+    bson_value cws;
+    cws.type = bson_type::javascript_scope;
+    cws.text = "return 1";
+    cws.document.reset(new bson_document(std::move(scope)));
+    bson_document doc;
+    doc.append("cws", std::move(cws));
+
+    // When encoded, its bytes must match the hand-derived spec layout exactly.
+    const bytes encoded = crpc::db::mongo::encode_bson(doc).value();
+    CRPC_CHECK_EQ(doc.encoded_size(), encoded.size());
+    CRPC_CHECK_EQ(std::string("270000000f637773001d0000000900000072657475726e2031000c0000001078002a0000000000"),
+                  hex(encoded));
+
+    // And decoding the library's own output must succeed (self-encode/self-decode).
+    bson_document decoded;
+    std::size_t consumed = 0;
+    const crpc::status read = crpc::db::mongo::decode_bson(view(encoded), decoded, consumed);
+    CRPC_CHECK(static_cast<bool>(read));
+    CRPC_CHECK_EQ(encoded.size(), consumed);
+    const bson_value* back = decoded.find("cws");
+    CRPC_REQUIRE(back != nullptr);
+    CRPC_CHECK_EQ(std::string("return 1"), back->text);
+    CRPC_REQUIRE(back->document != nullptr);
+    std::int64_t x = 0;
+    CRPC_CHECK(back->document->get_int64("x", x));
+    CRPC_CHECK_EQ(std::int64_t{42}, x);
+}
+
+CRPC_TEST(bson_round_trips_a_decoded_code_with_scope) {
+    // Given the spec-derived bytes, decode then re-encode.
+    const bytes original = code_with_scope_bytes();
+    bson_document decoded;
+    std::size_t consumed = 0;
+    CRPC_REQUIRE(static_cast<bool>(
+        crpc::db::mongo::decode_bson(view(original), decoded, consumed)));
+    const bytes reencoded = crpc::db::mongo::encode_bson(decoded).value();
+    // Then the round trip is byte-for-byte stable.
+    CRPC_CHECK_EQ(hex(original), hex(reencoded));
+}
+
+CRPC_TEST(bson_limited_rejects_an_extreme_max_depth) {
+    // Given a valid document and a max_depth beyond the library's safe ceiling.
+    bson_document doc;
+    doc.append("k", bson_value::make_text("value"));
+    const bytes encoded = crpc::db::mongo::encode_bson(doc).value();
+    bson_document decoded;
+    std::size_t consumed = 0;
+    // When decoding with a SIZE_MAX limit (which would otherwise defeat the guard).
+    const crpc::status read = crpc::db::mongo::decode_bson_limited(
+        view(encoded), decoded, consumed, std::numeric_limits<std::size_t>::max());
+    // Then it is refused with a visible decode_error, not silently accepted.
+    CRPC_CHECK_FALSE(static_cast<bool>(read));
+    CRPC_CHECK_EQ(crpc::rpc_code::decode_error, read.code());
+    CRPC_CHECK_EQ(std::size_t{0}, consumed);
+}
+
+CRPC_TEST(bson_limited_keeps_the_legal_depth_range_configurable) {
+    // Given a shallow document.
+    const bytes encoded = nested_document(3);
+    // When decoded with a small, legal custom limit.
+    bson_document decoded;
+    std::size_t consumed = 0;
+    const crpc::status read =
+        crpc::db::mongo::decode_bson_limited(view(encoded), decoded, consumed, 4);
+    // Then it succeeds: 0..128 remains dynamically configurable.
+    CRPC_CHECK(static_cast<bool>(read));
+    CRPC_CHECK_EQ(encoded.size(), consumed);
 }
 
 CRPC_TEST_MAIN()
