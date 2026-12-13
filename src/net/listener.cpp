@@ -7,6 +7,7 @@
 #include <crpc/net/listener.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -23,6 +24,12 @@ namespace net {
 namespace {
 
 using detail::native_socket;
+
+#if defined(CRPC_TESTING)
+// TEST-ONLY seam (mirrors fs::detail::set_zero_write_fault): force wake-pair
+// creation to fail so the no-wake fallback path is deterministically testable.
+std::atomic<bool> g_force_wake_pair_failure{false};
+#endif
 
 // Two readable fds in one select (the listen socket + the wake socket).
 // Returns 1 when either is ready (flags tell which), 0 on timeout, -1 on error.
@@ -76,6 +83,11 @@ int wait_readable_two(native_socket first, native_socket second,
 bool make_wake_pair(native_socket& read_side, native_socket& write_side) noexcept {
     read_side = detail::invalid_socket;
     write_side = detail::invalid_socket;
+#if defined(CRPC_TESTING)
+    if (g_force_wake_pair_failure.load(std::memory_order_relaxed)) {
+        return false;
+    }
+#endif
 
     const native_socket receiver = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (receiver == detail::invalid_socket) {
@@ -207,6 +219,17 @@ std::unique_ptr<listener> adopt_listener(native_socket s, address local,
 }
 
 } // namespace
+
+#if defined(CRPC_TESTING)
+namespace detail {
+// TEST-ONLY seam: see the declaration in test_listener.cpp. The flag lives in
+// the anonymous namespace above; this named-namespace definition gives the
+// test TU a stable symbol to link against (as fs::detail seams do).
+void set_wake_pair_forced_failure(bool value) noexcept {
+    g_force_wake_pair_failure.store(value, std::memory_order_relaxed);
+}
+} // namespace detail
+#endif
 
 // --- listener ----------------------------------------------------------------
 
@@ -390,7 +413,10 @@ result<std::unique_ptr<tcp_stream>> listener::accept(std::chrono::nanoseconds ti
                 return rpc_error{rpc_code::shutting_down, "listener is closed"};
             }
         }
-        if (wake_ready) {
+        // Without a real wake socket the fallback watches the listen socket as
+        // both fds, so `wake_ready` is just a copy of `listen_ready` and must
+        // not be treated as a close signal (that would starve the connection).
+        if (have_wake && wake_ready) {
             // The wake datagram only ever arrives from close().
             continue;
         }

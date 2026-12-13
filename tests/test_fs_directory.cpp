@@ -1,7 +1,15 @@
 // CRPC -- tests for fs directory operations.
 #include <crpc/fs/fs.hpp>
 
+#include <cstdlib>
+
 #include "test_framework.hpp"
+
+#if defined(CRPC_OS_WINDOWS)
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 using namespace crpc;
 using namespace crpc::fs;
@@ -163,5 +171,40 @@ CRPC_TEST(fs_directory_remove_all_on_a_file) {
     CRPC_CHECK(remove_all(f).ok());
     CRPC_CHECK_EQ(false, exists(f).value());
 }
+// C-03: remove_all must treat a junction/symlink as a leaf, never following it.
+// A reparse point inside the removed tree that points outside it must not cause
+// the target's contents to be deleted. Windows `stat` follows junctions and
+// reports is_symlink=1; POSIX `stat` is lstat (is_directory=0) -- both cases
+// must leave the target's sentinel file intact.
+CRPC_TEST(fs_directory_remove_all_does_not_follow_symlink) {
+    scratch s;
+    const path target = s.sub("escape-target");
+    CRPC_REQUIRE(create_directory(target).ok());
+    CRPC_REQUIRE(write_all_text(target / path("sentinel.txt"), "keep").ok());
+
+    const path container = s.sub("to-remove");
+    CRPC_REQUIRE(create_directory(container).ok());
+    const path link = container / path("escape-link");
+
+#if defined(CRPC_OS_WINDOWS)
+    const std::string command = "mklink /J \"" + link.str() + "\" \"" +
+                                target.str() + "\" >nul 2>&1";
+    CRPC_REQUIRE(std::system(command.c_str()) == 0);
+#else
+    CRPC_REQUIRE(::symlink(target.str().c_str(), link.str().c_str()) == 0);
+#endif
+
+    // Precondition: the link is reported as a symlink; on Windows it is also
+    // (incorrectly, for deletion purposes) reported as a directory.
+    result<file_info> info = stat(link);
+    CRPC_REQUIRE(info.ok());
+    CRPC_REQUIRE(info.value().is_symlink);
+
+    CRPC_CHECK(remove_all(container).ok());
+    CRPC_CHECK_FALSE(exists(link).value());
+    // The sentry outside the removed tree must survive -- this is the whole bug.
+    CRPC_CHECK_EQ(true, exists(target / path("sentinel.txt")).value());
+}
+
 CRPC_TEST_MAIN()
 

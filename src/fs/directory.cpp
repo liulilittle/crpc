@@ -203,6 +203,14 @@ status remove_all(const path& p) {
         }
         return i.error();
     }
+    // A reparse point (junction / symlink) is a leaf: never follow it.
+    // Windows `stat` follows the link and still reports is_symlink; deleting
+    // through it would escape the requested subtree. Dispatch by is_directory
+    // so directory links use RemoveDirectoryW and file links use DeleteFileW;
+    // on POSIX stat is lstat so links report is_directory=false automatically.
+    if (i.value().is_symlink) {
+        return i.value().is_directory ? remove_directory(p) : remove_file(p);
+    }
     if (i.value().is_directory) {
         result<std::vector<directory_entry>> entries = list_directory(p);
         if (!entries) {
