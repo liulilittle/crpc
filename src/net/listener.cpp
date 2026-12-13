@@ -40,10 +40,12 @@ int wait_readable_two(native_socket first, native_socket second,
     fd_set error_set;
     FD_ZERO(&read_set);
     FD_ZERO(&error_set);
-    FD_SET(first, &read_set);
-    FD_SET(first, &error_set);
-    FD_SET(second, &read_set);
-    FD_SET(second, &error_set);
+    if (!detail::fdset_add(&read_set, first) ||
+        !detail::fdset_add(&error_set, first) ||
+        !detail::fdset_add(&read_set, second) ||
+        !detail::fdset_add(&error_set, second)) {
+        return -1;
+    }
 
     timeval tv{};
     timeval* tv_ptr = nullptr;
@@ -59,6 +61,12 @@ int wait_readable_two(native_socket first, native_socket second,
 #if defined(CRPC_OS_WINDOWS)
     const int selected = ::select(0, &read_set, nullptr, &error_set, tv_ptr);
 #else
+    // Defensive double-check; fdset_add already bounds both fds to <= 1023,
+    // so nfds <= FD_SETSIZE which select accepts (see platform.hpp wait_ready).
+    if (static_cast<int>(std::max(first, second)) + 1 > FD_SETSIZE) {
+        errno = EINVAL;
+        return -1;
+    }
     const int selected =
         ::select(static_cast<int>(std::max(first, second)) + 1, &read_set, nullptr,
                  &error_set, tv_ptr);
@@ -229,6 +237,17 @@ namespace detail {
 CRPC_API void set_wake_pair_forced_failure(bool value) noexcept {
     g_force_wake_pair_failure.store(value, std::memory_order_relaxed);
 }
+
+// TEST-ONLY seam (POSIX only): calls the real wait_readable_two with caller-
+// supplied fds so the FD_SETSIZE guard can be exercised with a synthetic fd
+// >= 1024 without exhausting the descriptor table. Production builds omit it.
+#if !defined(CRPC_OS_WINDOWS)
+CRPC_API int wait_readable_two_for_test(native_socket first, native_socket second,
+                                        std::chrono::nanoseconds timeout,
+                                        bool& first_ready, bool& second_ready) noexcept {
+    return wait_readable_two(first, second, timeout, first_ready, second_ready);
+}
+#endif
 } // namespace detail
 #endif
 

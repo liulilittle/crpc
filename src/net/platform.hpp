@@ -132,6 +132,24 @@ inline void to_timeval(std::chrono::nanoseconds ns, timeval& tv) noexcept {
         std::chrono::duration_cast<std::chrono::microseconds>(ns - secs).count());
 }
 
+// Adds `fd` to a select set. On POSIX an fd_set is a fixed 1024-bit bitmap, so
+// FD_SET with a negative fd or one >= FD_SETSIZE writes out of bounds; reject
+// those before the macro. Winsock's fd_set is a fd_count array, so FD_SET there
+// is safe and needs no numeric guard.
+inline bool fdset_add(fd_set* set, native_socket fd) noexcept {
+#if defined(CRPC_OS_WINDOWS)
+    FD_SET(fd, set);
+    return true;
+#else
+    if (fd < 0 || fd >= FD_SETSIZE) {
+        errno = EINVAL;
+        return false;
+    }
+    FD_SET(fd, set);
+    return true;
+#endif
+}
+
 enum class wait_kind { read, write };
 
 // Selects a socket for readiness. `timeout == 0` polls once; a `nanoseconds::max()`
@@ -148,12 +166,18 @@ inline int wait_ready(native_socket s, wait_kind kind,
     fd_set* write_ptr = nullptr;
     if (kind == wait_kind::read) {
         read_ptr = &read_set;
-        FD_SET(s, &read_set);
+        if (!fdset_add(&read_set, s)) {
+            return -1;
+        }
     } else {
         write_ptr = &write_set;
-        FD_SET(s, &write_set);
+        if (!fdset_add(&write_set, s)) {
+            return -1;
+        }
     }
-    FD_SET(s, &error_set);
+    if (!fdset_add(&error_set, s)) {
+        return -1;
+    }
     fd_set* error_ptr = &error_set;
 
     timeval tv{};
@@ -170,6 +194,13 @@ inline int wait_ready(native_socket s, wait_kind kind,
 #if defined(CRPC_OS_WINDOWS)
     const int selected = ::select(0, read_ptr, write_ptr, error_ptr, tv_ptr);
 #else
+    // Defensive double-check: fdset_add already guarantees fd <= FD_SETSIZE-1,
+    // hence nfds=fd+1 <= FD_SETSIZE (which select accepts). Reject only a value
+    // above that bound; using >= would wrongly reject the legal fd=FD_SETSIZE-1.
+    if (static_cast<int>(s) + 1 > FD_SETSIZE) {
+        errno = EINVAL;
+        return -1;
+    }
     const int selected = ::select(static_cast<int>(s) + 1, read_ptr, write_ptr,
                                   error_ptr, tv_ptr);
 #endif
