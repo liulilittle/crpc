@@ -141,4 +141,54 @@ CRPC_TEST(odbc_params_credentials_with_special_characters_are_escaped) {
     CRPC_CHECK(result.find("PWD={p;a}}w};") != std::string::npos);
 }
 
+// --- Credential keyword detection inside braced values -------------------------
+
+CRPC_TEST(odbc_params_keyword_inside_braced_value_is_not_a_keyword) {
+    // given: UID/PWD appear as text inside a brace-enclosed value (ODBC treats a braced
+    //        value as one value, so the ';' inside it is a literal part of the value)
+    const std::string uid_in_value = "DRIVER={MyTDS;UID=inbrace};SERVER=host;";
+    const std::string pwd_in_value = "DRIVER={MyTDS;PWD=inbrace};SERVER=host;";
+    // when/then: they are NOT detected as connection keywords, so credentials are appended
+    CRPC_CHECK_FALSE(crpc::db::odbc::detail::has_connection_keyword(uid_in_value, "UID"));
+    CRPC_CHECK_FALSE(crpc::db::odbc::detail::has_connection_keyword(pwd_in_value, "PWD"));
+    const std::string uid_out =
+        crpc::db::odbc::detail::append_credentials(uid_in_value, "alice", "wonderland");
+    CRPC_CHECK(uid_out.find("UID=alice;") != std::string::npos);
+    CRPC_CHECK(uid_out.find("PWD=wonderland;") != std::string::npos);
+    const std::string pwd_out =
+        crpc::db::odbc::detail::append_credentials(pwd_in_value, "alice", "wonderland");
+    CRPC_CHECK(pwd_out.find("UID=alice;") != std::string::npos);
+    CRPC_CHECK(pwd_out.find("PWD=wonderland;") != std::string::npos);
+}
+
+CRPC_TEST(odbc_params_top_level_keywords_are_still_detected) {
+    // given/when/then: real top-level keywords are detected and first-occurrence wins
+    // (the "should not change when it should not" control case)
+    const std::string source = "DRIVER={MyTDS};UID=bob;PWD=charlie;SERVER=host;";
+    CRPC_CHECK(crpc::db::odbc::detail::has_connection_keyword(source, "UID"));
+    CRPC_CHECK(crpc::db::odbc::detail::has_connection_keyword(source, "PWD"));
+    CRPC_CHECK_EQ(source, crpc::db::odbc::detail::append_credentials(source, "alice", "wonderland"));
+}
+
+CRPC_TEST(odbc_params_doubled_closing_brace_inside_value_is_literal) {
+    // given: '}}' inside a braced value is an escaped literal '}', so the value continues
+    //        through it; the 'UID=' after the escape is still inside the value
+    const std::string source = "DRIVER={MyTDS;A=}};UID=deep};SERVER=host;";
+    // when/then: UID inside the value is not a keyword
+    CRPC_CHECK_FALSE(crpc::db::odbc::detail::has_connection_keyword(source, "UID"));
+    const std::string out = crpc::db::odbc::detail::append_credentials(source, "alice", "");
+    CRPC_CHECK(out.find("UID=alice;") != std::string::npos);
+}
+
+CRPC_TEST(odbc_params_inner_open_brace_is_literal_not_nesting) {
+    // given: a '{' inside an already-open braced value is a literal character, not a nested
+    //        value. The first '}' closes the value; ';PWD=real;' after it is a real keyword.
+    const std::string source = "SERVER={a{b;UID=zz};PWD=real;";
+    // when/then: the real top-level PWD is detected, the UID inside the value is not
+    CRPC_CHECK(crpc::db::odbc::detail::has_connection_keyword(source, "PWD"));
+    CRPC_CHECK_FALSE(crpc::db::odbc::detail::has_connection_keyword(source, "UID"));
+    const std::string out = crpc::db::odbc::detail::append_credentials(source, "", "wonderland");
+    CRPC_CHECK_EQ(source, out);
+}
+
 CRPC_TEST_MAIN()

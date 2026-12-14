@@ -104,7 +104,31 @@ namespace detail {
                 return true;
             }
         }
-        const std::size_t next = connection_string.find(';', pos);
+        // Split at the next ';' outside a braced value. ODBC braced values do not nest:
+        // inside a value '{' is literal, the first unescaped '}' closes it, and '}}' is one
+        // literal '}'. A ';' inside a value belongs to the value, not to the keyword list.
+        const std::size_t next = [&]() {
+            bool in_value = false;
+            for (std::size_t i = pos; i < connection_string.size(); ++i) {
+                const char c = connection_string[i];
+                if (c == '{') {
+                    if (!in_value) {
+                        in_value = true;
+                    }
+                } else if (c == '}') {
+                    if (in_value) {
+                        if (i + 1 < connection_string.size() && connection_string[i + 1] == '}') {
+                            ++i;
+                        } else {
+                            in_value = false;
+                        }
+                    }
+                } else if (c == ';' && !in_value) {
+                    return i;
+                }
+            }
+            return std::string_view::npos;
+        }();
         if (next == std::string_view::npos) {
             break;
         }
