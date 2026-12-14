@@ -639,6 +639,65 @@ CRPC_TEST(resp_parser_enforces_max_depth) {
                   static_cast<int>(rpc_code::resource_exhausted));
 }
 
+CRPC_TEST(resp_parser_attribute_chain_respects_max_depth) {
+    // A zero-pair attribute folds onto the value that follows it. A hostile
+    // wire of repeated `|0` frames must consume one nesting level per frame so
+    // the max_depth_ guard rejects a chain far deeper than the limit instead
+    // of recursing until the process stack overflows.
+    std::string text;
+    for (int i = 0; i < 200; ++i) {
+        text += "|0\r\n";
+    }
+    text += "+ok\r\n";
+    resp_parser parser;
+    parser.feed(as_span(bytes_of(text)));
+    resp_value value;
+    CRPC_CHECK_EQ(static_cast<int>(parser.next(value)),
+                  static_cast<int>(resp_parser::result::error));
+    CRPC_CHECK_EQ(static_cast<int>(parser.error()),
+                  static_cast<int>(rpc_code::resource_exhausted));
+}
+
+CRPC_TEST(resp_parser_shallow_attribute_parses_with_incremented_depth) {
+    // Invariant control: a single attribute level must still parse normally
+    // when the augmented value is parsed one level deeper.
+    const resp_value reply = parse_one("|1\r\n+ttl\r\n:3600\r\n+OK\r\n");
+    CRPC_CHECK(reply.is_simple_string());
+    CRPC_CHECK_EQ(std::string("OK"), reply.as_simple_string());
+    CRPC_CHECK(reply.has_attributes());
+    CRPC_CHECK_EQ(reply.attributes().size(), static_cast<std::size_t>(1));
+    CRPC_CHECK_EQ(std::string("ttl"),
+                  reply.attributes()[0].first.as_simple_string());
+    CRPC_CHECK_EQ(reply.attributes()[0].second.as_integer(),
+                  static_cast<std::int64_t>(3600));
+}
+
+CRPC_TEST(resp_parser_attribute_chain_honors_configured_max_depth) {
+    // The max_depth constructor argument stays authoritative for attribute
+    // chains: a small ceiling rejects the chain, a larger one accepts it.
+    std::string chain;
+    for (int i = 0; i < 12; ++i) {
+        chain += "|0\r\n";
+    }
+    chain += "+ok\r\n";
+
+    resp_parser strict{resp_default_max_value_size, 8};
+    strict.feed(as_span(bytes_of(chain)));
+    resp_value rejected;
+    CRPC_CHECK_EQ(static_cast<int>(strict.next(rejected)),
+                  static_cast<int>(resp_parser::result::error));
+    CRPC_CHECK_EQ(static_cast<int>(strict.error()),
+                  static_cast<int>(rpc_code::resource_exhausted));
+
+    resp_parser relaxed{resp_default_max_value_size, 32};
+    relaxed.feed(as_span(bytes_of(chain)));
+    resp_value accepted;
+    CRPC_CHECK_EQ(static_cast<int>(relaxed.next(accepted)),
+                  static_cast<int>(resp_parser::result::value_ready));
+    CRPC_CHECK(accepted.is_simple_string());
+    CRPC_CHECK_EQ(std::string("ok"), accepted.as_simple_string());
+}
+
 // --- Round trips ------------------------------------------------------------
 
 CRPC_TEST(resp_round_trip_every_type) {

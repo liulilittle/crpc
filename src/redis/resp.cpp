@@ -1196,11 +1196,12 @@ resp_parser::parse_result resp_parser::parse_value(std::size_t& pos,
             }
             attributes.emplace_back(std::move(key), std::move(value));
         }
-        // The attribute augments the value that immediately follows it. The
-        // augmented value is parsed at the same depth the attribute occupies.
+        // The attribute augments the value that immediately follows it. That
+        // value is parsed one level deeper, so every `|` frame counts toward
+        // the max_depth_ limit just like the other recursive containers.
         resp_value augmented;
         const parse_result augmented_result =
-            parse_value(pos, depth, augmented);
+            parse_value(pos, depth + 1, augmented);
         if (augmented_result != parse_result::ok) {
             return augmented_result;
         }
