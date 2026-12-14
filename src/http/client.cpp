@@ -47,14 +47,18 @@ namespace {
     return true;
 }
 
-// Mirrors the control/whitespace rejection inside message.cpp's classify_target:
-// every byte <= 0x20 (NUL, CR, LF, SP and all other controls) and DEL are
-// refused. obs-text bytes >= 0x80 (including the UTF-8 of U+2028) are legal and
-// pass through unchanged -- no stricter than the serializer on this path.
+// Mirrors the target rejection inside message.cpp's classify_target: an empty
+// target and any '#' fragment are refused, as is every byte <= 0x20 (NUL, CR,
+// LF, SP and all other controls) and DEL. obs-text bytes >= 0x80 (including the
+// UTF-8 of U+2028) are legal and pass through unchanged -- no stricter than the
+// serializer on this path.
 [[nodiscard]] bool h1_valid_target(std::string_view target) noexcept {
+    if (target.empty()) {
+        return false;
+    }
     for (char c : target) {
         const unsigned char u = static_cast<unsigned char>(c);
-        if (u <= 0x20u || u == 0x7Fu) {
+        if (u <= 0x20u || u == 0x7Fu || c == '#') {
             return false;
         }
     }

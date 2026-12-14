@@ -254,4 +254,43 @@ CRPC_TEST(h1_keeps_known_methods_passthrough) {
                        "GET ");
 }
 
+CRPC_TEST(h1_rejects_empty_target) {
+    // RFC 9112 request-line = method SP request-target SP HTTP-version; an
+    // empty target would emit "GET  HTTP/1.1" (double SP), which is illegal.
+    expect_rejected("E1_empty_target",
+                    run_case("victim.example", "", hdrs({}), hdrs({})));
+}
+
+CRPC_TEST(h1_rejects_empty_target_via_send_text) {
+    expect_rejected("E2_empty_target_send_text",
+                    run_text_case(method::get, "victim.example", ""));
+}
+
+CRPC_TEST(h1_rejects_fragment_in_target) {
+    // RFC 9110: a '#' fragment is not part of a request-target.
+    expect_rejected("E3_fragment_path",
+                    run_case("victim.example", "/doc#section-2", hdrs({}), hdrs({})));
+}
+
+CRPC_TEST(h1_rejects_fragment_only_target) {
+    expect_rejected("E4_fragment_only",
+                    run_case("victim.example", "#only-fragment", hdrs({}), hdrs({})));
+}
+
+CRPC_TEST(h1_keeps_asterisk_form_passthrough) {
+    // asterisk-form "*" (OPTIONS *) is a legal request-target; the guard must
+    // not over-reject by demanding a leading '/'.
+    expect_passthrough("E5_asterisk",
+                       run_case("victim.example", "*", hdrs({}), hdrs({}),
+                                method::options),
+                       "OPTIONS * HTTP/1.1");
+}
+
+CRPC_TEST(h1_keeps_legal_origin_form_passthrough) {
+    // Normal origin-form targets still pass byte-for-byte ("must not change").
+    expect_passthrough("E6_legal_origin",
+                       run_case("victim.example", "/a/b?c=1", hdrs({}), hdrs({})),
+                       "GET /a/b?c=1 HTTP/1.1");
+}
+
 CRPC_TEST_MAIN()
