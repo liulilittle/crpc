@@ -997,6 +997,7 @@ namespace {
 } // namespace
 
 status token_reader::read_colmetadata(std::vector<column_meta>& out) noexcept {
+    try {
     // Little-endian, like every other multi-byte field inside a token. Reading the
     // count big-endian turns a one-column result into "256 columns" and desynchronises
     // the whole stream, which is how this was found.
@@ -1115,6 +1116,13 @@ status token_reader::read_colmetadata(std::vector<column_meta>& out) noexcept {
     }
     columns_ = out;
     return status{};
+    } catch (...) {
+        // A wire-driven allocation failed inside this noexcept function. Report the
+        // bounded-resource error without allocating in the handler; the caller
+        // substitutes a fixed message when error_message() is empty.
+        fail(rpc_code::resource_exhausted);
+        return status{rpc_code::resource_exhausted};
+    }
 }
 
 // One value, in canonical text. A ROW cell and a RETURNVALUE payload are the same
@@ -1124,6 +1132,7 @@ status token_reader::read_colmetadata(std::vector<column_meta>& out) noexcept {
 // column has a four-byte user type and a two-byte flags word in front of this; a
 // parameter has neither, which is why one capture of `@P1` starts at `0x26 0x04`.
 status token_reader::read_type_info(column_meta& column) noexcept {
+    try {
     column = column_meta{};
     column.type = u8();
     if (error_ != rpc_code::ok) {
@@ -1205,10 +1214,15 @@ status token_reader::read_type_info(column_meta& column) noexcept {
     }
     }
     return status{};
+    } catch (...) {
+        fail(rpc_code::resource_exhausted);
+        return status{rpc_code::resource_exhausted};
+    }
 }
 
 status token_reader::read_one(const column_meta& column, std::string& text,
                               bool& nulled) noexcept {
+    try {
     text.clear();
     nulled = false;
     switch (column.type) {
@@ -1577,10 +1591,15 @@ status token_reader::read_one(const column_meta& column, std::string& text,
         return status{rpc_code::no_such_method, message};
     }
     }
+    } catch (...) {
+        fail(rpc_code::resource_exhausted);
+        return status{rpc_code::resource_exhausted};
+    }
 }
 
 status token_reader::read_row(bool compressed, std::vector<std::string>& values,
                               std::vector<bool>& nulls) noexcept {
+    try {
     values.clear();
     nulls.clear();
     if (columns_.empty()) {
@@ -1615,6 +1634,10 @@ status token_reader::read_row(bool compressed, std::vector<std::string>& values,
         nulls.push_back(nulled);
     }
     return status{};
+    } catch (...) {
+        fail(rpc_code::resource_exhausted);
+        return status{rpc_code::resource_exhausted};
+    }
 }
 
 // --- Tokens ------------------------------------------------------------------
@@ -1716,6 +1739,7 @@ std::uint16_t token_reader::be16() noexcept {
     return (static_cast<std::uint16_t>(high) << 8) | static_cast<std::uint16_t>(low);
 }
 std::string token_reader::b_varchar() noexcept {
+    try {
     const std::uint8_t characters = u8();
     if (error_ != rpc_code::ok) {
         return {};
@@ -1728,9 +1752,14 @@ std::string token_reader::b_varchar() noexcept {
     std::string text = from_utf16le(payload_.subspan(offset_, bytes));
     offset_ += bytes;
     return text;
+    } catch (...) {
+        fail(rpc_code::resource_exhausted);
+        return {};
+    }
 }
 
 std::string token_reader::us_varchar() noexcept {
+    try {
     const std::uint16_t characters = u16_le();
     if (error_ != rpc_code::ok) {
         return {};
@@ -1743,9 +1772,14 @@ std::string token_reader::us_varchar() noexcept {
     std::string text = from_utf16le(payload_.subspan(offset_, bytes));
     offset_ += bytes;
     return text;
+    } catch (...) {
+        fail(rpc_code::resource_exhausted);
+        return {};
+    }
 }
 
 token_reader::result token_reader::next(token& out) noexcept {
+    try {
     if (error_ != rpc_code::ok) {
         return result::error;
     }
@@ -1946,6 +1980,13 @@ token_reader::result token_reader::next(token& out) noexcept {
         return result::error;
     }
     return result::token_ready;
+    } catch (...) {
+        // Only next()'s own allocations (server_version.push_back, the
+        // packet-size `new_value = text` copy) reach here; every helper has
+        // already absorbed its own allocation failures.
+        fail(rpc_code::resource_exhausted);
+        return result::error;
+    }
 }
 
 rpc_code map_error_number(std::uint32_t number) noexcept {

@@ -6,8 +6,11 @@
 // obfuscated before it is sent. Each of those is silent when wrong.
 #include "test_framework.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <new>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -16,6 +19,52 @@
 #include <crpc/error.hpp>
 #include <crpc/span.hpp>
 #include <crpc/text/utf.hpp>
+
+namespace {
+
+// OOM injection for the noexcept decode family. A test arms a one-shot failure
+// at the Nth allocation larger than the Debug CRT's 16-byte container proxy, so
+// the exact allocation inside a specific noexcept function is failed. The
+// global override is flag-controlled: while disarmed it only forwards to malloc
+// and never fails, so test/PROBE infrastructure allocations are unaffected.
+std::atomic<int> g_tds_oom_injections{0};
+int g_tds_oom_arm_at = 0; // 0 = disarmed; N = fail the Nth >16-byte allocation
+int g_tds_oom_counter = 0;
+
+} // namespace
+
+void* operator new(std::size_t size) {
+    if (size > 16 && g_tds_oom_arm_at > 0) {
+        if (++g_tds_oom_counter == g_tds_oom_arm_at) {
+            g_tds_oom_arm_at = 0;
+            g_tds_oom_injections.fetch_add(1, std::memory_order_relaxed);
+            throw std::bad_alloc();
+        }
+    }
+    if (void* p = std::malloc(size == 0 ? 1 : size)) {
+        return p;
+    }
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try {
+        return ::operator new(size);
+    } catch (...) {
+        return nullptr;
+    }
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
+    try {
+        return ::operator new(size);
+    } catch (...) {
+        return nullptr;
+    }
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -87,6 +136,59 @@ void put_text(std::vector<std::byte>& out, std::string_view text) {
 
 [[nodiscard]] std::uint8_t u8_at(const std::vector<std::byte>& data, std::size_t at) noexcept {
     return static_cast<std::uint8_t>(data[at]);
+}
+
+// Arms a one-shot OOM at the Nth >16-byte allocation and disarms it on scope exit.
+// The counter is reset on arming so the target ordinal is stable regardless of
+// earlier allocations in the process.
+struct oom_arm {
+    explicit oom_arm(int nth) noexcept {
+        g_tds_oom_counter = 0;
+        g_tds_oom_injections.store(0, std::memory_order_relaxed);
+        g_tds_oom_arm_at = nth;
+    }
+    ~oom_arm() { g_tds_oom_arm_at = 0; }
+    oom_arm(const oom_arm&) = delete;
+    oom_arm& operator=(const oom_arm&) = delete;
+    [[nodiscard]] bool fired() const noexcept {
+        return g_tds_oom_injections.load(std::memory_order_relaxed) >= 1;
+    }
+};
+
+void put_le16_vec(std::vector<std::byte>& out, std::uint16_t value) {
+    out.push_back(static_cast<std::byte>(value & 0xffu));
+    out.push_back(static_cast<std::byte>((value >> 8) & 0xffu));
+}
+
+void put_le32_vec(std::vector<std::byte>& out, std::uint32_t value) {
+    for (int i = 0; i < 4; ++i) {
+        out.push_back(static_cast<std::byte>((value >> (8 * i)) & 0xffu));
+    }
+}
+
+void put_be32_vec(std::vector<std::byte>& out, std::uint32_t value) {
+    for (int i = 0; i < 4; ++i) {
+        out.push_back(static_cast<std::byte>((value >> (24 - 8 * i)) & 0xffu));
+    }
+}
+
+// One COLMETADATA column. NVARCHAR (0xE7) carries a 2-byte max length plus a
+// five-byte collation; fixed-width types carry no type-specific bytes.
+void put_oom_colmeta(std::vector<std::byte>& out, std::uint8_t type,
+                     std::string_view name, std::uint16_t max_length = 0) {
+    out.push_back(static_cast<std::byte>(token_type::colmetadata));
+    put_le16_vec(out, 1);
+    put_be32_vec(out, 0); // user type
+    put_le16_vec(out, 1); // flags
+    out.push_back(static_cast<std::byte>(type));
+    if (type == 0xE7 || type == 0xEF || type == 0xA7 || type == 0xAF) {
+        put_le16_vec(out, max_length);
+        for (int i = 0; i < 5; ++i) {
+            out.push_back(std::byte{0}); // collation
+        }
+    }
+    out.push_back(static_cast<std::byte>(name.size()));
+    put_text(out, name);
 }
 
 } // namespace
@@ -550,5 +652,244 @@ CRPC_TEST(tds_decodes_a_real_login_rejection) {
     CRPC_CHECK_EQ(static_cast<int>(token_reader::result::end),
                   static_cast<int>(reader.next(third)));
 }
+
+// --- noexcept OOM-injection regression ---------------------------------------
+//
+// The noexcept decode family used to let a wire-driven allocation failure cross
+// its noexcept boundary and call std::terminate. Each case arms a one-shot OOM
+// at the allocation inside a specific noexcept function, and asserts the reader
+// reported resource_exhausted (code 13) instead of terminating. A control decode
+// with no injection first proves the token decodes normally.
+//
+// The arm ordinal is calibrated per token class (Debug CRT, MSVC x64 /MDd).
+// oom_arm resets the counter at construction, which is after the control decode
+// and (for ROW/NBCROW) after COLMETADATA was consumed. Ordinals therefore count
+// only the armed decode:
+//   COLMETADATA:    alloc#1 = out.reserve(count) in read_colmetadata
+//   ROW-NVARCHAR:   alloc#1 = from_utf16le reserve in read_one
+//   ROW-INT64:      alloc#1 = std::to_string allocation in read_one
+//   NBCROW:         alloc#2 = values.push_back in read_row (alloc#1 = bitmap_)
+//   LOGINACK-ENVCHANGE (packet_size, long value): alloc#2 = next()'s own
+//     new_value copy-assign (:1837); alloc#1 = b_varchar()'s from_utf16le.
+//   b_varchar (LOGINACK program): alloc#1 = b_varchar's from_utf16le reserve.
+#if !defined(CRPC_SHARED)
+
+CRPC_TEST(tds_oom_colmetadata_returns_resource_exhausted) {
+    std::vector<std::byte> payload;
+    put_oom_colmeta(payload, 0xE7, "col", 20);
+
+    // Control: normal allocation decodes the column.
+    {
+        token_reader reader(view(payload));
+        token decoded;
+        CRPC_CHECK_EQ(static_cast<int>(token_reader::result::token_ready),
+                      static_cast<int>(reader.next(decoded)));
+        CRPC_CHECK_EQ(std::string("col"), decoded.columns[0].name);
+    }
+
+    // read_colmetadata()'s out.reserve(count) is the first >16-byte allocation.
+    token_reader reader(view(payload));
+    token decoded;
+    {
+        oom_arm arm(1);
+        CRPC_CHECK_EQ(static_cast<int>(token_reader::result::error),
+                      static_cast<int>(reader.next(decoded)));
+        CRPC_CHECK(arm.fired());
+    }
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::resource_exhausted),
+                  static_cast<int>(reader.error()));
+}
+
+CRPC_TEST(tds_oom_row_nvarchar_returns_resource_exhausted) {
+    std::vector<std::byte> payload;
+    put_oom_colmeta(payload, 0xE7, "s", 20);
+    payload.push_back(static_cast<std::byte>(token_type::row));
+    put_le16_vec(payload, 20); // 10 ASCII chars = 20 UTF-16LE bytes
+    put_text(payload, "abcdefghij");
+
+    // Control: the NVARCHAR value decodes to its text form.
+    {
+        token_reader reader(view(payload));
+        token meta;
+        CRPC_CHECK_EQ(static_cast<int>(token_reader::result::token_ready),
+                      static_cast<int>(reader.next(meta)));
+        token row;
+        CRPC_CHECK_EQ(static_cast<int>(token_reader::result::token_ready),
+                      static_cast<int>(reader.next(row)));
+        CRPC_CHECK_EQ(std::string("abcdefghij"), row.values[0]);
+    }
+
+    // alloc#1 is read_one's from_utf16le reserve for the NVARCHAR value.
+    token_reader reader(view(payload));
+    token meta;
+    CRPC_CHECK_EQ(static_cast<int>(token_reader::result::token_ready),
+                  static_cast<int>(reader.next(meta)));
+    token row;
+    {
+        oom_arm arm(1);
+        CRPC_CHECK_EQ(static_cast<int>(token_reader::result::error),
+                      static_cast<int>(reader.next(row)));
+        CRPC_CHECK(arm.fired());
+    }
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::resource_exhausted),
+                  static_cast<int>(reader.error()));
+}
+
+CRPC_TEST(tds_oom_row_int64_returns_resource_exhausted) {
+    std::vector<std::byte> payload;
+    put_oom_colmeta(payload, 0x7F, "big");
+    payload.push_back(static_cast<std::byte>(token_type::row));
+    put_le32_vec(payload, 123);
+    put_le32_vec(payload, 0);
+
+    // Control: the INT8 value decodes via std::to_string.
+    {
+        token_reader reader(view(payload));
+        token meta;
+        CRPC_CHECK_EQ(static_cast<int>(token_reader::result::token_ready),
+                      static_cast<int>(reader.next(meta)));
+        token row;
+        CRPC_CHECK_EQ(static_cast<int>(token_reader::result::token_ready),
+                      static_cast<int>(reader.next(row)));
+        CRPC_CHECK_EQ(std::string("123"), row.values[0]);
+    }
+
+    // alloc#1 is read_one's std::to_string allocation for the INT8 value.
+    token_reader reader(view(payload));
+    token meta;
+    CRPC_CHECK_EQ(static_cast<int>(token_reader::result::token_ready),
+                  static_cast<int>(reader.next(meta)));
+    token row;
+    {
+        oom_arm arm(1);
+        CRPC_CHECK_EQ(static_cast<int>(token_reader::result::error),
+                      static_cast<int>(reader.next(row)));
+        CRPC_CHECK(arm.fired());
+    }
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::resource_exhausted),
+                  static_cast<int>(reader.error()));
+}
+
+CRPC_TEST(tds_oom_nbcrow_returns_resource_exhausted) {
+    std::vector<std::byte> payload;
+    payload.push_back(static_cast<std::byte>(token_type::colmetadata));
+    put_le16_vec(payload, 2);
+    for (int i = 0; i < 2; ++i) {
+        put_be32_vec(payload, 0);
+        put_le16_vec(payload, 1);
+        payload.push_back(static_cast<std::byte>(0x38)); // INT4
+        payload.push_back(std::byte{0});                 // empty name
+    }
+    payload.push_back(static_cast<std::byte>(token_type::nbc_row));
+    payload.push_back(std::byte{0}); // null bitmap: no NULLs
+    put_le32_vec(payload, 5);
+    put_le32_vec(payload, 6);
+
+    // Control: both INT4 values decode.
+    {
+        token_reader reader(view(payload));
+        token meta;
+        CRPC_CHECK_EQ(static_cast<int>(token_reader::result::token_ready),
+                      static_cast<int>(reader.next(meta)));
+        token row;
+        CRPC_CHECK_EQ(static_cast<int>(token_reader::result::token_ready),
+                      static_cast<int>(reader.next(row)));
+        CRPC_CHECK_EQ(std::string("5"), row.values[0]);
+        CRPC_CHECK_EQ(std::string("6"), row.values[1]);
+    }
+
+    // alloc#2 is read_row's values.push_back for the first column (alloc#1 = bitmap_).
+    token_reader reader(view(payload));
+    token meta;
+    CRPC_CHECK_EQ(static_cast<int>(token_reader::result::token_ready),
+                  static_cast<int>(reader.next(meta)));
+    token row;
+    {
+        oom_arm arm(2);
+        CRPC_CHECK_EQ(static_cast<int>(token_reader::result::error),
+                      static_cast<int>(reader.next(row)));
+        CRPC_CHECK(arm.fired());
+    }
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::resource_exhausted),
+                  static_cast<int>(reader.error()));
+}
+
+CRPC_TEST(tds_oom_loginack_envchange_returns_resource_exhausted) {
+    // ENVCHANGE(packet_size) with a long value: b_varchar()'s from_utf16le
+    // reserve is alloc#1, and next()'s own `new_value = text` copy-assign is
+    // alloc#2. Failing alloc#2 exercises the next() catch itself, which only
+    // works after the six helper catches are in place.
+    std::vector<std::byte> payload;
+    payload.push_back(static_cast<std::byte>(token_type::envchange));
+    std::vector<std::byte> env;
+    env.push_back(std::byte{4}); // packet_size
+    const std::string long_value = "123456789012345678901234567890";
+    env.push_back(static_cast<std::byte>(long_value.size()));
+    put_text(env, long_value);
+    env.push_back(std::byte{0}); // old value empty
+    put_le16_vec(payload, static_cast<std::uint16_t>(env.size()));
+    payload.insert(payload.end(), env.begin(), env.end());
+
+    // Control: the envchange decodes with the long new value.
+    {
+        token_reader reader(view(payload));
+        token decoded;
+        CRPC_CHECK_EQ(static_cast<int>(token_reader::result::token_ready),
+                      static_cast<int>(reader.next(decoded)));
+        CRPC_CHECK_EQ(std::string(long_value), decoded.env.new_value);
+    }
+
+    token_reader reader(view(payload));
+    token decoded;
+    {
+        oom_arm arm(2); // next()'s `new_value = text` copy-assign at :1837
+        CRPC_CHECK_EQ(static_cast<int>(token_reader::result::error),
+                      static_cast<int>(reader.next(decoded)));
+        CRPC_CHECK(arm.fired());
+    }
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::resource_exhausted),
+                  static_cast<int>(reader.error()));
+}
+
+// b_varchar() is reached from many tokens; failing its from_utf16le reserve
+// (alloc#1 of a LOGINACK program name) must also survive. This case is the
+// mutation target: removing b_varchar's catch turns it RED.
+CRPC_TEST(tds_oom_b_varchar_returns_resource_exhausted) {
+    std::vector<std::byte> payload;
+    payload.push_back(static_cast<std::byte>(token_type::loginack));
+    std::vector<std::byte> ack;
+    ack.push_back(std::byte{1});      // interface
+    put_be32_vec(ack, 0x74000004u);   // version
+    const std::string program = "long-program-name-over-sso-threshold";
+    ack.push_back(static_cast<std::byte>(program.size()));
+    put_text(ack, program);
+    for (int i = 0; i < 4; ++i) {
+        ack.push_back(std::byte{0}); // version bytes
+    }
+    put_le16_vec(payload, static_cast<std::uint16_t>(ack.size()));
+    payload.insert(payload.end(), ack.begin(), ack.end());
+
+    // Control: program name decodes.
+    {
+        token_reader reader(view(payload));
+        token decoded;
+        CRPC_CHECK_EQ(static_cast<int>(token_reader::result::token_ready),
+                      static_cast<int>(reader.next(decoded)));
+        CRPC_CHECK_EQ(std::string(program), decoded.ack.program_name);
+    }
+
+    token_reader reader(view(payload));
+    token decoded;
+    {
+        oom_arm arm(1); // b_varchar's from_utf16le reserve
+        CRPC_CHECK_EQ(static_cast<int>(token_reader::result::error),
+                      static_cast<int>(reader.next(decoded)));
+        CRPC_CHECK(arm.fired());
+    }
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::resource_exhausted),
+                  static_cast<int>(reader.error()));
+}
+
+#endif // !CRPC_SHARED
 
 CRPC_TEST_MAIN()
