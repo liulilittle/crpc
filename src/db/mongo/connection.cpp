@@ -318,6 +318,12 @@ status connection::authenticate() {
     start.append("mechanism", bson_value::make_text(to_string(options_.mechanism)));
     start.append("payload", sasl_payload(client.client_first()));
     start.append("autoAuthorize", bson_value::make_int32(1));
+    // SCRAM servers that honour this option finish the conversation in one round trip
+    // instead of requiring a trailing empty saslContinue. It is a SASL-start option, not
+    // a mechanism-specific one, so it applies to both SCRAM mechanisms.
+    bson_document sasl_options;
+    sasl_options.append("skipEmptyExchange", bson_value::make_int32(1));
+    start.append("options", bson_value::make_document(std::move(sasl_options)));
     start.append("$db", bson_value::make_text(options_.auth_database));
 
     result<bson_document> first = round_trip(start);

@@ -256,7 +256,30 @@ namespace {
 
 // HMAC needs the key XORed with a repeated byte, padded to the 64-byte block. Built as a
 // small fixed buffer rather than a vector: every call would otherwise allocate twice.
-using sha256_pad = std::array<std::uint8_t, 64>;
+using hash_pad = std::array<std::uint8_t, 64>;
+using sha256_pad = hash_pad;
+using sha1_pad = hash_pad;
+
+// Hashes two pieces without concatenating them into a buffer. HMAC always needs
+// ipad||message and opad||inner, and copying the message for the sake of a single call is
+// what makes an HMAC in a hot path slow.
+[[nodiscard]] sha1_digest sha1_two(const std::uint8_t* first, std::size_t first_size,
+                                   const std::uint8_t* second,
+                                   std::size_t second_size) noexcept {
+    sha_state state;
+    sha1_init(state);
+    absorb(state, sha1_block_fn, first, first_size);
+    absorb(state, sha1_block_fn, second, second_size);
+    finish(state, sha1_block_fn);
+    sha1_digest digest{};
+    for (std::size_t i = 0; i < 5; ++i) {
+        digest[i * 4] = static_cast<std::uint8_t>((state.h[i] >> 24) & 0xffu);
+        digest[i * 4 + 1] = static_cast<std::uint8_t>((state.h[i] >> 16) & 0xffu);
+        digest[i * 4 + 2] = static_cast<std::uint8_t>((state.h[i] >> 8) & 0xffu);
+        digest[i * 4 + 3] = static_cast<std::uint8_t>(state.h[i] & 0xffu);
+    }
+    return digest;
+}
 
 [[nodiscard]] sha256_digest sha256_of(const std::uint8_t* data, std::size_t size) noexcept {
     sha_state state;
@@ -358,6 +381,65 @@ sha256_digest pbkdf2_sha256(span<const std::byte> password, span<const std::byte
                                span<const std::byte>(
                                    reinterpret_cast<const std::byte*>(previous.data()),
                                    previous.size()));
+        for (std::size_t i = 0; i < accumulated.size(); ++i) {
+            accumulated[i] = static_cast<std::uint8_t>(accumulated[i] ^ previous[i]);
+        }
+    }
+    return accumulated;
+}
+
+sha1_digest hmac_sha1(span<const std::byte> key, span<const std::byte> message) {
+    sha1_pad ipad{};
+    sha1_pad opad{};
+    if (key.size() > ipad.size()) {
+        const sha1_digest hashed = sha1(key);
+        for (std::size_t i = 0; i < hashed.size(); ++i) {
+            ipad[i] = hashed[i];
+            opad[i] = hashed[i];
+        }
+    } else {
+        for (std::size_t i = 0; i < key.size(); ++i) {
+            ipad[i] = static_cast<std::uint8_t>(key[i]);
+            opad[i] = static_cast<std::uint8_t>(key[i]);
+        }
+    }
+    for (std::size_t i = 0; i < ipad.size(); ++i) {
+        ipad[i] = static_cast<std::uint8_t>(ipad[i] ^ 0x36u);
+        opad[i] = static_cast<std::uint8_t>(opad[i] ^ 0x5cu);
+    }
+
+    const sha1_digest inner = sha1_two(ipad.data(), ipad.size(),
+                                       reinterpret_cast<const std::uint8_t*>(message.data()),
+                                       message.size());
+    return sha1_two(opad.data(), opad.size(), inner.data(), inner.size());
+}
+
+sha1_digest pbkdf2_sha1(span<const std::byte> password, span<const std::byte> salt,
+                        std::uint32_t iterations) {
+    if (iterations == 0) {
+        return sha1_digest{};
+    }
+    static const std::uint8_t block_index[4] = {0, 0, 0, 1};
+    std::vector<std::uint8_t> joined;
+    joined.reserve(salt.size() + 4);
+    for (std::size_t i = 0; i < salt.size(); ++i) {
+        joined.push_back(static_cast<std::uint8_t>(salt[i]));
+    }
+    for (const std::uint8_t byte : block_index) {
+        joined.push_back(byte);
+    }
+    const sha1_digest first =
+        hmac_sha1(password,
+                  span<const std::byte>(reinterpret_cast<const std::byte*>(joined.data()),
+                                        joined.size()));
+
+    sha1_digest accumulated = first;
+    sha1_digest previous = first;
+    for (std::uint32_t round = 1; round < iterations; ++round) {
+        previous = hmac_sha1(password,
+                             span<const std::byte>(
+                                 reinterpret_cast<const std::byte*>(previous.data()),
+                                 previous.size()));
         for (std::size_t i = 0; i < accumulated.size(); ++i) {
             accumulated[i] = static_cast<std::uint8_t>(accumulated[i] ^ previous[i]);
         }

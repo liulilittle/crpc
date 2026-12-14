@@ -18,11 +18,16 @@
 
 namespace {
 
+using crpc::crypto::sha1_digest;
 using crpc::crypto::sha256_digest;
 
 [[nodiscard]] crpc::span<const std::byte> bytes_of(std::string_view text) noexcept {
     return crpc::span<const std::byte>(reinterpret_cast<const std::byte*>(text.data()),
                                        text.size());
+}
+
+[[nodiscard]] std::string hex_of(const sha1_digest& digest) {
+    return crpc::crypto::to_hex(digest);
 }
 
 [[nodiscard]] std::string hex_of(const sha256_digest& digest) {
@@ -98,6 +103,30 @@ CRPC_TEST(crypto_pbkdf2_refuses_zero_iterations) {
     const sha256_digest digest =
         crpc::crypto::pbkdf2_sha256(bytes_of("password"), bytes_of("salt"), 0);
     CRPC_CHECK_EQ(std::string(64, '0'), hex_of(digest));
+}
+
+CRPC_TEST(crypto_hmac_sha1_rfc2202) {
+    const sha1_digest one =
+        crpc::crypto::hmac_sha1(bytes_of(repeated(0x0b, 20)), bytes_of("Hi There"));
+    CRPC_CHECK_EQ(std::string("b617318655057264e28bc0b6fb378c8ef146be00"), hex_of(one));
+    const sha1_digest two =
+        crpc::crypto::hmac_sha1(bytes_of("Jefe"), bytes_of("what do ya want for nothing?"));
+    CRPC_CHECK_EQ(std::string("effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"), hex_of(two));
+}
+
+CRPC_TEST(crypto_pbkdf2_sha1_rfc6070) {
+    // RFC 6070, password "password", salt "salt".
+    const sha1_digest one =
+        crpc::crypto::pbkdf2_sha1(bytes_of("password"), bytes_of("salt"), 1);
+    CRPC_CHECK_EQ(std::string("0c60c80f961f0e71f3a9b524af6012062fe037a6"), hex_of(one));
+    const sha1_digest two =
+        crpc::crypto::pbkdf2_sha1(bytes_of("password"), bytes_of("salt"), 2);
+    CRPC_CHECK_EQ(std::string("ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"), hex_of(two));
+    const sha1_digest many =
+        crpc::crypto::pbkdf2_sha1(bytes_of("password"), bytes_of("salt"), 4096);
+    CRPC_CHECK_EQ(std::string("4b007901b765489abead49d926f721d065a429c1"), hex_of(many));
+    CRPC_CHECK_EQ(std::string(40, '0'),
+                  hex_of(crpc::crypto::pbkdf2_sha1(bytes_of("password"), bytes_of("salt"), 0)));
 }
 
 CRPC_TEST(crypto_base64_matches_rfc4648) {

@@ -41,6 +41,10 @@ using sha256_digest = std::array<std::uint8_t, 32>;
 [[nodiscard]] CRPC_API sha256_digest hmac_sha256(span<const std::byte> key,
                                                  span<const std::byte> message);
 
+// HMAC-SHA1 (RFC 2104). SCRAM-SHA-1 is defined in terms of it.
+[[nodiscard]] CRPC_API sha1_digest hmac_sha1(span<const std::byte> key,
+                                             span<const std::byte> message);
+
 // PBKDF2-HMAC-SHA256 with one output block, which is what SCRAM's Hi() needs: the output
 // is exactly one SHA-256 digest, so a general multi-block implementation would be dead
 // code. iterations of 0 is refused by returning a zero digest rather than silently
@@ -48,6 +52,13 @@ using sha256_digest = std::array<std::uint8_t, 32>;
 [[nodiscard]] CRPC_API sha256_digest pbkdf2_sha256(span<const std::byte> password,
                                                    span<const std::byte> salt,
                                                    std::uint32_t iterations);
+
+// PBKDF2-HMAC-SHA1 with one output block, for SCRAM-SHA-1's Hi(). One SHA-1 digest is
+// the whole value, so a multi-block implementation would be dead code. iterations of 0
+// is refused by returning a zero digest.
+[[nodiscard]] CRPC_API sha1_digest pbkdf2_sha1(span<const std::byte> password,
+                                                span<const std::byte> salt,
+                                                std::uint32_t iterations);
 
 // Hex encoding, lowercase. For tests and diagnostics.
 [[nodiscard]] CRPC_API std::string to_hex(sha1_digest digest);

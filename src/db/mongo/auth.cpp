@@ -8,6 +8,7 @@
 
 #include <crpc/crypto/base64.hpp>
 #include <crpc/crypto/hash.hpp>
+#include <crpc/crypto/md5.hpp>
 
 namespace crpc {
 namespace db {
@@ -180,45 +181,88 @@ result<std::string> scram_client::on_server_first(std::string_view payload) {
     }
     iterations_ = iterations;
 
-    // SaltedPassword = Hi(password, salt, iterations)
-    const crypto::sha256_digest salted =
-        crypto::pbkdf2_sha256(bytes_of(password_), bytes_of(salt.value()), iterations);
-
-    crypto::sha256_digest client_key = crypto::hmac_sha256(
-        span<const std::byte>(reinterpret_cast<const std::byte*>(salted.data()), salted.size()),
-        bytes_of("Client Key"));
-    const crypto::sha256_digest stored_key = crypto::sha256(
-        span<const std::byte>(reinterpret_cast<const std::byte*>(client_key.data()),
-                              client_key.size()));
-
     client_final_without_proof_ = "c=biws,r=" + *combined_nonce;
     auth_message_ = client_first_bare_ + "," + server_first_ + "," + client_final_without_proof_;
 
-    const crypto::sha256_digest client_signature = crypto::hmac_sha256(
-        span<const std::byte>(reinterpret_cast<const std::byte*>(stored_key.data()),
-                              stored_key.size()),
-        bytes_of(auth_message_));
-    std::array<std::byte, 32> proof{};
-    for (std::size_t i = 0; i < proof.size(); ++i) {
-        proof[i] = static_cast<std::byte>(client_key[i] ^ client_signature[i]);
+    const bool sha1 = mechanism_ == auth_mechanism::scram_sha_1;
+
+    // SaltedPassword = Hi(passphrase, salt, iterations). MongoDB's SCRAM-SHA-1 digests
+    // the credentials with MD5 first; neither the user name nor the password is prepared
+    // with SASLprep. SCRAM-SHA-256 uses the password directly.
+    std::string passphrase = password_;
+    if (sha1) {
+        passphrase = crypto::to_hex(crypto::md5(bytes_of(user_ + ":mongo:" + password_)));
     }
 
-    // The expected server signature is computed now, while the salted password is at
-    // hand, and compared in `on_server_final`.
-    const crypto::sha256_digest server_key = crypto::hmac_sha256(
-        span<const std::byte>(reinterpret_cast<const std::byte*>(salted.data()), salted.size()),
-        bytes_of("Server Key"));
-    const crypto::sha256_digest server_signature = crypto::hmac_sha256(
-        span<const std::byte>(reinterpret_cast<const std::byte*>(server_key.data()),
-                              server_key.size()),
-        bytes_of(auth_message_));
-    expected_server_signature_ = crypto::base64_encode(
-        span<const std::byte>(reinterpret_cast<const std::byte*>(server_signature.data()),
-                              server_signature.size()));
+    std::array<std::byte, 32> proof{};
+    std::size_t proof_size = 0;
+    std::string server_signature_b64;
 
+    if (sha1) {
+        const crypto::sha1_digest salted =
+            crypto::pbkdf2_sha1(bytes_of(passphrase), bytes_of(salt.value()), iterations);
+        const crypto::sha1_digest client_key = crypto::hmac_sha1(
+            span<const std::byte>(reinterpret_cast<const std::byte*>(salted.data()),
+                                  salted.size()),
+            bytes_of("Client Key"));
+        const crypto::sha1_digest stored_key = crypto::sha1(
+            span<const std::byte>(reinterpret_cast<const std::byte*>(client_key.data()),
+                                  client_key.size()));
+        const crypto::sha1_digest client_signature = crypto::hmac_sha1(
+            span<const std::byte>(reinterpret_cast<const std::byte*>(stored_key.data()),
+                                  stored_key.size()),
+            bytes_of(auth_message_));
+        proof_size = client_key.size();
+        for (std::size_t i = 0; i < proof_size; ++i) {
+            proof[i] = static_cast<std::byte>(client_key[i] ^ client_signature[i]);
+        }
+        const crypto::sha1_digest server_key = crypto::hmac_sha1(
+            span<const std::byte>(reinterpret_cast<const std::byte*>(salted.data()),
+                                  salted.size()),
+            bytes_of("Server Key"));
+        const crypto::sha1_digest server_signature = crypto::hmac_sha1(
+            span<const std::byte>(reinterpret_cast<const std::byte*>(server_key.data()),
+                                  server_key.size()),
+            bytes_of(auth_message_));
+        server_signature_b64 = crypto::base64_encode(
+            span<const std::byte>(reinterpret_cast<const std::byte*>(server_signature.data()),
+                                  server_signature.size()));
+    } else {
+        const crypto::sha256_digest salted =
+            crypto::pbkdf2_sha256(bytes_of(passphrase), bytes_of(salt.value()), iterations);
+
+        crypto::sha256_digest client_key = crypto::hmac_sha256(
+            span<const std::byte>(reinterpret_cast<const std::byte*>(salted.data()), salted.size()),
+            bytes_of("Client Key"));
+        const crypto::sha256_digest stored_key = crypto::sha256(
+            span<const std::byte>(reinterpret_cast<const std::byte*>(client_key.data()),
+                                  client_key.size()));
+
+        const crypto::sha256_digest client_signature = crypto::hmac_sha256(
+            span<const std::byte>(reinterpret_cast<const std::byte*>(stored_key.data()),
+                                  stored_key.size()),
+            bytes_of(auth_message_));
+        proof_size = client_key.size();
+        for (std::size_t i = 0; i < proof_size; ++i) {
+            proof[i] = static_cast<std::byte>(client_key[i] ^ client_signature[i]);
+        }
+
+        const crypto::sha256_digest server_key = crypto::hmac_sha256(
+            span<const std::byte>(reinterpret_cast<const std::byte*>(salted.data()), salted.size()),
+            bytes_of("Server Key"));
+        const crypto::sha256_digest server_signature = crypto::hmac_sha256(
+            span<const std::byte>(reinterpret_cast<const std::byte*>(server_key.data()),
+                                  server_key.size()),
+            bytes_of(auth_message_));
+        server_signature_b64 = crypto::base64_encode(
+            span<const std::byte>(reinterpret_cast<const std::byte*>(server_signature.data()),
+                                  server_signature.size()));
+    }
+
+    expected_server_signature_ = std::move(server_signature_b64);
     first_done_ = true;
     return client_final_without_proof_ + ",p=" +
-           crypto::base64_encode(span<const std::byte>(proof.data(), proof.size()));
+           crypto::base64_encode(span<const std::byte>(proof.data(), proof_size));
 }
 
 status scram_client::on_server_final(std::string_view payload) {
