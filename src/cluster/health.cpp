@@ -206,7 +206,16 @@ health_state health_monitor::poll() {
 
 health_state health_monitor::poll(monotonic_clock::time_point now) {
     health_state aggregate = health_state::passing;
+    // A probe callback may register a new check through add_ttl/add_tcp/
+    // add_callback, whose push_back can reallocate checks_ mid-traversal.
+    // Snapshot the pointed-to objects first: reallocation moves the unique_ptr
+    // array but leaves those heap objects at stable addresses.
+    std::vector<health_check*> snapshot;
+    snapshot.reserve(checks_.size());
     for (const auto& check : checks_) {
+        snapshot.push_back(check.get());
+    }
+    for (health_check* check : snapshot) {
         aggregate = worst_of(aggregate, check->poll(now));
     }
     aggregate_ = aggregate;

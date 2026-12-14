@@ -833,6 +833,107 @@ CRPC_TEST(health_tcp_probe_interval) {
     CRPC_CHECK_EQ(cl::health_state::passing, monitor.poll());
 }
 
+// poll() walks checks_ while probe callbacks run. A probe that registers a new
+// check reallocates the backing vector of checks_ mid-iteration; the regression
+// cases below pin that poll() stays valid across all three add_* entry points.
+
+struct reenter_context {
+    cl::health_monitor* monitor = nullptr;
+    int mode = 0;
+    int calls = 0;
+    bool reentered = false;
+};
+
+bool always_pass_probe(void*) noexcept { return true; }
+bool always_pass_tcp(void*, const cl::endpoint&) noexcept { return true; }
+
+bool reenter_probe(void* context) noexcept {
+    auto* ctx = static_cast<reenter_context*>(context);
+    ++ctx->calls;
+    if (!ctx->reentered && ctx->monitor != nullptr) {
+        ctx->reentered = true;
+        if (ctx->mode == 1) {
+            (void)ctx->monitor->add_callback("late-cb", &always_pass_probe, nullptr,
+                                             0ms);
+        } else if (ctx->mode == 2) {
+            (void)ctx->monitor->add_ttl("late-ttl", 1000ms);
+        } else if (ctx->mode == 3) {
+            (void)ctx->monitor->add_tcp("late-tcp", cl::endpoint{"127.0.0.1", 80},
+                                        0ms, &always_pass_tcp, nullptr);
+        }
+    }
+    return true;
+}
+
+struct reenter_result {
+    bool added_ok = false;
+    std::size_t size_before = 0;
+    std::size_t size_after = 0;
+    int calls = 0;
+    bool reentered = false;
+    cl::health_state aggregate = cl::health_state::passing;
+};
+
+reenter_result run_reentrant_poll(int mode) {
+    reenter_result out;
+    manual_clock clock;
+    cl::health_config cfg;
+    cfg.max_checks = 0;  // unbounded: no reserve, so push_back reallocates
+    cl::health_monitor monitor(make_clock(clock), cfg);
+    reenter_context ctx;
+    ctx.monitor = &monitor;
+    ctx.mode = mode;
+    out.added_ok =
+        monitor.add_callback("reentrant", &reenter_probe, &ctx, 0ms) != nullptr &&
+        monitor.add_callback("victim", &always_pass_probe, nullptr, 0ms) != nullptr;
+    out.size_before = monitor.size();
+    out.aggregate = monitor.poll();
+    out.size_after = monitor.size();
+    out.calls = ctx.calls;
+    out.reentered = ctx.reentered;
+    return out;
+}
+
+CRPC_TEST(health_poll_reentrant_add_callback_is_safe) {
+    const auto r = run_reentrant_poll(1);
+    CRPC_CHECK(r.added_ok);
+    CRPC_CHECK_EQ(std::size_t{2}, r.size_before);
+    CRPC_CHECK(r.reentered);
+    CRPC_CHECK_EQ(1, r.calls);
+    CRPC_CHECK_EQ(std::size_t{3}, r.size_after);
+    CRPC_CHECK_EQ(cl::health_state::passing, r.aggregate);
+}
+
+CRPC_TEST(health_poll_reentrant_add_ttl_is_safe) {
+    const auto r = run_reentrant_poll(2);
+    CRPC_CHECK(r.added_ok);
+    CRPC_CHECK_EQ(std::size_t{2}, r.size_before);
+    CRPC_CHECK(r.reentered);
+    CRPC_CHECK_EQ(1, r.calls);
+    CRPC_CHECK_EQ(std::size_t{3}, r.size_after);
+    CRPC_CHECK_EQ(cl::health_state::passing, r.aggregate);
+}
+
+CRPC_TEST(health_poll_reentrant_add_tcp_is_safe) {
+    const auto r = run_reentrant_poll(3);
+    CRPC_CHECK(r.added_ok);
+    CRPC_CHECK_EQ(std::size_t{2}, r.size_before);
+    CRPC_CHECK(r.reentered);
+    CRPC_CHECK_EQ(1, r.calls);
+    CRPC_CHECK_EQ(std::size_t{3}, r.size_after);
+    CRPC_CHECK_EQ(cl::health_state::passing, r.aggregate);
+}
+
+CRPC_TEST(health_poll_shallow_probes_stay_stable) {
+    manual_clock clock;
+    cl::health_monitor monitor(make_clock(clock));
+    CRPC_CHECK(monitor.add_callback("a", &always_pass_probe, nullptr, 0ms) != nullptr);
+    CRPC_CHECK(monitor.add_callback("b", &always_pass_probe, nullptr, 0ms) != nullptr);
+    CRPC_CHECK_EQ(std::size_t{2}, monitor.size());
+    CRPC_CHECK_EQ(cl::health_state::passing, monitor.poll());
+    CRPC_CHECK_EQ(std::size_t{2}, monitor.size());
+}
+
 // --- Watch ------------------------------------------------------------------
 
 CRPC_TEST(watch_initial_snapshot_and_ordered_deltas) {
