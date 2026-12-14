@@ -708,7 +708,7 @@ result<response> client::send(method verb, std::string_view target, span<const s
                 }
                 break;
             }
-            if (out.body.size() + size > impl_->options.max_body_bytes) {
+            if (size > impl_->options.max_body_bytes - out.body.size()) {
                 return fail_after_request(rpc_error{rpc_code::resource_exhausted,
                                                     "the response body exceeds its limit"});
             }

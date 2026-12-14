@@ -1610,6 +1610,18 @@ CRPC_TEST(hbase_rest_redials_after_the_gateway_retires_the_connection) {
         new http::client(std::move(options), fake_channel::serving(std::move(script))));
 }
 
+// Same channel, but with a caller-chosen body ceiling so the "sum equals the
+// limit" boundary can be exercised without scripting megabytes of bytes.
+[[nodiscard]] std::unique_ptr<http::client> client_of_with_body_limit(
+    std::string script, std::size_t max_body_bytes) {
+    http::client_options options;
+    options.host = "fake";
+    options.keep_alive = true;
+    options.max_body_bytes = max_body_bytes;
+    return std::unique_ptr<http::client>(
+        new http::client(std::move(options), fake_channel::serving(std::move(script))));
+}
+
 // --- Batch 8: chunk-size overflow and Transfer-Encoding framing --------------
 
 // C1: a chunk size whose hexadecimal accumulation wraps around 2^64 back to zero
@@ -1633,6 +1645,121 @@ CRPC_TEST(chunk_size_overflow_is_rejected_not_smuggled) {
     CRPC_CHECK_FALSE(reply.ok());
     if (!reply) {
         CRPC_CHECK_EQ(rpc_code::protocol_error, reply.error().code);
+    }
+}
+
+// A body ceiling must be applied as a subtraction (`size > max - body.size()`),
+// never as `body.size() + size > max`. After a first small chunk has been
+// accepted, a chunk header of SIZE_MAX (sixteen 'f' digits, which the parsing
+// guard at client.cpp:688 admits) makes that addition wrap to a tiny value and
+// slip past the guard; the subsequent exact(SIZE_MAX) then throws
+// std::length_error out of send(). The regression asserts the contract: send()
+// returns resource_exhausted instead of throwing.
+CRPC_TEST(chunked_body_limit_overflow_returns_resource_exhausted) {
+    const std::string script =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "1\r\n"
+        "A\r\n"
+        "ffffffffffffffff\r\n";
+    std::unique_ptr<http::client> link = client_of(script);
+    const result<http::response> reply = link->send(http::method::get, "/x", {});
+    CRPC_CHECK_FALSE(reply.ok());
+    if (!reply) {
+        CRPC_CHECK_EQ(rpc_code::resource_exhausted, reply.error().code);
+    }
+}
+
+// Same wrap shape with body.size()=3, so the wrapped sum (3 + (SIZE_MAX-1))
+// lands on 1 rather than 2 -- an independent representative value.
+CRPC_TEST(chunked_body_limit_overflow_at_three_bytes_is_rejected) {
+    const std::string script =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "3\r\n"
+        "ABC\r\n"
+        "fffffffffffffffe\r\n";
+    std::unique_ptr<http::client> link = client_of(script);
+    const result<http::response> reply = link->send(http::method::get, "/x", {});
+    CRPC_CHECK_FALSE(reply.ok());
+    if (!reply) {
+        CRPC_CHECK_EQ(rpc_code::resource_exhausted, reply.error().code);
+    }
+}
+
+// Controls: the fix must not change correct behaviour.
+// (a) an ordinary chunked response still succeeds;
+// (b) a non-wrapping over-limit body is still rejected;
+// (c) an empty body followed by SIZE_MAX is still rejected (no wrap possible).
+CRPC_TEST(chunked_body_limit_unchanged_for_normal_and_nonwrapping_limits) {
+    {
+        const std::string script =
+            "HTTP/1.1 200 OK\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "\r\n"
+            "2\r\n"
+            "AB\r\n"
+            "0\r\n"
+            "\r\n";
+        std::unique_ptr<http::client> link = client_of(script);
+        const result<http::response> reply = link->send(http::method::get, "/x", {});
+        CRPC_CHECK(reply.ok());
+        if (reply) {
+            CRPC_CHECK_EQ(std::string("AB"), reply.value().body);
+        }
+    }
+    {
+        // 0x40000000 = 1 GiB > the 64 MiB default ceiling; no wrap, must reject.
+        const std::string script =
+            "HTTP/1.1 200 OK\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "\r\n"
+            "40000000\r\n";
+        std::unique_ptr<http::client> link = client_of(script);
+        const result<http::response> reply = link->send(http::method::get, "/x", {});
+        CRPC_CHECK_FALSE(reply.ok());
+        if (!reply) {
+            CRPC_CHECK_EQ(rpc_code::resource_exhausted, reply.error().code);
+        }
+    }
+    {
+        // Empty body: body.size()=0, so 0 + SIZE_MAX > max is true without wrap.
+        const std::string script =
+            "HTTP/1.1 200 OK\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "\r\n"
+            "ffffffffffffffff\r\n";
+        std::unique_ptr<http::client> link = client_of(script);
+        const result<http::response> reply = link->send(http::method::get, "/x", {});
+        CRPC_CHECK_FALSE(reply.ok());
+        if (!reply) {
+            CRPC_CHECK_EQ(rpc_code::resource_exhausted, reply.error().code);
+        }
+    }
+}
+
+// Boundary: a cumulative body size exactly equal to the ceiling must be
+// accepted (the guard is strict `>`). With max=4, chunks of 1+3 bytes total 4.
+// This case is the off-by-one sentinel: `size >= max - body.size()` would
+// wrongly reject the second chunk.
+CRPC_TEST(chunked_body_limit_at_exact_ceiling_is_accepted) {
+    const std::string script =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "1\r\n"
+        "A\r\n"
+        "3\r\n"
+        "BCD\r\n"
+        "0\r\n"
+        "\r\n";
+    std::unique_ptr<http::client> link = client_of_with_body_limit(script, 4);
+    const result<http::response> reply = link->send(http::method::get, "/x", {});
+    CRPC_CHECK(reply.ok());
+    if (reply) {
+        CRPC_CHECK_EQ(std::string("ABCD"), reply.value().body);
     }
 }
 
