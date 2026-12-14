@@ -61,6 +61,13 @@ inline constexpr std::uint32_t default_frame_max = 131072;
 // gigabyte payload.
 inline constexpr std::uint32_t max_frame_payload = 16u * 1024u * 1024u;
 
+// Default ceiling on field-table / field-array nesting. A field table is a
+// recursive value type (types.hpp); the wire format sets no depth limit, so a
+// hostile peer could otherwise nest until the C++ stack overflows. The public
+// read_table/read_value/read_properties overloads take a caller-supplied limit
+// capped at this value; the original signatures delegate with this default.
+inline constexpr std::size_t amqp_default_max_depth = 128;
+
 enum class frame_type : std::uint8_t {
     method = 1,
     header = 2,
@@ -228,13 +235,26 @@ public:
     bool read_value(field_value& out) noexcept;
     bool read_properties(message_properties& out) noexcept;
 
+    // Depth-limited variants. `max_depth` caps how deeply field tables and
+    // arrays may nest; values above amqp_default_max_depth are clamped to it so
+    // a caller cannot defeat the recursion guard. The three-argument overloads
+    // above keep their signatures and delegate with amqp_default_max_depth.
+    bool read_table(field_table& out, std::size_t max_depth) noexcept;
+    bool read_value(field_value& out, std::size_t max_depth) noexcept;
+    bool read_properties(message_properties& out, std::size_t max_depth) noexcept;
+
     [[nodiscard]] std::size_t remaining() const noexcept {
         return data_.size() - offset_;
     }
     bool skip(std::size_t count) noexcept;
 
 private:
-    bool read_array(std::vector<field_value>& out) noexcept;
+    bool read_array(std::vector<field_value>& out, std::size_t depth,
+                    std::size_t max_depth) noexcept;
+    bool read_table(field_table& out, std::size_t depth, std::size_t max_depth) noexcept;
+    bool read_value(field_value& out, std::size_t depth, std::size_t max_depth) noexcept;
+    bool read_properties(message_properties& out, std::size_t depth,
+                         std::size_t max_depth) noexcept;
     bool need(std::size_t count) noexcept;
     void fail(rpc_code code) noexcept;
 

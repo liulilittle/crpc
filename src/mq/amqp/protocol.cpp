@@ -586,7 +586,8 @@ bool reader::skip(std::size_t count) noexcept {
     return true;
 }
 
-bool reader::read_array(std::vector<field_value>& out) noexcept {
+bool reader::read_array(std::vector<field_value>& out, std::size_t depth,
+                        std::size_t max_depth) noexcept {
     const std::uint32_t length = u32();
     if (!ok()) {
         return false;
@@ -604,7 +605,7 @@ bool reader::read_array(std::vector<field_value>& out) noexcept {
     reader inner(content);
     while (inner.remaining() > 0) {
         field_value item;
-        if (!inner.read_value(item)) {
+        if (!inner.read_value(item, depth, max_depth)) {
             fail(inner.error());
             return false;
         }
@@ -613,7 +614,8 @@ bool reader::read_array(std::vector<field_value>& out) noexcept {
     return true;
 }
 
-bool reader::read_value(field_value& out) noexcept {
+bool reader::read_value(field_value& out, std::size_t depth,
+                        std::size_t max_depth) noexcept {
     const std::uint8_t type_octet = u8();
     if (!ok()) {
         return false;
@@ -670,7 +672,14 @@ bool reader::read_value(field_value& out) noexcept {
         out.text = std::string(long_string());
         break;
     case field_type::array:
-        if (!read_array(out.array)) {
+        // Both recursive branches (array and table) come through read_value.
+        // Refuse at the dispatch point before recursing: depth counts the number
+        // of nested table/array values already opened on this decode path.
+        if (depth >= max_depth) {
+            fail(rpc_code::protocol_error);
+            return false;
+        }
+        if (!read_array(out.array, depth + 1, max_depth)) {
             return false;
         }
         break;
@@ -678,8 +687,12 @@ bool reader::read_value(field_value& out) noexcept {
         out.timestamp = u64();
         break;
     case field_type::table:
+        if (depth >= max_depth) {
+            fail(rpc_code::protocol_error);
+            return false;
+        }
         out.table = std::unique_ptr<field_table>(new field_table());
-        if (!read_table(*out.table)) {
+        if (!read_table(*out.table, depth + 1, max_depth)) {
             return false;
         }
         break;
@@ -709,7 +722,8 @@ bool reader::read_value(field_value& out) noexcept {
     return ok();
 }
 
-bool reader::read_table(field_table& out) noexcept {
+bool reader::read_table(field_table& out, std::size_t depth,
+                        std::size_t max_depth) noexcept {
     out.clear();
     const std::uint32_t length = u32();
     if (!ok()) {
@@ -729,7 +743,7 @@ bool reader::read_table(field_table& out) noexcept {
             return false;
         }
         field_value value;
-        if (!inner.read_value(value)) {
+        if (!inner.read_value(value, depth, max_depth)) {
             fail(inner.error());
             return false;
         }
@@ -738,7 +752,8 @@ bool reader::read_table(field_table& out) noexcept {
     return true;
 }
 
-bool reader::read_properties(message_properties& out) noexcept {
+bool reader::read_properties(message_properties& out, std::size_t depth,
+                             std::size_t max_depth) noexcept {
     const std::uint16_t flags = u16();
     if (!ok()) {
         return false;
@@ -754,7 +769,7 @@ bool reader::read_properties(message_properties& out) noexcept {
         out.content_encoding = std::string(short_string());
     }
     if ((flags & property_headers) != 0) {
-        if (!read_table(out.headers)) {
+        if (!read_table(out.headers, depth, max_depth)) {
             return false;
         }
     }
@@ -792,6 +807,36 @@ bool reader::read_properties(message_properties& out) noexcept {
         out.cluster_id = std::string(short_string());
     }
     return ok();
+}
+
+bool reader::read_table(field_table& out) noexcept {
+    return read_table(out, 0, amqp_default_max_depth);
+}
+
+bool reader::read_table(field_table& out, std::size_t max_depth) noexcept {
+    const std::size_t limit = max_depth < amqp_default_max_depth ? max_depth
+                                                                 : amqp_default_max_depth;
+    return read_table(out, 0, limit);
+}
+
+bool reader::read_value(field_value& out) noexcept {
+    return read_value(out, 0, amqp_default_max_depth);
+}
+
+bool reader::read_value(field_value& out, std::size_t max_depth) noexcept {
+    const std::size_t limit = max_depth < amqp_default_max_depth ? max_depth
+                                                                 : amqp_default_max_depth;
+    return read_value(out, 0, limit);
+}
+
+bool reader::read_properties(message_properties& out) noexcept {
+    return read_properties(out, 0, amqp_default_max_depth);
+}
+
+bool reader::read_properties(message_properties& out, std::size_t max_depth) noexcept {
+    const std::size_t limit = max_depth < amqp_default_max_depth ? max_depth
+                                                                 : amqp_default_max_depth;
+    return read_properties(out, 0, limit);
 }
 
 // --- Content -----------------------------------------------------------------

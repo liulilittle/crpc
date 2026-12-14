@@ -39,6 +39,44 @@ using crpc::mq::amqp::writer;
                                        text.size());
 }
 
+// Builds a deeply nested field value without recursion (the wire bytes are
+// assembled iteratively so the test itself never exhausts the stack). `array`
+// mode wraps each level as 'A' + u32(length) + inner (5 bytes per level);
+// `table` mode wraps it as a one-entry table with a non-empty key (7 bytes per
+// level). These exercise the two recursive branches of reader::read_value.
+[[nodiscard]] std::vector<std::byte> make_nested_wire(std::size_t levels, bool array) {
+    auto put_u32 = [](std::vector<std::byte>& out, std::uint32_t value) {
+        out.push_back(static_cast<std::byte>((value >> 24) & 0xFFu));
+        out.push_back(static_cast<std::byte>((value >> 16) & 0xFFu));
+        out.push_back(static_cast<std::byte>((value >> 8) & 0xFFu));
+        out.push_back(static_cast<std::byte>(value & 0xFFu));
+    };
+    std::vector<std::byte> cur;
+    if (!array) {
+        // A table body starts with a nested table's length; seed the innermost
+        // one as an empty table (u32(0)). Array mode seeds with a null value.
+        put_u32(cur, 0);
+    } else {
+        cur.push_back(std::byte{'V'});
+    }
+    for (std::size_t i = 0; i < levels; ++i) {
+        std::vector<std::byte> next;
+        if (array) {
+            next.push_back(std::byte{'A'});
+            put_u32(next, static_cast<std::uint32_t>(cur.size()));
+        } else {
+            const std::uint32_t body = static_cast<std::uint32_t>(1 + 1 + 1 + cur.size());
+            put_u32(next, body);
+            next.push_back(std::byte{1});
+            next.push_back(std::byte{'k'});
+            next.push_back(std::byte{'F'});
+        }
+        next.insert(next.end(), cur.begin(), cur.end());
+        cur = std::move(next);
+    }
+    return cur;
+}
+
 } // namespace
 
 CRPC_TEST(amqp_protocol_header_is_the_0_9_1_magic) {
@@ -427,17 +465,89 @@ CRPC_TEST(amqp_node_backoff_jitter_stays_within_the_base) {
     // Jitter is deterministic from the basis, so the schedule is testable and
     // a fleet does not stampede: every agent draws a slightly different delay.
     const auto j42 = node_backoff_delay(2, base, cap, 42).count();
-    CRPC_CHECK_EQ(static_cast<std::int64_t>(442), j42);
     const auto j99 = node_backoff_delay(2, base, cap, 99).count();
-    CRPC_CHECK_EQ(static_cast<std::int64_t>(499), j99);
     // A jitter basis of exactly base wraps to zero.
     const auto j100 = node_backoff_delay(2, base, cap, 100).count();
+    CRPC_CHECK_EQ(static_cast<std::int64_t>(442), j42);
+    CRPC_CHECK_EQ(static_cast<std::int64_t>(499), j99);
     CRPC_CHECK_EQ(static_cast<std::int64_t>(400), j100);
     // The jittered delay never exceeds the capped backoff plus base - 1.
     for (std::uint64_t basis = 0; basis < 400; basis += 17) {
         const auto delay = node_backoff_delay(10, base, cap, basis).count();
         CRPC_CHECK(delay <= static_cast<std::int64_t>(2000 + 99));
     }
+}
+
+CRPC_TEST(amqp_deeply_nested_table_is_rejected_without_recursing) {
+    // A field table is a recursive type; the old decoder recursed once per
+    // nested table until the C++ stack overflowed (0xC00000FD). The default
+    // public entry must now refuse a deep table with a clean protocol_error.
+    for (std::size_t levels : {std::size_t{2000}, std::size_t{5000}, std::size_t{50000}}) {
+        const std::vector<std::byte> wire = make_nested_wire(levels, false);
+        reader in(bytes_of(wire));
+        field_table out;
+        CRPC_CHECK_FALSE(in.read_table(out));
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::protocol_error),
+                      static_cast<int>(in.error()));
+    }
+}
+
+CRPC_TEST(amqp_deeply_nested_array_is_rejected_without_recursing) {
+    // The array branch of read_value reaches the same recursion ring; it must
+    // refuse just as the table branch does.
+    for (std::size_t levels : {std::size_t{2000}, std::size_t{5000}, std::size_t{50000}}) {
+        const std::vector<std::byte> wire = make_nested_wire(levels, true);
+        reader in(bytes_of(wire));
+        field_value out;
+        CRPC_CHECK_FALSE(in.read_value(out));
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::protocol_error),
+                      static_cast<int>(in.error()));
+    }
+}
+
+CRPC_TEST(amqp_shallow_nesting_still_decodes_under_the_default_limit) {
+    // "Do not change what should not change": a legal, moderately nested value
+    // must still round-trip. 128 levels is exactly the documented default and
+    // must succeed; 129 must be refused.
+    const std::vector<std::byte> at_limit = make_nested_wire(128, true);
+    reader in(bytes_of(at_limit));
+    field_value out;
+    CRPC_CHECK(in.read_value(out));
+    CRPC_CHECK(in.ok());
+    CRPC_CHECK_EQ(std::size_t{0}, in.remaining());
+
+    const std::vector<std::byte> past_limit = make_nested_wire(129, true);
+    reader past(bytes_of(past_limit));
+    field_value rejected;
+    CRPC_CHECK_FALSE(past.read_value(rejected));
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::protocol_error),
+                  static_cast<int>(past.error()));
+}
+
+CRPC_TEST(amqp_configurable_max_depth_is_honored) {
+    // The limit is a caller-supplied parameter, not a hard-coded constant. A
+    // lower limit rejects sooner; values above the safe ceiling are clamped so
+    // a caller cannot defeat the guard with an absurdly large limit.
+    const std::vector<std::byte> wire = make_nested_wire(40, false);
+
+    reader strict(bytes_of(wire));
+    field_table strict_out;
+    CRPC_CHECK_FALSE(strict.read_table(strict_out, 8));
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::protocol_error),
+                  static_cast<int>(strict.error()));
+
+    reader loose(bytes_of(wire));
+    field_table loose_out;
+    CRPC_CHECK(loose.read_table(loose_out, 64));
+    CRPC_CHECK(loose.ok());
+
+    // The same clamping applies to read_value and read_properties.
+    const std::vector<std::byte> deep = make_nested_wire(5000, true);
+    reader clamped(bytes_of(deep));
+    field_value clamped_out;
+    CRPC_CHECK_FALSE(clamped.read_value(clamped_out, 1000000));
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::protocol_error),
+                  static_cast<int>(clamped.error()));
 }
 
 CRPC_TEST_MAIN()
