@@ -399,6 +399,13 @@ text_parser::parse_result text_parser::take_value(std::size_t size, std::string&
         fail(rpc_code::resource_exhausted);
         return parse_result::error;
     }
+    // A value length within two of the size_t ceiling would make `size + 2`
+    // wrap, disabling the check below and letting the indexed reads run out of
+    // range; reject it before the sum is formed.
+    if (size > std::numeric_limits<std::size_t>::max() - 2) {
+        fail(rpc_code::resource_exhausted);
+        return parse_result::error;
+    }
     if (buffered() < size + 2) {
         return parse_result::need_more;
     }

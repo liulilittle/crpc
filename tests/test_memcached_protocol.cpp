@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -595,6 +596,45 @@ CRPC_TEST(text_parse_value_at_limit) {
     const std::vector<text_reply> replies = parse_all("VALUE k 0 8\r\nabcdefgh\r\nEND\r\n", parser);
     CRPC_CHECK_EQ(std::size_t{1}, replies.size());
     CRPC_CHECK_EQ(std::string("abcdefgh"), replies[0].entries[0].data);
+}
+
+// Given a reply that declares a value length near the size_t ceiling (so that
+// adding the two CRLF bytes would overflow), and a parser whose configured
+// ceiling allows that length: when the reply is parsed, then the parser must
+// refuse it with a clean resource_exhausted error rather than read out of bounds
+// or hang waiting for bytes that can never arrive. Both boundary lengths and
+// both header forms (text VALUE and meta VA) are covered. A normal value at the
+// same ceiling must still parse, so the guard does not reject legal lengths.
+CRPC_TEST(text_parse_value_length_near_size_max_is_rejected) {
+    const std::size_t ceiling = std::numeric_limits<std::size_t>::max();
+    struct near_max_case {
+        std::string_view wire;
+    };
+    const near_max_case cases[] = {
+        {"VALUE k 0 18446744073709551614\r\nX"},  // SIZE_MAX - 1, text VALUE
+        {"VALUE k 0 18446744073709551615\r\nX"},  // SIZE_MAX, text VALUE
+        {"VA 18446744073709551614\r\nX"},  // SIZE_MAX - 1, meta VA
+        {"VA 18446744073709551615\r\nX"},  // SIZE_MAX, meta VA
+    };
+    for (const near_max_case& item : cases) {
+        text_parser parser(ceiling);
+        text_reply reply;
+        parser.feed(as_bytes(item.wire));
+        CRPC_CHECK_EQ(static_cast<int>(text_parser::result::error),
+                      static_cast<int>(parser.next(reply)));
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::resource_exhausted),
+                      static_cast<int>(parser.error()));
+    }
+}
+
+CRPC_TEST(text_parse_value_at_size_max_ceiling_still_parses) {
+    // A legal value whose length is far below the ceiling must still decode, so
+    // the near-SIZE_MAX guard does not reject ordinary values.
+    text_parser parser(std::numeric_limits<std::size_t>::max());
+    const std::vector<text_reply> replies =
+        parse_all("VALUE k 0 3\r\nabc\r\nEND\r\n", parser);
+    CRPC_CHECK_EQ(std::size_t{1}, replies.size());
+    CRPC_CHECK_EQ(std::string("abc"), replies[0].entries[0].data);
 }
 
 CRPC_TEST(text_parse_line_limit) {
