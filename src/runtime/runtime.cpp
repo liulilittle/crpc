@@ -200,6 +200,12 @@ struct runtime::impl {
     ~impl() {
         // The owning runtime joins and destroys first; this is only a guard for
         // a runtime that was never run.
+        // Release queued contexts whose tasks/spawns will never execute. Called
+        // before taking native_mutex: discard_pending() only touches
+        // inbox_mutex/ready_mutex, so keeping the locks disjoint avoids any
+        // lock-order dependency. For a runtime that ran, run_loop() already
+        // discarded once; this second pass swaps empty queues (idempotent).
+        discard_pending();
 #if defined(CRPC_HAVE_COROCC)
         std::lock_guard<std::mutex> lk(native_mutex);
         if (rt != nullptr) {
@@ -638,6 +644,10 @@ bool runtime::submit(task_fn fn, void* ctx, drop_fn drop) noexcept {
 }
 
 bool runtime::spawn(spawn_fn fn, void* ctx) noexcept {
+    return spawn(fn, ctx, nullptr);
+}
+
+bool runtime::spawn(spawn_fn fn, void* ctx, drop_fn drop) noexcept {
     if (fn == nullptr) {
         return false;
     }
@@ -645,6 +655,7 @@ bool runtime::spawn(spawn_fn fn, void* ctx) noexcept {
     entry.k = inbox_entry::kind::spawn;
     entry.spawn = fn;
     entry.ctx = ctx;
+    entry.drop = drop;
     return impl_->push_inbox(entry);
 }
 

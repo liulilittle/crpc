@@ -1074,6 +1074,10 @@ struct sentinel::impl : std::enable_shared_from_this<impl> {
         }
     }
 
+    static void loop_drop(void* context) noexcept {
+        delete static_cast<std::shared_ptr<impl>*>(context);
+    }
+
     sentinel_options opt;
     sentinel_command_executor& exec;
 
@@ -1285,7 +1289,7 @@ bool sentinel::start(runtime* external_runtime) {
 
     // The coroutine holds its own reference (see `loop_entry`).
     auto* held = new std::shared_ptr<impl>(impl_->shared_from_this());
-    if (!active->spawn(&impl::loop_entry, held)) {
+    if (!active->spawn(&impl::loop_entry, held, &impl::loop_drop)) {
         delete held;
         state.stop_requested.store(true, std::memory_order_release);
         state.active_runtime.store(nullptr, std::memory_order_release);

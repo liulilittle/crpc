@@ -144,6 +144,12 @@ public:
     // Spawns a coroutine on this shard. Returns false when the inbox is full.
     [[nodiscard]] bool spawn(spawn_fn fn, void* ctx) noexcept;
 
+    // Same, but `drop(ctx)` releases the context if the shard stops before the
+    // coroutine runs (see `post`). `spawn_fn` runs on a worker coroutine and may
+    // suspend; it is deliberately not a `task_fn`, so spawn does not delegate
+    // to `post`.
+    [[nodiscard]] bool spawn(spawn_fn fn, void* ctx, drop_fn drop) noexcept;
+
     // Timer wheel (callable from any thread; state guarded by a mutex). Arms or
     // replaces the timer identified by `key`. Returns false only for a bad
     // argument or an allocation failure.
