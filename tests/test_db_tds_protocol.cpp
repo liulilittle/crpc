@@ -15,6 +15,7 @@
 #include <crpc/db/tds/protocol.hpp>
 #include <crpc/error.hpp>
 #include <crpc/span.hpp>
+#include <crpc/text/utf.hpp>
 
 namespace {
 
@@ -176,6 +177,68 @@ CRPC_TEST(tds_utf16_round_trip) {
     const std::vector<std::byte> pair = crpc::db::tds::utf16le(emoji);
     CRPC_CHECK_EQ(std::size_t{4}, pair.size());
     CRPC_CHECK_EQ(emoji, crpc::db::tds::from_utf16le(view(pair)));
+}
+
+CRPC_TEST(tds_utf16le_rejects_malformed_utf8) {
+    // B2: 出站编码不再把 RFC 3629 禁止的字节序列静默变成码元；非法输入
+    // fail-closed（空返回），与严格 API 的 decode_error 契约对照。
+    const std::string_view malformed[] = {
+        "\xF0",             // 4 字节序列截断于 1
+        "\xF0\x9F",         // 4 字节序列截断于 2
+        "\xF0\x9F\x98",     // 4 字节序列截断于 3
+        "\xE2\x41\xAC",     // 3 字节续字节被 ASCII 打断
+        "\xF0\x9F\x41\x80", // 4 字节续字节被 ASCII 打断
+        "\x41\xC0\x80\x42", // 内嵌 overlong NUL（原实现洗白成真 U+0000）
+        "\xF5",             // 非法前导（超 U+10FFFF 区间）
+        "\xED\xA0\x80",     // 孤立高代理编码 U+D800
+        "\xED\xBF\xBF",     // 孤立低代理编码 U+DFFF
+    };
+    for (const std::string_view bytes : malformed) {
+        const auto strict = crpc::text::utf8_to_utf16le(bytes);
+        CRPC_CHECK_FALSE(strict.ok()); // 判别力守护：这些输入确实非法
+        const auto tds = crpc::db::tds::utf16le(bytes);
+        CRPC_CHECK(tds.empty()); // 红证命题：手写解码此处产出非空
+    }
+}
+
+CRPC_TEST(tds_utf16le_matches_strict_on_valid_boundaries) {
+    struct valid_case {
+        std::string input;
+        std::string expected_hex;
+    };
+    const std::vector<valid_case> cases = {
+        {std::string("\x7F", 1), "7f00"},                 // U+007F
+        {std::string("\xC2\x80", 2), "8000"},             // U+0080
+        {std::string("\xDF\xBF", 2), "ff07"},             // U+07FF
+        {std::string("\xE0\xA0\x80", 3), "0008"},         // U+0800
+        {std::string("\xEF\xBF\xBF", 3), "ffff"},         // U+FFFF
+        {std::string("\xF0\x90\x80\x80", 4), "00d800dc"}, // U+10000
+        {std::string("\xF4\x8F\xBF\xBF", 4), "ffdbffdf"}, // U+10FFFF
+        {std::string("\xF0\x9F\x98\x80", 4), "3dd800de"}, // U+1F600 emoji
+        {std::string("A\0B", 3), "410000004200"},         // 内嵌真 NUL
+    };
+    for (const auto& item : cases) {
+        const auto strict = crpc::text::utf8_to_utf16le(item.input);
+        CRPC_REQUIRE(strict.ok());
+        const auto tds = crpc::db::tds::utf16le(item.input);
+        CRPC_CHECK_EQ(hex(strict.value()), hex(tds)); // 与严格 API 逐字节一致
+        CRPC_CHECK_EQ(item.expected_hex, hex(tds));   // 固定引用值
+    }
+}
+
+CRPC_TEST(tds_utf16le_ascii_unchanged) {
+    // 不该变时不变：纯 ASCII 出站编码逐字节保持（每字符 = 值 + 00 高字节）。
+    const std::string ascii = "Hello ASCII 123";
+    const auto strict = crpc::text::utf8_to_utf16le(ascii);
+    CRPC_REQUIRE(strict.ok());
+    const auto tds = crpc::db::tds::utf16le(ascii);
+    CRPC_CHECK_EQ(hex(strict.value()), hex(tds));
+    CRPC_CHECK_EQ(ascii.size() * 2, tds.size());
+    for (std::size_t i = 0; i < ascii.size(); ++i) {
+        CRPC_CHECK_EQ(static_cast<std::uint8_t>(ascii[i]),
+                      static_cast<std::uint8_t>(tds[2 * i]));
+        CRPC_CHECK_EQ(std::uint8_t{0}, static_cast<std::uint8_t>(tds[2 * i + 1]));
+    }
 }
 
 CRPC_TEST(tds_login7_layout) {

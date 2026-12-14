@@ -1,6 +1,8 @@
 // CRPC -- TDS login-phase codec.
 #include <crpc/db/tds/protocol.hpp>
 
+#include <crpc/text/utf.hpp>
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -263,39 +265,14 @@ status decode_prelogin(span<const std::byte> payload, prelogin& out) {
 // --- Text --------------------------------------------------------------------
 
 std::vector<std::byte> utf16le(std::string_view text) {
-    std::vector<std::byte> out;
-    out.reserve(text.size() * 2);
-    // TDS strings are UCS-2 in practice; a code point above U+FFFF is written as a
-    // surrogate pair, which every SQL Server collation accepts.
-    for (std::size_t i = 0; i < text.size();) {
-        const auto lead = static_cast<unsigned char>(text[i]);
-        std::uint32_t code = lead;
-        std::size_t width = 1;
-        if (lead >= 0xF0 && i + 3 < text.size()) {
-            code = ((lead & 0x07u) << 18) |
-                   ((static_cast<unsigned char>(text[i + 1]) & 0x3Fu) << 12) |
-                   ((static_cast<unsigned char>(text[i + 2]) & 0x3Fu) << 6) |
-                   (static_cast<unsigned char>(text[i + 3]) & 0x3Fu);
-            width = 4;
-        } else if (lead >= 0xE0 && i + 2 < text.size()) {
-            code = ((lead & 0x0Fu) << 12) |
-                   ((static_cast<unsigned char>(text[i + 1]) & 0x3Fu) << 6) |
-                   (static_cast<unsigned char>(text[i + 2]) & 0x3Fu);
-            width = 3;
-        } else if (lead >= 0xC0 && i + 1 < text.size()) {
-            code = ((lead & 0x1Fu) << 6) | (static_cast<unsigned char>(text[i + 1]) & 0x3Fu);
-            width = 2;
-        }
-        i += width;
-        if (code <= 0xFFFFu) {
-            put_le16(out, static_cast<std::uint16_t>(code));
-        } else {
-            const std::uint32_t adjusted = code - 0x10000u;
-            put_le16(out, static_cast<std::uint16_t>(0xD800u + (adjusted >> 10)));
-            put_le16(out, static_cast<std::uint16_t>(0xDC00u + (adjusted & 0x3FFu)));
-        }
+    // Delegate to the strict RFC 3629 converter: malformed UTF-8 must not be
+    // silently turned into code units on the wire. Fail closed by returning an
+    // empty vector; keep the signature to preserve ABI and all call sites.
+    auto encoded = crpc::text::utf8_to_utf16le(text);
+    if (!encoded.ok()) {
+        return {};
     }
-    return out;
+    return std::move(encoded).value();
 }
 
 std::string from_utf16le(span<const std::byte> data) {
