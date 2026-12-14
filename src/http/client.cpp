@@ -459,6 +459,12 @@ result<response> client::send(method verb, std::string_view target, span<const s
     // leave the connection untouched. These checks mirror the H1 serializer
     // (message.cpp append_header_line / classify_target) so this hand-assembled
     // path can never forge a request/header boundary (CRLF injection/smuggling).
+    // method::extension maps to an empty token (to_token), which would emit an
+    // illegal empty-method request line; reject it here just as h2_session does.
+    if (verb == method::extension) {
+        return rpc_error{rpc_code::encode_error,
+                         "this HTTP/1.1 client does not support extension methods"};
+    }
     const auto bad_header = [](const header& item) {
         return !is_token(item.name) || !h1_valid_field_value(item.value);
     };

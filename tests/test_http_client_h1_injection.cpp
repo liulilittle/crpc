@@ -71,7 +71,8 @@ std::vector<header> hdrs(std::initializer_list<header> list) {
 
 observation run_case(const std::string& host, const std::string& target,
                      const std::vector<header>& defaults,
-                     const std::vector<header>& extras) {
+                     const std::vector<header>& extras,
+                     method verb = method::get) {
     auto link = std::unique_ptr<capture_channel>(new capture_channel());
     capture_channel* const raw = link.get();
     crpc::http::client_options options;
@@ -84,9 +85,20 @@ observation run_case(const std::string& host, const std::string& target,
     options.keep_alive = false;
     crpc::http::client client(std::move(options), std::move(link));
     const std::vector<std::byte> no_body;
-    const auto result = client.send(method::get, target,
-                                    span<const std::byte>(no_body.data(), no_body.size()),
-                                    span<const header>(extras.data(), extras.size()));
+    const auto result = client.send(verb, target,
+                                     span<const std::byte>(no_body.data(), no_body.size()),
+                                     span<const header>(extras.data(), extras.size()));
+    return observation{raw->bytes(), result.code()};
+}
+
+observation run_text_case(method verb, const std::string& host, const std::string& target) {
+    auto link = std::unique_ptr<capture_channel>(new capture_channel());
+    capture_channel* const raw = link.get();
+    crpc::http::client_options options;
+    options.host = host;
+    options.keep_alive = false;
+    crpc::http::client client(std::move(options), std::move(link));
+    const auto result = client.send_text(verb, target, "hello", "text/plain");
     return observation{raw->bytes(), result.code()};
 }
 
@@ -210,6 +222,36 @@ CRPC_TEST(h1_keeps_legal_u2028_obs_text) {
                        run_case("victim.example", "/", hdrs({}),
                                 hdrs({header{"X-Test", u2028}})),
                        u2028);
+}
+
+CRPC_TEST(h1_rejects_extension_method) {
+    // method::extension maps to an empty token; sending it must be rejected
+    // before any byte is written, not emitted as an empty-method request line.
+    expect_rejected("M1_extension_send",
+                    run_case("victim.example", "/target?x=1", hdrs({}), hdrs({}),
+                             method::extension));
+}
+
+CRPC_TEST(h1_rejects_extension_method_via_send_text) {
+    expect_rejected("M2_extension_send_text",
+                    run_text_case(method::extension, "victim.example", "/target?x=1"));
+}
+
+CRPC_TEST(h1_keeps_known_methods_passthrough) {
+    // The guard must not reject a legal token method: same path, method token
+    // must appear verbatim at the start of the request line.
+    expect_passthrough("M3_put",
+                       run_case("victim.example", "/target?x=1", hdrs({}), hdrs({}),
+                                method::put),
+                       "PUT ");
+    expect_passthrough("M4_post",
+                       run_case("victim.example", "/target?x=1", hdrs({}), hdrs({}),
+                                method::post),
+                       "POST ");
+    expect_passthrough("M5_get",
+                       run_case("victim.example", "/target?x=1", hdrs({}), hdrs({}),
+                                method::get),
+                       "GET ");
 }
 
 CRPC_TEST_MAIN()
