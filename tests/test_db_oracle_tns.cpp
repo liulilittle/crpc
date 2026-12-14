@@ -323,6 +323,66 @@ CRPC_TEST(tns_connect_spills_a_long_descriptor_into_a_data_packet) {
     CRPC_CHECK_EQ('S', static_cast<int>(encoded[84 + 492]));
 }
 
+// A spilled DATA packet declares its length in the header. In the small layout
+// that field is 16 bits while the body is written in full, so a descriptor whose
+// length plus the 10-byte DATA header exceeds 0xffff would make the declared
+// length disagree with the bytes on the wire. Such a request must be refused,
+// not encoded with a truncated length field.
+CRPC_TEST(tns_connect_small_layout_rejects_a_descriptor_that_overflows_the_data_length) {
+    const std::size_t sizes[] = {65526, 65530, 65535};
+    for (std::size_t size : sizes) {
+        tns_connect request;
+        request.connect_data = std::string(size, 'S');
+        std::vector<std::byte> out;
+        const crpc::status result = crpc::db::oracle::encode_connect(out, request, false);
+        CRPC_CHECK_FALSE(result.ok());
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::encode_error),
+                      static_cast<int>(result.code()));
+        CRPC_CHECK(out.empty());
+    }
+}
+
+// The last descriptor that still fits is unchanged: 65525 + the 10-byte DATA
+// header is exactly 0xffff, so the small layout encodes it and declares 65535.
+CRPC_TEST(tns_connect_small_layout_accepts_the_last_descriptor_that_fits) {
+    tns_connect request;
+    request.connect_data = std::string(65525, 'S');
+    std::vector<std::byte> out;
+    CRPC_CHECK(crpc::db::oracle::encode_connect(out, request, false).ok());
+    CRPC_CHECK_EQ(std::size_t{74 + 65535}, out.size());
+    if (out.size() < 76) {
+        return;
+    }
+    const auto declared = static_cast<unsigned>((static_cast<unsigned>(out[74]) << 8) |
+                                                static_cast<unsigned>(out[75]));
+    CRPC_CHECK_EQ(65535u, declared);
+    CRPC_CHECK_EQ(out.size() - 74, static_cast<std::size_t>(declared));
+}
+
+// The rejection above is specific to the 16-bit layout. In the large layout the
+// DATA length field is 32 bits, so the same descriptor is legal and must still
+// be encoded with a declared length equal to the bytes written. An unconditional
+// guard would wrongly refuse this call.
+CRPC_TEST(tns_connect_large_layout_keeps_the_full_descriptor_length) {
+    tns_connect request;
+    request.connect_data = std::string(65530, 'S');
+    std::vector<std::byte> out;
+    CRPC_CHECK(crpc::db::oracle::encode_connect(out, request, true).ok());
+    if (out.size() < 78) {
+        return;
+    }
+    const auto be32 = [&out](std::size_t at) {
+        return (static_cast<unsigned>(out[at]) << 24) |
+               (static_cast<unsigned>(out[at + 1]) << 16) |
+               (static_cast<unsigned>(out[at + 2]) << 8) |
+               static_cast<unsigned>(out[at + 3]);
+    };
+    // The CONNECT packet is 74 bytes; the DATA packet starts there and declares
+    // its length in the first four bytes as 10 + 65530 = 65540.
+    CRPC_CHECK_EQ(65540u, be32(74));
+    CRPC_CHECK_EQ(out.size() - 74, static_cast<std::size_t>(be32(74)));
+}
+
 // --- 3. Accept / Refuse / Redirect -------------------------------------------
 
 CRPC_TEST(tns_accept_decodes_the_captured_reply) {

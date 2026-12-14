@@ -233,6 +233,16 @@ status encode_connect(std::vector<std::byte>& out, const tns_connect& request,
     }
 
     if (request.connect_data.size() > tns_max_connect_data) {
+        // In the small layout the spilled DATA packet declares its length in
+        // 16 bits, so the 10-byte DATA header plus the text must fit in 0xffff.
+        // Refuse rather than truncate the declared length and write a shorter
+        // packet than the bytes actually emitted. The large layout uses a
+        // 32-bit length and is not subject to this limit.
+        if (!large_length &&
+            request.connect_data.size() > 0xffffu - tns_data_header_size) {
+            return status{rpc_code::encode_error,
+                          "TNS spilled connect data does not fit the 16-bit length field"};
+        }
         // End the CONNECT packet at the fixed part and continue in a DATA
         // packet, which is what impl/thin/messages/connect.pyx:156-159 does.
         const auto connect_length =
