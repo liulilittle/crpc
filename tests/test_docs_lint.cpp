@@ -305,8 +305,13 @@ void scan_declared_quals(const std::string& raw, std::set<std::string>& out) {
     // scopes; strip // and /* */ before the brace scan.
     std::string text;
     text.reserve(raw.size());
+    // String and character literals may contain braces (`'{'`, `"{"`) that are
+    // data, not scope delimiters. Blank them out before the brace scan, or they
+    // corrupt the brace-depth scan and drop enclosing namespaces from ns_stack.
     bool line_comment = false;
     bool block_comment = false;
+    bool char_lit = false;
+    bool str_lit = false;
     for (std::size_t p = 0; p < raw.size(); ++p) {
         const char c = raw[p];
         const char n = p + 1 < raw.size() ? raw[p + 1] : '\0';
@@ -322,6 +327,50 @@ void scan_declared_quals(const std::string& raw, std::set<std::string>& out) {
                 block_comment = false;
                 ++p;
             }
+            continue;
+        }
+        if (char_lit) {
+            if (c == '\\' && p + 1 < raw.size()) {
+                ++p;
+                text.push_back(' ');
+                continue;
+            }
+            if (c == '\'') {
+                char_lit = false;
+            }
+            text.push_back(' ');
+            continue;
+        }
+        if (str_lit) {
+            if (c == '\\' && p + 1 < raw.size()) {
+                ++p;
+                text.push_back(' ');
+                continue;
+            }
+            if (c == '"') {
+                str_lit = false;
+            }
+            text.push_back(' ');
+            continue;
+        }
+        if (c == '\'') {
+            // A C++14 digit separator (`10'000'000'000ull`) is not a character
+            // literal opener. Only open char_lit when the quote is not flanked
+            // by hex digits; otherwise a trailing odd separator would swallow
+            // every following declaration.
+            const bool prev_hex = p > 0 &&
+                std::isxdigit(static_cast<unsigned char>(raw[p - 1]));
+            const bool next_hex = p + 1 < raw.size() &&
+                std::isxdigit(static_cast<unsigned char>(raw[p + 1]));
+            if (!(prev_hex && next_hex)) {
+                char_lit = true;
+            }
+            text.push_back(' ');
+            continue;
+        }
+        if (c == '"') {
+            str_lit = true;
+            text.push_back(' ');
             continue;
         }
         if (c == '/' && n == '/') {
@@ -480,6 +529,84 @@ void scan_declared_quals(const std::string& raw, std::set<std::string>& out) {
         qual += word;
         out.insert(qual);
     }
+}
+
+// Regression fixtures for scan_declared_quals. These are in-domain probe
+// strings: they exercise the comment/literal pre-pass without touching any
+// product header. A C++14 digit separator is not a character literal opener;
+// a `//` inside a string is not a comment; and braces inside '...'/"..." are
+// data, not scope delimiters. Each case asserts the exact qualified name that
+// must survive the pre-pass.
+CRPC_TEST(docs_lint_declared_quals_odd_digit_separator_keeps_following_decl) {
+    const std::string fixture =
+        "namespace n {\n"
+        "unsigned long long v = 10'000'000'000ull;\n"
+        "struct after_sep {};\n"
+        "}\n";
+    std::set<std::string> out;
+    scan_declared_quals(fixture, out);
+    CRPC_CHECK(out.count("n::after_sep") != 0);
+}
+
+CRPC_TEST(docs_lint_declared_quals_even_digit_separator_keeps_following_decl) {
+    const std::string fixture =
+        "namespace n {\n"
+        "unsigned long long v = 1'000'000ull;\n"
+        "struct after_even {};\n"
+        "}\n";
+    std::set<std::string> out;
+    scan_declared_quals(fixture, out);
+    CRPC_CHECK(out.count("n::after_even") != 0);
+}
+
+CRPC_TEST(docs_lint_declared_quals_odd_separator_then_real_char_literal) {
+    const std::string fixture =
+        "namespace n {\n"
+        "unsigned long long v = 10'000'000'000ull;\n"
+        "char q = '}';\n"
+        "struct after_char {};\n"
+        "}\n";
+    std::set<std::string> out;
+    scan_declared_quals(fixture, out);
+    CRPC_CHECK(out.count("n::after_char") != 0);
+}
+
+CRPC_TEST(docs_lint_declared_quals_char_brace_does_not_shift_depth) {
+    const std::string fixture =
+        "namespace n {\n"
+        "char open = '{';\n"
+        "char close = '}';\n"
+        "struct after_char {};\n"
+        "}\n";
+    std::set<std::string> out;
+    scan_declared_quals(fixture, out);
+    CRPC_CHECK(out.count("n::after_char") != 0);
+}
+
+CRPC_TEST(docs_lint_declared_quals_string_slashes_are_not_comments) {
+    const std::string fixture =
+        "namespace n {\n"
+        "const char* url = \"http://x/{a}\"; struct after_url {};\n"
+        "}\n";
+    std::set<std::string> out;
+    scan_declared_quals(fixture, out);
+    CRPC_CHECK(out.count("n::after_url") != 0);
+}
+
+CRPC_TEST(docs_lint_declared_quals_detail_char_braces_keep_outer_names) {
+    const std::string fixture =
+        "namespace crpc { namespace db { namespace odbc {\n"
+        "namespace detail {\n"
+        "inline char open() { return '{'; }\n"
+        "inline char close() { return '}'; }\n"
+        "} // namespace detail\n"
+        "struct connection {};\n"
+        "struct connection_options {};\n"
+        "}}}\n";
+    std::set<std::string> out;
+    scan_declared_quals(fixture, out);
+    CRPC_CHECK(out.count("crpc::db::odbc::connection") != 0);
+    CRPC_CHECK(out.count("crpc::db::odbc::connection_options") != 0);
 }
 
 HeaderIndex scan_headers(const fs::path& root) {
