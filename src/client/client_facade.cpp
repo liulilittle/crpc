@@ -1763,8 +1763,16 @@ bool client::should_retry(client_detail::call_core& core, const rpc_error& error
     }
     std::chrono::nanoseconds min_delay{0};
     if (error.retry_after.count() > 0) {
-        min_delay = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            error.retry_after);
+        // A peer-controlled wire `retry_after` is an int64 millisecond count with
+        // no upper bound. Converting it to nanoseconds (x1e6) overflows for any
+        // hint above ~9.22e12 ms. Such an abnormal hint is treated as absent
+        // (fail-open, min_delay stays 0), matching the negative-hint path. The
+        // cap is one hour, the same bound the local rate limiter advertises.
+        constexpr std::int64_t max_hint_ms = 3600000;  // 1h, rate_limiter.hpp:13
+        if (error.retry_after.count() <= max_hint_ms) {
+            min_delay = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                error.retry_after);
+        }
     }
     const std::int64_t deadline_ns =
         core.has_deadline
