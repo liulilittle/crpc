@@ -24,9 +24,14 @@ smart_policy make_smart_policy(const call_traits& traits) noexcept {
 
     // breaker: the slow-call threshold is the timeout itself, so a call that
     // would miss the deadline counts as slow; the p99 target is twice the
-    // timeout and the window is a fixed 10s.
+    // timeout and the window is a fixed 10s. The maximum duration cannot be
+    // doubled: the guard saturates it to nanoseconds::max() so the product stays
+    // in range and the derived target remains finite and positive.
     policy.breaker.window = std::chrono::seconds(10);
-    policy.breaker.p99_target = policy.timeout * 2;
+    policy.breaker.p99_target =
+        policy.timeout.count() > std::chrono::nanoseconds::max().count() / 2
+            ? std::chrono::nanoseconds::max()
+            : policy.timeout * 2;
     policy.breaker.slow_call_threshold = policy.timeout;
     policy.breaker.open_duration = std::chrono::seconds(5);
 

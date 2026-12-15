@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -773,6 +774,69 @@ CRPC_TEST(tidb_it_mysql_comparison) {
         (void)mb.rollback();
     }
     CRPC_CHECK(m.execute("DROP TABLE IF EXISTS " + table).ok());
+}
+
+// --- retry_backoff pure-computation boundary specification -----------------
+//
+// These cases need no live server: they exercise the backoff policy function
+// directly. They are written as observable given/when/then behaviour, not as a
+// description of the arithmetic inside retry_backoff.
+
+// Given a base larger than the cap, when the second attempt's backoff is
+// computed, then it must not underflow into a negative sleep and must stay
+// within the configured cap.
+CRPC_TEST(tidb_retry_backoff_extreme_base_is_capped) {
+    crpc::db::tidb::transaction_retry_options options;
+    options.base_backoff = std::chrono::milliseconds(
+        std::numeric_limits<std::int64_t>::max());
+    options.max_backoff = std::chrono::milliseconds(200);
+    options.backoff_multiplier = 2.0;
+    const auto delay = crpc::db::tidb::retry_backoff(2, options);
+    std::printf("  extreme-base delay=%lld\n", static_cast<long long>(delay.count()));
+    CRPC_CHECK(delay.count() >= 0);
+    CRPC_CHECK(delay <= options.max_backoff);
+    CRPC_CHECK_EQ(static_cast<std::int64_t>(200), delay.count());
+}
+
+// Given a multiplier of exactly one with an out-of-range base, when the
+// second attempt's backoff is computed, then it must still be capped (an
+// int64->double->int64 round trip may lose the high bit).
+CRPC_TEST(tidb_retry_backoff_multiplier_one_is_capped) {
+    crpc::db::tidb::transaction_retry_options options;
+    options.base_backoff = std::chrono::milliseconds(
+        std::numeric_limits<std::int64_t>::max());
+    options.max_backoff = std::chrono::milliseconds(200);
+    options.backoff_multiplier = 1.0;
+    const auto delay = crpc::db::tidb::retry_backoff(2, options);
+    std::printf("  mult-one delay=%lld\n", static_cast<long long>(delay.count()));
+    CRPC_CHECK(delay.count() >= 0);
+    CRPC_CHECK(delay <= options.max_backoff);
+    CRPC_CHECK_EQ(static_cast<std::int64_t>(200), delay.count());
+}
+
+// Given a negative multiplier, when the second attempt's backoff is computed,
+// then the result must not be a negative duration (which would make sleep_for
+// return immediately and bypass the backoff entirely).
+CRPC_TEST(tidb_retry_backoff_negative_multiplier_not_negative) {
+    crpc::db::tidb::transaction_retry_options options;
+    options.base_backoff = std::chrono::milliseconds(10);
+    options.max_backoff = std::chrono::milliseconds(200);
+    options.backoff_multiplier = -2.0;
+    const auto delay = crpc::db::tidb::retry_backoff(2, options);
+    std::printf("  negative-mult delay=%lld\n", static_cast<long long>(delay.count()));
+    CRPC_CHECK(delay.count() >= 0);
+    CRPC_CHECK(delay <= options.max_backoff);
+}
+
+// Given the default configuration, when the first four attempts' backoffs are
+// computed, then the established 10/20/40/80 progression is unchanged.
+CRPC_TEST(tidb_retry_backoff_normal_values_unchanged) {
+    crpc::db::tidb::transaction_retry_options options;
+    const std::int64_t expected[] = {10, 20, 40, 80};
+    for (std::size_t attempt = 1; attempt <= 4; ++attempt) {
+        const auto delay = crpc::db::tidb::retry_backoff(attempt, options);
+        CRPC_CHECK_EQ(expected[attempt - 1], delay.count());
+    }
 }
 
 CRPC_TEST_MAIN()

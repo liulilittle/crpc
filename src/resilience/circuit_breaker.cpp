@@ -195,7 +195,13 @@ circuit_breaker::circuit_breaker(const breaker_config& config, clock_source cloc
 
     auto slow_ns = config_.slow_call_threshold.count();
     if (slow_ns <= 0) {
-        const auto derived = config_.p99_target.count() * 5;
+        // A p99 target near the duration maximum cannot be multiplied by five:
+        // saturate the product so it stays in range. The 1 ms floor below is
+        // then applied to the finite, positive derived value as before.
+        const auto p99 = config_.p99_target.count();
+        const auto derived = p99 > std::chrono::nanoseconds::max().count() / 5
+                                 ? std::chrono::nanoseconds::max().count()
+                                 : p99 * 5;
         slow_ns = derived > 1'000'000 ? derived : 1'000'000;
         config_.slow_call_threshold = std::chrono::nanoseconds(slow_ns);
     }

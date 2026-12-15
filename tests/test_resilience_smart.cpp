@@ -23,6 +23,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <limits>
 
 #include <crpc/resilience/smart_policy.hpp>
 
@@ -128,6 +129,21 @@ CRPC_TEST(smart_policy_is_a_plain_copyable_value) {
     CRPC_CHECK_EQ(ns(policy.breaker.p99_target), ns(copy.breaker.p99_target));
     CRPC_CHECK_EQ(policy.rate.burst, copy.rate.burst);
     CRPC_CHECK_EQ(policy.bulkhead.capacity, copy.bulkhead.capacity);
+}
+
+CRPC_TEST(smart_extreme_deadline_p99_is_finite_not_overflow) {
+    // given: a caller supplies the largest representable relative deadline.
+    // when:  the policy is derived (timeout * 2 in the breaker section).
+    // then:  p99_target saturates to the finite nanoseconds maximum instead of
+    //        wrapping to -2; a signed-overflow UB under UBSan is also forbidden.
+    call_traits traits;
+    traits.deadline =
+        std::chrono::nanoseconds(std::numeric_limits<std::int64_t>::max());
+    const smart_policy policy = make_smart_policy(traits);
+
+    CRPC_CHECK_EQ(9223372036854775807LL, ns(policy.timeout));
+    CRPC_CHECK_EQ(9223372036854775807LL, ns(policy.breaker.p99_target));
+    CRPC_CHECK(policy.breaker.p99_target.count() > 0);
 }
 
 CRPC_TEST_MAIN()

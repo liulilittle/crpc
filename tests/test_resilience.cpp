@@ -16,6 +16,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -364,6 +366,26 @@ CRPC_TEST(breaker_derived_slow_threshold) {
     }
     CRPC_CHECK_EQ(breaker.stats().success, static_cast<u64>(1));
     CRPC_CHECK_EQ(breaker.stats().slow, static_cast<u64>(1));
+}
+
+CRPC_TEST(breaker_derived_slow_threshold_saturates_at_extreme_p99) {
+    // given: p99_target is the largest representable value and the slow-call
+    //        threshold is zero (the derive branch, max(1ms, 5*p99)).
+    // when:  the breaker is constructed (p99_target.count() * 5).
+    // then:  the derived threshold saturates to the finite nanoseconds maximum
+    //        instead of wrapping negative; it stays finite and >= 1ms. A signed
+    //        overflow UB under UBSan is also forbidden.
+    manual_clock clock;
+    breaker_config config = fast_breaker_config();
+    config.min_requests = 100;
+    config.p99_target =
+        std::chrono::nanoseconds(std::numeric_limits<std::int64_t>::max());
+    config.slow_call_threshold = std::chrono::nanoseconds(0);
+
+    circuit_breaker breaker(config, clock.source());
+    CRPC_CHECK_EQ(9223372036854775807LL,
+                  breaker.config().slow_call_threshold.count());
+    CRPC_CHECK(breaker.config().slow_call_threshold.count() >= 1'000'000);
 }
 
 CRPC_TEST(breaker_state_change_callback) {

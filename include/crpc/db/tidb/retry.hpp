@@ -68,12 +68,17 @@ struct transaction_retry_options {
     // `attempt` is the number of the attempt that just failed (1 = first).
     std::chrono::milliseconds delay = options.base_backoff;
     for (std::size_t step = 1; step + 1 <= attempt; ++step) {
-        const std::int64_t doubled = static_cast<std::int64_t>(delay.count() *
-                                                               options.backoff_multiplier);
-        if (doubled >= options.max_backoff.count()) {
+        // Keep the whole computation in the double domain before forming any
+        // int64: a base near INT64_MAX can overflow int64 when multiplied even
+        // at multiplier 1.0 (the int64->double->int64 round trip loses the high
+        // bit), and a negative or NaN product must never become a sleep duration.
+        // `!(next >= 0.0)` rejects NaN and negative products; the upper guard
+        // saturates to max_backoff before an out-of-range cast can occur.
+        const double next = static_cast<double>(delay.count()) * options.backoff_multiplier;
+        if (!(next >= 0.0) || next >= static_cast<double>(options.max_backoff.count())) {
             return options.max_backoff;
         }
-        delay = std::chrono::milliseconds(doubled);
+        delay = std::chrono::milliseconds(static_cast<std::int64_t>(next));
     }
     if (delay > options.max_backoff) {
         return options.max_backoff;
