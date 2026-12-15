@@ -487,6 +487,74 @@ CRPC_TEST(watch_rejects_bad_index_and_wait) {
     }
 }
 
+CRPC_TEST(watch_rejects_overflowing_wait_durations) {
+    // given: a facade whose catalog index is ahead of the requested index, so
+    //        no conforming wait value can park the handler (index=0 is stale).
+    fixture f;
+    CRPC_REQUIRE(f.start("crpc_g19p4_watch_wait_overflow"));
+    crpc::http::response put;
+    f.http->handle_kv(make_request(crpc::http::method::put, "/v1/kv/k",
+                                   "token-A", "v"),
+                      "k", cl::consul_kv_op::put, put);
+    CRPC_CHECK_EQ(200, put.status_code);
+
+    // when: each hostile ?wait= either overflows a multiply coefficient in
+    //       parse_duration or the u64->int64 narrowing that follows it. A
+    //       hostile value must never be silently parsed into a negative (or
+    //       wrapped small positive) duration.
+    const char* const hostile[] = {
+        "9223372036854775808ms",  // fits u64, narrows to INT64_MIN (negative)
+        "18446744073709551615ms", // narrows to -1
+        "18446744073709551s",     // *1000 > INT64_MAX, narrows negative
+        "18446744073709552s",     // *1000 wraps mod 2^64 to a small positive
+        "153722867280913m",       // *60000 > INT64_MAX, narrows negative
+        "18446744073709551615m",  // *60000 wraps in u64
+        "2562047788016h",         // *3600000 > INT64_MAX, narrows negative
+        "18446744073709551615h",  // *3600000 wraps in u64
+    };
+    for (const char* value : hostile) {
+        const std::string target =
+            std::string("/v1/watch/kv/k?index=0&wait=") + value;
+        crpc::http::response response;
+        // then: the watch refuses the illegal duration with 400.
+        f.http->handle_watch(
+            make_request(crpc::http::method::get, target, "token-A"), "k",
+            response);
+        CRPC_CHECK_EQ(400, response.status_code);
+    }
+}
+
+CRPC_TEST(watch_accepts_conforming_wait_durations) {
+    // given: the same stale-index facade.
+    fixture f;
+    CRPC_REQUIRE(f.start("crpc_g19p4_watch_wait_conforming"));
+    crpc::http::response put;
+    f.http->handle_kv(make_request(crpc::http::method::put, "/v1/kv/k",
+                                   "token-A", "v"),
+                      "k", cl::consul_kv_op::put, put);
+    CRPC_CHECK_EQ(200, put.status_code);
+
+    // when: values inside the u64 and int64 ranges are parsed. index=0 is
+    //       stale so none of them parks; this only checks they are not refused.
+    const char* const conforming[] = {
+        "0",                      // bare seconds, zero
+        "30ms",
+        "5m",
+        "300000",                 // bare seconds, clamped to max_watch_wait
+        "9223372036854775807ms",  // INT64_MAX ms: the largest accepted narrow
+    };
+    for (const char* value : conforming) {
+        const std::string target =
+            std::string("/v1/watch/kv/k?index=0&wait=") + value;
+        crpc::http::response response;
+        // then: conforming durations are accepted (200), not falsely rejected.
+        f.http->handle_watch(
+            make_request(crpc::http::method::get, target, "token-A"), "k",
+            response);
+        CRPC_CHECK_EQ(200, response.status_code);
+    }
+}
+
 // --- Watch ------------------------------------------------------------------
 
 CRPC_TEST(watch_timeout_is_200_with_current_value) {

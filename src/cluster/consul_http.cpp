@@ -349,15 +349,27 @@ void append_json_string(std::string& out, std::string_view text) {
     }
     const std::string_view unit = text.substr(digits);
     u64 millis = 0;
+    // Reject amounts that would overflow the multiply coefficient: each guard
+    // mirrors parse_u64's (max-digit)/10 style and keeps the product in u64.
+    // Without these, amount*coef wraps modulo 2^64 into a wrong duration.
     if (unit.empty() || unit == "s") {
+        if (amount > std::numeric_limits<u64>::max() / 1000u) return false;
         millis = amount * 1000u;
     } else if (unit == "ms") {
         millis = amount;
     } else if (unit == "m") {
+        if (amount > std::numeric_limits<u64>::max() / 60000u) return false;
         millis = amount * 60000u;
     } else if (unit == "h") {
+        if (amount > std::numeric_limits<u64>::max() / 3600000u) return false;
         millis = amount * 3600000u;
     } else {
+        return false;
+    }
+    // The narrowing to int64 must also be guarded: millis in (INT64_MAX,
+    // u64max] would wrap negative, bypass the signed wait>max_watch_wait
+    // clamp, and overflow when the watch deadline is formed later.
+    if (millis > static_cast<u64>(std::numeric_limits<std::int64_t>::max())) {
         return false;
     }
     out = std::chrono::milliseconds(static_cast<std::int64_t>(millis));
