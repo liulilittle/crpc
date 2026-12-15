@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -52,9 +53,15 @@ std::chrono::nanoseconds backoff::next_attempt_delay() noexcept {
     if (config_.jitter > 0.0) {
         const double unit = static_cast<double>(next_random()) / 4294967296.0;
         const double factor = 1.0 + config_.jitter * (2.0 * unit - 1.0);
+        const double next = static_cast<double>(delay.count()) * factor;
+        const double dmax = static_cast<double>(
+            (std::numeric_limits<std::chrono::nanoseconds::rep>::max)());
+        if (!(next >= 0.0) || next >= dmax) {
+            return std::chrono::nanoseconds(
+                (std::numeric_limits<std::chrono::nanoseconds::rep>::max)());
+        }
         delay = std::chrono::nanoseconds(
-            static_cast<std::chrono::nanoseconds::rep>(
-                static_cast<double>(delay.count()) * factor));
+            static_cast<std::chrono::nanoseconds::rep>(next));
     }
     return delay;
 }

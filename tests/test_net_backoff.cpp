@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -31,6 +32,7 @@ using crpc::net::address;
 using crpc::net::backoff;
 using crpc::net::backoff_config;
 using crpc::net::connect_with_retry;
+using crpc::net::default_backoff_config;
 using crpc::net::retry_report;
 
 // A port on loopback that is free at the moment of the call: bind an ephemeral
@@ -51,6 +53,27 @@ using crpc::net::retry_report;
     config.jitter = 0.0;
     config.max_attempts = 0;
     return config;
+}
+
+// First xorshift32 output for a given seed; mirrors the deterministic RNG the
+// backoff uses so the tests can pick a seed whose first jitter unit is >= 0.5.
+[[nodiscard]] std::uint32_t first_xorshift(std::uint32_t seed) {
+    std::uint32_t value = seed == 0 ? 0x9e3779b9u : seed;
+    value ^= value << 13;
+    value ^= value >> 17;
+    value ^= value << 5;
+    return value;
+}
+
+// A seed whose first jitter unit is >= 0.5, so factor >= 1.0 and an extreme
+// base rounds to 2^63 in double: this is the overflow-triggering coordinate.
+[[nodiscard]] std::uint32_t high_unit_seed() {
+    for (std::uint32_t seed = 1; seed < 200000u; ++seed) {
+        if (first_xorshift(seed) >= (1u << 31)) {
+            return seed;
+        }
+    }
+    return 0;
 }
 
 } // namespace
@@ -228,6 +251,82 @@ CRPC_TEST(net_retry_recovers_once_listener_starts) {
                       static_cast<int>(report.last_error));
     }
     server.join();
+}
+
+CRPC_TEST(net_backoff_jitter_extreme_base_saturates_no_overflow) {
+    // GIVEN a public config with base/ceiling at nanoseconds::max and the
+    // documented default jitter, with a seed whose first jitter unit >= 0.5
+    // (so double(base)==2^63 and factor>=1 => product >= 2^63).
+    const auto rep_max =
+        (std::numeric_limits<std::chrono::nanoseconds::rep>::max)();
+    backoff_config config;
+    config.base = std::chrono::nanoseconds(rep_max);
+    config.ceiling = std::chrono::nanoseconds(rep_max);
+    config.multiplier = 1;
+    config.jitter = 0.2; // documented default from default_backoff_config()
+    config.max_attempts = 0;
+    backoff schedule(config, high_unit_seed());
+
+    // WHEN the first jittered delay is computed.
+    const std::chrono::nanoseconds delay = schedule.next_attempt_delay();
+
+    // THEN it is a finite, positive, in-range value (saturated to rep::max),
+    // never the negative INT64_MIN that an unchecked double->int64 cast yields.
+    CRPC_CHECK(delay.count() > 0);
+    CRPC_CHECK(delay.count() <= rep_max);
+    CRPC_CHECK_EQ(rep_max, delay.count());
+}
+
+CRPC_TEST(net_backoff_jitter_negative_product_saturates_no_overflow) {
+    // GIVEN a public config whose base is the most-negative rep and jitter=0.5
+    // with a seed whose first jitter unit >= 0.5 (factor in [1,1.5) => product
+    // < -2^63, below int64 min). The public config does not forbid negative base.
+    const auto rep_min =
+        (std::numeric_limits<std::chrono::nanoseconds::rep>::min)();
+    const auto rep_max =
+        (std::numeric_limits<std::chrono::nanoseconds::rep>::max)();
+    backoff_config config;
+    config.base = std::chrono::nanoseconds(rep_min);
+    config.ceiling = std::chrono::nanoseconds(rep_min);
+    config.multiplier = 1;
+    config.jitter = 0.5;
+    config.max_attempts = 0;
+    backoff schedule(config, high_unit_seed());
+
+    // WHEN the first jittered delay is computed.
+    const std::chrono::nanoseconds delay = schedule.next_attempt_delay();
+
+    // THEN the negative product is rejected and saturated, not wrapped to a
+    // negative sleep that would skip the backoff entirely.
+    CRPC_CHECK(delay.count() > 0);
+    CRPC_CHECK(delay.count() <= rep_max);
+    CRPC_CHECK_EQ(rep_max, delay.count());
+}
+
+CRPC_TEST(net_backoff_jitter_normal_values_unchanged) {
+    // GIVEN the documented default config, over several seeds and steps.
+    const backoff_config config = default_backoff_config();
+    // Exact expected values from the pre-fix (STOCK) implementation; the guard
+    // must not perturb any in-range jittered delay byte-for-byte.
+    const std::int64_t expected[8][6] = {
+        {40001259, 80629897, 209312328, 331458981, 818716274, 1391087486},
+        {40002518, 81250333, 172999079, 382247858, 924610139, 1402035642},
+        {40003777, 81880211, 216353074, 391125796, 776607662, 1351866796},
+        {40005036, 82500667, 185998158, 444495716, 889220279, 1524222656},
+        {40006295, 83130564, 224683960, 453371384, 731998441, 1474680088},
+        {40007554, 83750963, 198331802, 422914533, 686017917, 1483438311},
+        {40008813, 84380841, 232311712, 434366018, 852702331, 1592649481},
+        {40010072, 85001335, 211996317, 409303593, 654143267, 1505331651},
+    };
+
+    // WHEN/THEN each computed delay equals the pre-fix value exactly.
+    for (std::uint32_t seed = 1; seed <= 8; ++seed) {
+        backoff schedule(config, seed);
+        for (int step = 0; step < 6; ++step) {
+            CRPC_CHECK_EQ(expected[seed - 1][step],
+                          schedule.next_attempt_delay().count());
+        }
+    }
 }
 
 CRPC_TEST_MAIN()
