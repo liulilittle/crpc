@@ -22,7 +22,27 @@ executor::executor(executor_options options) : options_(options) {
     }
     workers_.reserve(options_.threads);
     for (std::size_t i = 0; i < options_.threads; ++i) {
-        workers_.emplace_back([this] { run_worker(); });
+        try {
+            workers_.emplace_back([this] { run_worker(); });
+        } catch (...) {
+            // A thread failed to start mid-construction. The already-started
+            // workers would otherwise outlive a half-constructed executor (or
+            // the destructor would never run), leaving joinable threads that
+            // terminate the process. Signal them under the same mutex the
+            // workers read, wake them, join what started, then rethrow so the
+            // caller sees the construction failure.
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                closed_ = true;
+            }
+            cv_.notify_all();
+            for (std::thread& worker : workers_) {
+                if (worker.joinable()) {
+                    worker.join();
+                }
+            }
+            throw;
+        }
     }
 }
 
