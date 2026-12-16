@@ -439,6 +439,11 @@ struct registry_service::impl {
     instance_lease lease;
 
     mutable std::mutex mutex;
+    // C3: the status of the set_raft()-time replay of the committed state
+    // machine. Written once by set_raft() before the server starts serving;
+    // read by every handler as a fail-closed gate. Default ok means "no replay
+    // attempted", which is the healthy single-authority / prepare-only case.
+    status replay_failure_;
     // D-A-3: serialises the CAS "check + propose + apply" sequence. The check
     // and the commit used to be two separate critical sections, so two callers
     // presenting the same `cas = N` could both observe `modify_index == N`,
@@ -1194,8 +1199,27 @@ void registry_service::set_raft(raft_node* raft) {
     // (D-A-6: raft.log is opened after the lease, so the replay happens here
     // rather than inside prepare()).
     const status replayed = apply_committed();
-    (void)replayed;
+    impl_->replay_failure_ = replayed;
 }
+
+bool registry_service::replay_ok() const noexcept {
+    return impl_->replay_failure_.ok();
+}
+
+namespace {
+// The single fail-closed gate every production on_* handler passes through.
+// registryd registers these handlers directly (add_raw_method) and never calls
+// start()/dispatch(), so this is the only point common to both the binary and
+// HTTP paths.
+[[nodiscard]] status replay_gate(const registry_service& owner) {
+    if (!owner.replay_ok()) {
+        return status{registry_failure(rpc_code::failed_precondition,
+                                       "registry: state-machine replay failed",
+                                       "replay_failed")};
+    }
+    return status{};
+}
+} // namespace
 
 // --- Handlers -----------------------------------------------------------------
 
@@ -1386,6 +1410,9 @@ status registry_service::on_register(void* self, const call_envelope& /*envelope
                                      span<const std::byte> body, buffer& response,
                                      rpc::call_context&) {
     auto* owner = static_cast<registry_service*>(self);
+    if (const status gated = replay_gate(*owner); !gated.ok()) {
+        return gated;
+    }
     registry_register_request request;
     const status decoded = decode_register_request(body, request);
     if (!decoded.ok()) {
@@ -1555,6 +1582,9 @@ status registry_service::on_deregister(void* self, const call_envelope& /*envelo
                                        span<const std::byte> body, buffer& response,
                                        rpc::call_context&) {
     auto* owner = static_cast<registry_service*>(self);
+    if (const status gated = replay_gate(*owner); !gated.ok()) {
+        return gated;
+    }
     registry_deregister_request request;
     const status decoded = decode_deregister_request(body, request);
     if (!decoded.ok()) {
@@ -1692,6 +1722,9 @@ status registry_service::on_set_state(void* self, const call_envelope& /*envelop
                                       span<const std::byte> body, buffer& response,
                                       rpc::call_context&) {
     auto* owner = static_cast<registry_service*>(self);
+    if (const status gated = replay_gate(*owner); !gated.ok()) {
+        return gated;
+    }
     registry_set_state_request request;
     const status decoded = decode_set_state_request(body, request);
     if (!decoded.ok()) {
@@ -1835,6 +1868,9 @@ status registry_service::on_query(void* self, const call_envelope& /*envelope*/,
                                   span<const std::byte> body, buffer& response,
                                   rpc::call_context&) {
     auto* owner = static_cast<registry_service*>(self);
+    if (const status gated = replay_gate(*owner); !gated.ok()) {
+        return gated;
+    }
     registry_query_request request;
     const status decoded = decode_query_request(body, request);
     if (!decoded.ok()) {
@@ -1880,6 +1916,9 @@ status registry_service::on_next_fence(void* self, const call_envelope& /*envelo
                                        span<const std::byte> body, buffer& response,
                                        rpc::call_context&) {
     auto* owner = static_cast<registry_service*>(self);
+    if (const status gated = replay_gate(*owner); !gated.ok()) {
+        return gated;
+    }
     try {
         return owner->on_next_fence_impl(*owner, body, response);
     } catch (const std::exception& ex) {
@@ -1940,6 +1979,9 @@ status registry_service::on_ping(void* self, const call_envelope& /*envelope*/,
                                  span<const std::byte> body, buffer& response,
                                  rpc::call_context&) {
     auto* owner = static_cast<registry_service*>(self);
+    if (const status gated = replay_gate(*owner); !gated.ok()) {
+        return gated;
+    }
     registry_ping_request request;
     const status decoded = decode_ping_request(body, request);
     if (!decoded.ok()) {
@@ -2012,6 +2054,9 @@ status registry_service::on_kv_get(void* self, const call_envelope& /*envelope*/
                                    span<const std::byte> body, buffer& response,
                                    rpc::call_context&) {
     auto* owner = static_cast<registry_service*>(self);
+    if (const status gated = replay_gate(*owner); !gated.ok()) {
+        return gated;
+    }
     kv_get_request request;
     const status decoded = decode_kv_get_request(body, request);
     if (!decoded.ok()) {
@@ -2059,6 +2104,9 @@ status registry_service::on_kv_put(void* self, const call_envelope& /*envelope*/
                                    span<const std::byte> body, buffer& response,
                                    rpc::call_context&) {
     auto* owner = static_cast<registry_service*>(self);
+    if (const status gated = replay_gate(*owner); !gated.ok()) {
+        return gated;
+    }
     kv_put_request request;
     const status decoded = decode_kv_put_request(body, request);
     if (!decoded.ok()) {
@@ -2117,6 +2165,9 @@ status registry_service::on_kv_cas(void* self, const call_envelope& /*envelope*/
                                    span<const std::byte> body, buffer& response,
                                    rpc::call_context&) {
     auto* owner = static_cast<registry_service*>(self);
+    if (const status gated = replay_gate(*owner); !gated.ok()) {
+        return gated;
+    }
     kv_put_request request;
     const status decoded = decode_kv_put_request(body, request);
     if (!decoded.ok()) {
@@ -2189,6 +2240,9 @@ status registry_service::on_kv_delete(void* self, const call_envelope& /*envelop
                                       span<const std::byte> body, buffer& response,
                                       rpc::call_context&) {
     auto* owner = static_cast<registry_service*>(self);
+    if (const status gated = replay_gate(*owner); !gated.ok()) {
+        return gated;
+    }
     kv_delete_request request;
     const status decoded = decode_kv_delete_request(body, request);
     if (!decoded.ok()) {

@@ -171,6 +171,13 @@ public:
     // is held (D-A-6).
     void set_raft(raft_node* raft);
 
+    // True when the last set_raft() replay of the committed state machine
+    // succeeded. registryd attaches raft via set_raft() and never calls
+    // start(), so this is the signal a daemon can check before serving: false
+    // means the local state machine could not be brought up to the committed
+    // index and every handler will fail closed.
+    [[nodiscard]] bool replay_ok() const noexcept;
+
     // The ACL verdict for a token. Exposed for tests; handlers use it directly.
     // `issued_at` and `has_issued_at` come from the request DTO; a missing
     // issue time is treated as outside the window (fail closed). `now` is the
