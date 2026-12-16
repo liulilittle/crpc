@@ -102,7 +102,8 @@ void hook_lifecycle(const crpc::rpc_error&, void* self) noexcept {
         crpc::diagnostics::set_completion_hook(&hook_lifecycle, expected);
         crpc::diagnostics::on_completion(crpc::rpc_error(crpc::rpc_code::ok));
     }
-    for (volatile int spin = 0; spin < 2000; ++spin) {
+    for (volatile int spin = 0; spin < 2000; ) {
+        spin = spin + 1;
     }
     if (self != expected) {
         g_life_bad.fetch_add(1, std::memory_order_relaxed);

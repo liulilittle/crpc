@@ -1602,6 +1602,12 @@ CRPC_TEST(hbase_rest_redials_after_the_gateway_retires_the_connection) {
 
 // A client backed by one scripted channel. No sockets, so the framing cases below are
 // exact: the whole response is handed to the reader and EOF follows it.
+[[nodiscard]] std::string size_max_hex(int minus = 0) {
+    std::string s(sizeof(std::size_t) * 2, 'f');
+    if (minus) s.back() = static_cast<char>(s.back() - minus);
+    return s;
+}
+
 [[nodiscard]] std::unique_ptr<http::client> client_of(std::string script) {
     http::client_options options;
     options.host = "fake";
@@ -1662,7 +1668,7 @@ CRPC_TEST(chunked_body_limit_overflow_returns_resource_exhausted) {
         "\r\n"
         "1\r\n"
         "A\r\n"
-        "ffffffffffffffff\r\n";
+        + size_max_hex() + "\r\n";
     std::unique_ptr<http::client> link = client_of(script);
     const result<http::response> reply = link->send(http::method::get, "/x", {});
     CRPC_CHECK_FALSE(reply.ok());
@@ -1680,7 +1686,7 @@ CRPC_TEST(chunked_body_limit_overflow_at_three_bytes_is_rejected) {
         "\r\n"
         "3\r\n"
         "ABC\r\n"
-        "fffffffffffffffe\r\n";
+        + size_max_hex(1) + "\r\n";
     std::unique_ptr<http::client> link = client_of(script);
     const result<http::response> reply = link->send(http::method::get, "/x", {});
     CRPC_CHECK_FALSE(reply.ok());
@@ -1730,7 +1736,7 @@ CRPC_TEST(chunked_body_limit_unchanged_for_normal_and_nonwrapping_limits) {
             "HTTP/1.1 200 OK\r\n"
             "Transfer-Encoding: chunked\r\n"
             "\r\n"
-            "ffffffffffffffff\r\n";
+            + size_max_hex() + "\r\n";
         std::unique_ptr<http::client> link = client_of(script);
         const result<http::response> reply = link->send(http::method::get, "/x", {});
         CRPC_CHECK_FALSE(reply.ok());
