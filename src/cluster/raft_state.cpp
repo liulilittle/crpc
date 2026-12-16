@@ -1,10 +1,11 @@
 // CRPC -- G19 step3: Raft persistent state (term / votedFor).
 //
-// The layout is documented in raft_state.hpp and is a contract: 12 bytes of
+// The layout is documented in raft_state.hpp and is a contract: 20 bytes of
 // header followed by exactly `voted_for_len` bytes. Both directions are
 // fail-closed -- `load` refuses anything that is not exactly that shape rather
 // than reading it as a clean zero, because a reset term is the double-vote the
-// persistence exists to prevent.
+// persistence exists to prevent. A legacy v1 file (12-byte header) is migrated
+// to commit_index = 0, never misparsed as a v2 file.
 #include <crpc/cluster/raft_state.hpp>
 
 #include <cstddef>
@@ -24,12 +25,13 @@ namespace {
 // A node id longer than this is not a legitimate vote. The cap bounds what a
 // hostile or corrupted file can make the reader allocate before it validates.
 constexpr u32 kMaxVotedFor = 1024;
-constexpr std::size_t kHeaderSize = sizeof(u64) + sizeof(u32);
+constexpr std::size_t kHeaderSize = sizeof(u64) * 2 + sizeof(u32);
+constexpr std::size_t kV1HeaderSize = sizeof(u64) + sizeof(u32);
 
 } // namespace
 
 fs::path raft_state_store::file_path(const fs::path& state_dir) {
-    return state_dir / "registry.raftstate";
+    return state_dir / "registry.raftstate.v2";
 }
 
 status raft_state_store::load(const fs::path& state_dir,
@@ -37,9 +39,41 @@ status raft_state_store::load(const fs::path& state_dir,
     const fs::path path = file_path(state_dir);
     const auto bytes = fs::read_all_bytes(path);
     if (!bytes.ok()) {
-        // An absent file is a clean "nothing persisted yet"; anything else is
-        // an error the caller must see.
+        // An absent v2 file is a clean "nothing persisted yet"; anything else
+        // is an error the caller must see.
         if (bytes.error().code == rpc_code::not_found) {
+            // A v1 file left by an older binary is migrated conservatively:
+            // keep its term/vote, treat the commit cursor as 0 (the cursor did
+            // not exist in v1, so no commit fact can be recovered from it).
+            const fs::path v1_path = state_dir / "registry.raftstate";
+            const auto v1 = fs::read_all_bytes(v1_path);
+            if (v1.ok()) {
+                const auto& d = v1.value();
+                std::size_t pos = 0;
+                if (d.size() >= kV1HeaderSize) {
+                    raft_persistent_state parsed;
+                    parsed.term = endian::load_le64(d.data() + pos);
+                    pos += sizeof(u64);
+                    const u32 vote_len = endian::load_le32(d.data() + pos);
+                    pos += sizeof(u32);
+                    if (vote_len <= kMaxVotedFor &&
+                        pos + vote_len == d.size()) {
+                        parsed.voted_for.assign(
+                            reinterpret_cast<const char*>(d.data() + pos),
+                            vote_len);
+                        parsed.commit_index = 0;
+                        out = std::move(parsed);
+                        return status{};
+                    }
+                }
+                // A v1 file that exists but is not exactly v1 shape is corrupt;
+                // fail closed rather than read it as term 0.
+                return status(rpc_code::failed_precondition,
+                              "raft state v1 file is corrupt");
+            }
+            if (v1.error().code != rpc_code::not_found) {
+                return v1.error();
+            }
             out = raft_persistent_state{};
             return status{};
         }
@@ -59,6 +93,8 @@ status raft_state_store::load(const fs::path& state_dir,
     }
     raft_persistent_state parsed;
     parsed.term = endian::load_le64(data.data() + pos);
+    pos += sizeof(u64);
+    parsed.commit_index = endian::load_le64(data.data() + pos);
     pos += sizeof(u64);
     const u32 voted_for_len = endian::load_le32(data.data() + pos);
     pos += sizeof(u32);
@@ -107,6 +143,7 @@ status raft_state_store::save(const fs::path& state_dir,
     };
 
     put_u64(value.term);
+    put_u64(value.commit_index);
     put_u32(static_cast<u32>(value.voted_for.size()));
     body.insert(body.end(),
                 reinterpret_cast<const std::byte*>(value.voted_for.data()),

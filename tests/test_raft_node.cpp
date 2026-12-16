@@ -26,9 +26,13 @@
 #include <vector>
 
 #include <crpc/cluster/raft_node.hpp>
+#include <crpc/cluster/raft_command.hpp>
 #include <crpc/cluster/raft_state.hpp>
+#include <crpc/cluster/kv_store.hpp>
 #include <crpc/cluster/registry_log.hpp>
 #include <crpc/cluster/registry_service.hpp>
+#include <crpc/fs/directory.hpp>
+#include <crpc/fs/file.hpp>
 #include <crpc/fs/temp.hpp>
 
 namespace cl = crpc::cluster;
@@ -2213,6 +2217,240 @@ CRPC_TEST(raft_wait_for_commit_uses_injected_clock) {
     if (!committed.ok()) {
         CRPC_CHECK_EQ(rpc_code::unavailable, committed.error().code);
     }
+}
+
+// --- C1: the persisted commit cursor survives a term bump (restart) ---------
+//
+// A single node commits a KV write at term 1. A later election bumps the
+// persisted term to 2 without writing a new log entry. On restart the node must
+// recover the committed cursor from disk (not from the entry's term), so the
+// already-committed kv_put is replayed and the KV value is not lost. This is
+// probe_svc_kv3 codified: before A1, start() left commit=0 and the write was
+// gone forever.
+
+CRPC_TEST(c1_committed_kv_survives_term_bump_restart) {
+    auto state = fs::temp_dir::create(fs::path(), "crpc-c1-kv3-");
+    CRPC_REQUIRE(state.ok());
+    const fs::path log_path = state.value().native() / "raft.log";
+    auto opened = cl::file_registry_log::open(log_path.str());
+    CRPC_REQUIRE(opened.ok());
+    auto log = std::move(opened).value();
+
+    manual_clock clock;
+    cl::raft_config config;
+    config.node_id = "A";
+    config.peers = {};
+    config.election_timeout_min = 40ms;
+    config.election_timeout_max = 60ms;
+
+    // --- incarnation 1: elect, propose one kv_put, commit+apply it.
+    cl::raft_node i1(config, *log, state.value().native(), make_clock(clock));
+    i1.set_send_hook([](const cl::raft_message&) {});
+    CRPC_REQUIRE(i1.start().ok());
+    for (int i = 0; i < 20 && i1.role() != cl::raft_role::leader; ++i) {
+        clock.advance(20ms);
+        i1.tick();
+    }
+    CRPC_REQUIRE(i1.role() == cl::raft_role::leader);
+
+    cl::raft_command cmd;
+    cmd.kind = cl::raft_command_kind::kv_put;
+    cmd.key = "k1";
+    cmd.value.assign(1, std::byte{0x42});
+    std::vector<std::byte> payload;
+    CRPC_REQUIRE(cl::encode_raft_command(cmd, payload).ok());
+    const auto proposed = i1.propose(span<const std::byte>(payload.data(), payload.size()));
+    CRPC_REQUIRE(proposed.ok());
+    CRPC_REQUIRE(i1.commit_index() >= u64{1});
+
+    cl::kv_store store;
+    {
+        cl::registry_service_config sc;
+        sc.state_dir = state.value().native();
+        sc.listen = crpc::endpoint{};
+        sc.kv = &store;
+        sc.raft = &i1;
+        cl::registry_service svc(std::move(sc));
+        crpc::server::builder builder;
+        CRPC_REQUIRE(svc.prepare(builder).ok());
+        CRPC_REQUIRE(svc.apply_committed().ok());
+        const auto got = store.get("k1");
+        CRPC_REQUIRE(got.ok());
+    }
+
+    // --- incarnation 2: a later election bumps the persisted term to 2 while
+    // the log's last entry stays at term 1. Write the term directly: this is the
+    // exact durable state an election that ++term_ but committed nothing leaves.
+    cl::raft_persistent_state bumped;
+    CRPC_REQUIRE(cl::raft_state_store::load(state.value().native(), bumped).ok());
+    bumped.term = bumped.term + 1;
+    CRPC_REQUIRE(cl::raft_state_store::save(state.value().native(), bumped).ok());
+
+    // --- incarnation 3: restart over the same log + state dir. With A1 the
+    // commit cursor is recovered from `bumped.commit_index`, clamped to last.
+    cl::raft_node i3(config, *log, state.value().native(), make_clock(clock));
+    i3.set_send_hook([](const cl::raft_message&) {});
+    CRPC_REQUIRE(i3.start().ok());
+    CRPC_CHECK_EQ(i3.term(), bumped.term);
+    CRPC_CHECK(i3.commit_index() >= u64{1});
+    CRPC_CHECK_EQ(i3.last_log_index(), u64{1});
+
+    cl::kv_store store2;
+    cl::registry_service_config sc2;
+    sc2.state_dir = state.value().native();
+    sc2.listen = crpc::endpoint{};
+    sc2.kv = &store2;
+    sc2.raft = &i3;
+    cl::registry_service svc2(std::move(sc2));
+    crpc::server::builder builder2;
+    CRPC_REQUIRE(svc2.prepare(builder2).ok());
+    CRPC_REQUIRE(svc2.apply_committed().ok());
+    const auto restored = store2.get("k1");
+    CRPC_REQUIRE(restored.ok());
+    CRPC_CHECK_EQ(std::size_t{1}, restored.value().value.size());
+    CRPC_CHECK_EQ(std::byte{0x42}, restored.value().value[0]);
+}
+
+// --- C1 guard: a foreign-term ghost entry is still not adopted --------------
+//
+// The existing d_b5 case pins that a single-node start() must NOT adopt a
+// log entry whose term differs from the persisted term when there is no
+// persisted commit cursor. With A1 the same holds because the v1/absent state
+// carries commit=0: min(0, last)=0. This case is a dedicated guard that would
+// fail if the persisted cursor were ignored in favour of `commit_index_=last`.
+
+CRPC_TEST(c1_ghost_entry_not_adopted_without_persisted_cursor) {
+    auto state = fs::temp_dir::create(fs::path(), "crpc-c1-ghost-");
+    CRPC_REQUIRE(state.ok());
+    const fs::path log_path = state.value().native() / "raft.log";
+    auto opened = cl::file_registry_log::open(log_path.str());
+    CRPC_REQUIRE(opened.ok());
+    auto log = std::move(opened).value();
+
+    cl::log_record rec;
+    rec.kind = cl::log_record_kind::raft_entry;
+    rec.term = 7;
+    rec.index = 1;
+    rec.payload.assign(1, std::byte{0});
+    CRPC_REQUIRE(log->append(rec).ok());
+    CRPC_REQUIRE(log->sync().ok());
+
+    manual_clock clock;
+    cl::raft_config config;
+    config.node_id = "A";
+    config.peers = {};
+    config.election_timeout_min = 40ms;
+    config.election_timeout_max = 60ms;
+    cl::raft_node raft(config, *log, state.value().native(), make_clock(clock));
+    raft.set_send_hook([](const cl::raft_message&) {});
+    CRPC_REQUIRE(raft.start().ok());
+    CRPC_CHECK_EQ(u64{1}, raft.last_log_index());
+    CRPC_CHECK_EQ(u64{0}, raft.commit_index());
+}
+
+// --- C1 boundary: the persisted cursor is clamped to the log tail -----------
+//
+namespace {
+
+// Builds a 3-entry log (term 1) with persisted term 2 and a given commit
+// cursor. start() must set commit_index = min(persisted_commit, last=3): never
+// past the log tail, and never past the cursor into an uncommitted ghost tail.
+void run_commit_boundary_case(fs::temp_dir& state, u64 persisted_commit,
+                              u64 expected_commit) {
+    const fs::path log_path = state.native() / "raft.log";
+    auto opened = cl::file_registry_log::open(log_path.str());
+    CRPC_REQUIRE(opened.ok());
+    auto log = std::move(opened).value();
+
+    for (u64 i = 1; i <= 3; ++i) {
+        cl::log_record rec;
+        rec.kind = cl::log_record_kind::raft_entry;
+        rec.term = 1;
+        rec.index = i;
+        rec.payload.assign(1, std::byte{0});
+        CRPC_REQUIRE(log->append(rec).ok());
+    }
+    CRPC_REQUIRE(log->sync().ok());
+    // Persisted term 2 differs from the entries' term 1, so the old
+    // term-heuristic would leave commit at 0; only the cursor yields a value.
+    cl::raft_persistent_state ps;
+    ps.term = 2;
+    ps.commit_index = persisted_commit;
+    CRPC_REQUIRE(cl::raft_state_store::save(state.native(), ps).ok());
+
+    manual_clock clock;
+    cl::raft_config config;
+    config.node_id = "A";
+    config.peers = {};
+    config.election_timeout_min = 40ms;
+    config.election_timeout_max = 60ms;
+    cl::raft_node raft(config, *log, state.native(), make_clock(clock));
+    raft.set_send_hook([](const cl::raft_message&) {});
+    CRPC_REQUIRE(raft.start().ok());
+    CRPC_REQUIRE(raft.commit_index() <= raft.last_log_index());
+    CRPC_CHECK_EQ(expected_commit, raft.commit_index());
+}
+
+} // namespace
+
+CRPC_TEST(c1_persisted_commit_is_clamped_to_last) {
+    auto state = fs::temp_dir::create(fs::path(), "crpc-c1-clamp-hi-");
+    CRPC_REQUIRE(state.ok());
+    // Cursor beyond the log tail must clamp to last (=3).
+    run_commit_boundary_case(state.value(), 99, 3);
+}
+
+CRPC_TEST(c1_persisted_commit_does_not_commit_ghost_tail) {
+    auto state = fs::temp_dir::create(fs::path(), "crpc-c1-clamp-lo-");
+    CRPC_REQUIRE(state.ok());
+    // Cursor=1 with a ghost tail at 2-3 must commit exactly 1, not the tail.
+    run_commit_boundary_case(state.value(), 1, 1);
+}
+
+// --- C2: a persist failure must roll back the in-memory term/vote -----------
+//
+// An election that cannot persist its term to disk must not leave the node
+// running at the volatile higher term: after the failed election the node must
+// still report its old term, so it never votes twice in a term it only thinks
+// it reached. Compare with `raft_state_store::save()` directly failing with
+// code 9 (not_found) on the same unusable directory.
+
+CRPC_TEST(c2_elect_on_unwritable_dir_rolls_back_term) {
+    auto state = fs::temp_dir::create(fs::path(), "crpc-c2-base-");
+    CRPC_REQUIRE(state.ok());
+    // A state dir whose parent does not exist: every save() fails with
+    // not_found (code 9). This is the probe_persistfail red-evidence scenario.
+    const fs::path unusable = state.value().native() / "no_such_parent_xyz" / "state";
+
+    manual_clock clock;
+    cl::raft_config config;
+    config.node_id = "A";
+    config.peers = {};
+    config.election_timeout_min = 40ms;
+    config.election_timeout_max = 60ms;
+    cl::memory_registry_log log;
+    cl::raft_node raft(config, log, unusable, make_clock(clock));
+    raft.set_send_hook([](const cl::raft_message&) {});
+    // start() reads an absent state file cleanly (term 0); it does not write.
+    CRPC_REQUIRE(raft.start().ok());
+    const u64 term_before = raft.term();
+    CRPC_CHECK_EQ(u64{0}, term_before);
+
+    // Drive the single-node election. With A1+C2 the ++term_ is rolled back
+    // because persist_locked() fails on this directory.
+    for (int i = 0; i < 20; ++i) {
+        clock.advance(20ms);
+        raft.tick();
+    }
+    CRPC_CHECK_EQ(term_before, raft.term());
+    CRPC_CHECK(raft.role() != cl::raft_role::leader);
+
+    // Control: the same store's save() on this directory really fails code 9.
+    cl::raft_persistent_state probe;
+    probe.term = 1;
+    const auto st = cl::raft_state_store::save(unusable, probe);
+    CRPC_CHECK_FALSE(st.ok());
+    CRPC_CHECK_EQ(rpc_code::not_found, st.code());
 }
 
 CRPC_TEST_MAIN()

@@ -63,6 +63,11 @@ status raft_node::start() {
     term_ = persisted.term;
     voted_for_ = persisted.voted_for;
     voted_this_term_ = !voted_for_.empty();
+    // C1/A1: the durable committed apply cursor. The term of the last log entry
+    // is not a proxy for "was this committed": a later election can bump the
+    // persisted term above the entry's term. Only a persisted cursor can tell a
+    // genuinely committed entry from a ghost one.
+    const u64 persisted_commit = persisted.commit_index;
     role_ = raft_role::follower;
     leader_id_.clear();
     commit_index_ = 0;
@@ -85,26 +90,17 @@ status raft_node::start() {
         peer.next_index = last + 1;
         peer.match_index = 0;
     }
-    // A single-node cluster is its own quorum, so nothing on disk can be
-    // uncommitted: there was never another node to withhold a majority. Adopting
-    // the log's last index here is what lets a restarted single node serve reads
-    // and apply its log without waiting for a leader that does not exist.
-    //
-    // But only entries written in THIS term are safe to adopt: an entry whose
-    // term differs from the persisted term was written by a previous (ghost)
-    // incarnation and must not be committed just because this node is alone.
-    // D-B-5: a 3->1 shrink followed by restart must not "ghost-commit" an entry
-    // a quorum never accepted.
+    // A single-node cluster is its own quorum, so anything it committed is
+    // durable: recover the cursor from the persisted state (clamped to the log
+    // tail), not from the last entry's term. A v1/absent state carries commit=0,
+    // so a foreign-term ghost entry is still never adopted (D-B-5).
     //
     // A multi-node node deliberately keeps commit_index at zero. Its own log may
     // hold entries a quorum never accepted, and committing them locally is the
     // exact mistake Raft 5.4.2 forbids; it learns the real value from the
     // leader's next AppendEntries.
     if (can_win_alone()) {
-        const u64 last_term = last_log_term_locked();
-        if (last_term == 0 || last_term == term_) {
-            commit_index_ = last;
-        }
+        commit_index_ = std::min(persisted_commit, last);
     }
     last_heartbeat_ = clock_.read();
     election_deadline_ = last_heartbeat_ +
@@ -254,6 +250,7 @@ status raft_node::persist_locked() const {
     raft_persistent_state value;
     value.term = term_;
     value.voted_for = voted_for_;
+    value.commit_index = commit_index_;
     return raft_state_store::save(state_dir_, value);
 }
 
@@ -262,6 +259,11 @@ void raft_node::become_follower(u64 term, std::string leader) {
     // timeout inside the same term does not un-vote (the node already voted and
     // must not vote again for a different candidate in that term).
     const bool term_changed = term != term_;
+    const u64 old_term = term_;
+    const std::string old_vote = voted_for_;
+    const bool old_voted_this_term = voted_this_term_;
+    const raft_role old_role = role_;
+    const std::string old_leader = leader_id_;
     if (term_changed) {
         voted_for_.clear();
         voted_this_term_ = false;
@@ -273,8 +275,17 @@ void raft_node::become_follower(u64 term, std::string leader) {
     // three values that must survive a restart). A follower that adopts a higher
     // term without persisting it would, after a restart, vote a second time in
     // that term -- which is exactly the split-brain the persistence prevents.
+    // C2: on a persist failure, roll the whole transition back so the node never
+    // advertises a term/vote it could not make durable.
     if (term_changed) {
-        (void)persist_locked();
+        const status persisted = persist_locked();
+        if (!persisted.ok()) {
+            term_ = old_term;
+            voted_for_ = old_vote;
+            voted_this_term_ = old_voted_this_term;
+            role_ = old_role;
+            leader_id_ = old_leader;
+        }
     }
 }
 
@@ -377,25 +388,40 @@ void raft_node::tick() {
             // A single-node cluster has no one to ask: the pre-vote would never
             // be answered and the node would campaign forever.
             if (can_win_alone()) {
+                const u64 old_term = term_;
+                const raft_role old_role = role_;
+                const std::string old_leader = leader_id_;
                 ++term_;
                 become_leader();
-                (void)persist_locked();
-                raft_message beat;
-                beat.kind = raft_message::type::append;
-                beat.term = term_;
-                beat.from = config_.node_id;
-                beat.prev_log_index = log_.last_index();
-                beat.prev_log_term = last_log_term_locked();
-                beat.leader_commit = commit_index_;
-                for (const auto& peer : config_.peers) {
-                    if (peer == config_.node_id) {
-                        continue;
+                const status persisted = persist_locked();
+                if (!persisted.ok()) {
+                    // C2: the ++term_/become_leader transition was not durable;
+                    // undo it and do not emit a heartbeat at the phantom term.
+                    term_ = old_term;
+                    role_ = old_role;
+                    leader_id_ = old_leader;
+                    votes_.clear();
+                    prevote_round_active_ = false;
+                    election_deadline_ =
+                        now + std::chrono::milliseconds(random_election_timeout());
+                } else {
+                    raft_message beat;
+                    beat.kind = raft_message::type::append;
+                    beat.term = term_;
+                    beat.from = config_.node_id;
+                    beat.prev_log_index = log_.last_index();
+                    beat.prev_log_term = last_log_term_locked();
+                    beat.leader_commit = commit_index_;
+                    for (const auto& peer : config_.peers) {
+                        if (peer == config_.node_id) {
+                            continue;
+                        }
+                        raft_message copy = beat;
+                        copy.to = peer;
+                        outbound.push_back(std::move(copy));
                     }
-                    raft_message copy = beat;
-                    copy.to = peer;
-                    outbound.push_back(std::move(copy));
+                    last_heartbeat_ = now;
                 }
-                last_heartbeat_ = now;
             } else {
                 raft_message pre;
                 pre.kind = raft_message::type::prevote;
@@ -472,6 +498,14 @@ void raft_node::handle(const raft_message& msg) {
         // whole point is that a probe must not bump a healthy node's term. Any
         // other message from a higher term is adopted.
         if (msg.kind != raft_message::type::prevote && msg.term > term_) {
+            // C2: snapshot every field this adoption touches so a persist
+            // failure can restore the whole transition, not just the term.
+            const u64 old_term = term_;
+            const std::string old_vote = voted_for_;
+            const bool old_voted_this_term = voted_this_term_;
+            const raft_role old_role = role_;
+            const std::string old_leader = leader_id_;
+            const bool old_has_leader = has_leader_;
             // A higher term always wins, whatever the message is.
             become_follower(msg.term,
                             role_ == raft_role::leader ? std::string{}
@@ -482,7 +516,18 @@ void raft_node::handle(const raft_message& msg) {
             has_leader_ = false;
             voted_for_.clear();
             voted_this_term_ = false;
-            (void)persist_locked();
+            const status persisted = persist_locked();
+            if (!persisted.ok()) {
+                term_ = old_term;
+                voted_for_ = old_vote;
+                voted_this_term_ = old_voted_this_term;
+                role_ = old_role;
+                leader_id_ = old_leader;
+                has_leader_ = old_has_leader;
+                // Do not process this message at the phantom term: suppress the
+                // rest of handle() by returning before the switch.
+                return;
+            }
         }
 
         switch (msg.kind) {
@@ -569,6 +614,9 @@ void raft_node::handle(const raft_message& msg) {
                 // own vote reach the quorum, bypassing the majority
                 // requirement. Clear it before the term increment so the real
                 // election counts only real votes.
+                const u64 old_term = term_;
+                const std::string old_vote = voted_for_;
+                const bool old_voted_this_term = voted_this_term_;
                 votes_.clear();
                 // The PreVote round is over: it has converted to a real
                 // election. A PreVote grant that arrives from here on must not
@@ -577,7 +625,15 @@ void raft_node::handle(const raft_message& msg) {
                 ++term_;
                 voted_for_ = config_.node_id;
                 voted_this_term_ = true;
-                (void)persist_locked();
+                const status persisted = persist_locked();
+                if (!persisted.ok()) {
+                    // C2: undo ++term_/self-vote; no real election may start at
+                    // a term that was never made durable.
+                    term_ = old_term;
+                    voted_for_ = old_vote;
+                    voted_this_term_ = old_voted_this_term;
+                    break;
+                }
                 raft_message vote;
                 vote.kind = raft_message::type::vote;
                 vote.term = term_;
@@ -619,13 +675,23 @@ void raft_node::handle(const raft_message& msg) {
             const bool up_to_date = log_ok_for_vote(msg.prev_log_term_hint,
                                                     msg.prev_log_index);
             if (!voted_this_term_ && up_to_date) {
+                const bool old_voted_this_term = voted_this_term_;
+                const std::string old_vote = voted_for_;
                 voted_this_term_ = true;
                 voted_for_ = msg.from;
-                (void)persist_locked();
-                reply.granted = true;
-                election_deadline_ =
-                    clock_.read() +
-                    std::chrono::milliseconds(random_election_timeout());
+                const status persisted = persist_locked();
+                if (!persisted.ok()) {
+                    // C2: a vote that was not durable must not be advertised.
+                    // Refuse the request and restore the per-term vote record.
+                    voted_this_term_ = old_voted_this_term;
+                    voted_for_ = old_vote;
+                    reply.granted = false;
+                } else {
+                    reply.granted = true;
+                    election_deadline_ =
+                        clock_.read() +
+                        std::chrono::milliseconds(random_election_timeout());
+                }
             } else {
                 reply.granted = false;
             }
@@ -1001,7 +1067,20 @@ result<u64> raft_node::propose(span<const std::byte> payload) {
     // which case this is a no-op.
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        const u64 commit_before = commit_index_;
         advance_commit_locked();
+        // C1/A1: a commit that advanced in memory must be durable before the
+        // proposal is acknowledged. Otherwise a crash between here and the next
+        // election (which bumps term) loses the apply cursor forever. Fail
+        // closed: roll the in-memory cursor back and report the persistence
+        // error, mirroring C2's rollback discipline.
+        if (commit_index_ != commit_before) {
+            const status persisted = persist_locked();
+            if (!persisted.ok()) {
+                commit_index_ = commit_before;
+                return rpc_error(persisted.code(), persisted.message());
+            }
+        }
     }
     return index;
 }

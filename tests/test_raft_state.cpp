@@ -62,7 +62,35 @@ bool write_bytes(const fs::path& p, const std::vector<std::byte>& data) {
 
 // Builds the on-disk shape directly, so a malformed case is not dependent on
 // `save` producing the corruption itself.
+std::vector<std::byte> encode(u64 term, u64 commit_index,
+                              const std::string& voted_for) {
+    std::vector<std::byte> out;
+    const auto put_u32 = [&out](u32 v) {
+        std::byte bytes[sizeof(u32)];
+        endian::store_le32(bytes, v);
+        out.insert(out.end(), bytes, bytes + sizeof(bytes));
+    };
+    const auto put_u64 = [&out](u64 v) {
+        std::byte bytes[sizeof(u64)];
+        endian::store_le64(bytes, v);
+        out.insert(out.end(), bytes, bytes + sizeof(bytes));
+    };
+    put_u64(term);
+    put_u64(commit_index);
+    put_u32(static_cast<u32>(voted_for.size()));
+    out.insert(out.end(), reinterpret_cast<const std::byte*>(voted_for.data()),
+               reinterpret_cast<const std::byte*>(voted_for.data()) +
+                   voted_for.size());
+    return out;
+}
+
 std::vector<std::byte> encode(u64 term, const std::string& voted_for) {
+    return encode(term, 0, voted_for);
+}
+
+// The v1 layout (term + voted_for_len + voted_for) as a file an older binary
+// would have left behind. Used to prove the v1->v2 migration reads commit 0.
+std::vector<std::byte> encode_v1(u64 term, const std::string& voted_for) {
     std::vector<std::byte> out;
     const auto put_u32 = [&out](u32 v) {
         std::byte bytes[sizeof(u32)];
@@ -303,6 +331,84 @@ CRPC_TEST(raft_state_save_leaves_no_temp_file_behind) {
         }
     }
     CRPC_CHECK_EQ(std::size_t{1}, state_files);
+}
+
+// --- raft_state v2: the persisted commit cursor (C1 / A1) --------------------
+//
+// A single node's committed apply cursor must survive a restart even when a
+// later election bumps the term. The carrier is the persisted commit_index;
+// these cases pin that v2 round-trips it, that the format is fail-closed, and
+// that a v1 file migrates conservatively to commit 0.
+
+CRPC_TEST(raft_state_v2_round_trips_commit_index) {
+    state_dir dir("crpc-raft-");
+    CRPC_REQUIRE(dir.valid());
+    const cl::raft_persistent_state value{2, "node-b", 7};
+    CRPC_REQUIRE(cl::raft_state_store::save(dir.root(), value).ok());
+
+    cl::raft_persistent_state out;
+    const auto st = cl::raft_state_store::load(dir.root(), out);
+    CRPC_REQUIRE(st.ok());
+    CRPC_CHECK_EQ(u64{2}, out.term);
+    CRPC_CHECK_EQ(u64{7}, out.commit_index);
+    CRPC_CHECK_EQ(std::string("node-b"), out.voted_for);
+}
+
+CRPC_TEST(raft_state_v1_file_migrates_to_commit_zero) {
+    state_dir dir("crpc-raft-");
+    CRPC_REQUIRE(dir.valid());
+    // An older binary left a v1 file (term + vote, no commit field) under the
+    // legacy name. Migration must keep term/vote but treat the cursor as 0.
+    const fs::path v1_path = dir.root() / "registry.raftstate";
+    const auto body = encode_v1(5, "node-a");
+    CRPC_REQUIRE(write_bytes(v1_path, body));
+
+    cl::raft_persistent_state out;
+    const auto st = cl::raft_state_store::load(dir.root(), out);
+    CRPC_REQUIRE(st.ok());
+    CRPC_CHECK_EQ(u64{5}, out.term);
+    CRPC_CHECK_EQ(std::string("node-a"), out.voted_for);
+    CRPC_CHECK_EQ(u64{0}, out.commit_index);
+}
+
+CRPC_TEST(raft_state_v2_short_header_fails_closed) {
+    state_dir dir("crpc-raft-");
+    CRPC_REQUIRE(dir.valid());
+    const fs::path path = dir.root() / "registry.raftstate.v2";
+    // 19 bytes: less than the 20-byte v2 header (term + commit + len).
+    std::vector<std::byte> body(19, std::byte{0});
+    CRPC_REQUIRE(write_bytes(path, body));
+
+    cl::raft_persistent_state out;
+    out.term = 42;
+    out.commit_index = 99;
+    const auto st = cl::raft_state_store::load(dir.root(), out);
+    CRPC_CHECK_FALSE(st.ok());
+    CRPC_CHECK_EQ(u64{42}, out.term);
+    CRPC_CHECK_EQ(u64{99}, out.commit_index);
+}
+
+CRPC_TEST(raft_state_v2_trailing_bytes_fail_closed) {
+    state_dir dir("crpc-raft-");
+    CRPC_REQUIRE(dir.valid());
+    const fs::path path = dir.root() / "registry.raftstate.v2";
+    std::vector<std::byte> body = encode(3, 4, "node-a");
+    body.push_back(std::byte{0xFF});
+    CRPC_REQUIRE(write_bytes(path, body));
+
+    cl::raft_persistent_state out;
+    const auto st = cl::raft_state_store::load(dir.root(), out);
+    CRPC_CHECK_FALSE(st.ok());
+    if (!st.ok()) {
+        CRPC_CHECK_EQ(rpc_code::failed_precondition, st.code());
+    }
+}
+
+CRPC_TEST(raft_state_v2_file_name_is_stable) {
+    state_dir dir("crpc-raft-");
+    CRPC_REQUIRE(dir.valid());
+    const fs::path path = cl::raft_state_store::file_path(dir.root());
+    CRPC_CHECK(path.filename() == fs::path("registry.raftstate.v2"));
 }
 
 CRPC_TEST_MAIN()
