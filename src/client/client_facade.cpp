@@ -1802,6 +1802,15 @@ bool client::should_retry(client_detail::call_core& core, const rpc_error& error
     return true;
 }
 
+#if defined(CRPC_TESTING)
+bool client::should_retry_for_test(client_detail::call_core& core,
+                                   const rpc_error& error,
+                                   client_detail::failure_origin origin,
+                                   std::chrono::nanoseconds& delay) noexcept {
+    return should_retry(core, error, origin, delay);
+}
+#endif
+
 status client::wait_ready(client_detail::call_core& core) const {
     if (core.done.load(std::memory_order_acquire)) {
         return status{};

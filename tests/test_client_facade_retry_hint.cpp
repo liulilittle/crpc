@@ -9,8 +9,8 @@
 // stays 0), legal values (<= 1h) are converted byte-for-byte as before, and
 // negative/zero hints remain untouched.
 //
-// The test reaches the real product `client::should_retry` through the repo's
-// established `#define private public` seam (see test_log_write_failure.cpp).
+// The test reaches the real product `client::should_retry` through a
+// CRPC_TESTING-only public seam that forwards to the private implementation.
 // It drives the exact product translation unit, so a mutation of the guard in
 // client_facade.cpp is genuinely rebuilt and observed -- this is not a mirror
 // probe. Each case sets `retry_after` directly on rpc_error (the value a
@@ -24,18 +24,7 @@
 
 #include "test_framework.hpp"
 
-#if defined(__clang__)
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wkeyword-macro"
-#endif
-#define private public
-#define protected public
 #include <crpc/client_facade.hpp>
-#undef protected
-#undef private
-#if defined(__clang__)
-#pragma clang diagnostic pop
-#endif
 
 namespace {
 
@@ -88,7 +77,7 @@ std::chrono::nanoseconds hint_delay(crpc::client& cli, std::chrono::milliseconds
     error.retry_after = hint;
 
     std::chrono::nanoseconds delay{-1};
-    const bool retry = cli.should_retry(
+    const bool retry = cli.should_retry_for_test(
         core, error, crpc::failure_origin::remote, delay);
     // The overload code is retryable and idempotent is true, so a retry must be
     // granted. -2 is a sentinel no expected delay equals, so an unexpected

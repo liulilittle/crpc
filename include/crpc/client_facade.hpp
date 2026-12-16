@@ -2016,6 +2016,23 @@ public:
 
     struct impl;
 
+    // TEST-ONLY SEAM. Do not call this from production code.
+    //
+    // Public spelling of `should_retry`, guarded by CRPC_TESTING so a test TU
+    // can reach the product retry decision without `#define private public`.
+    // With that macro MSVC bakes the private access specifier into the mangled
+    // name (AEAA), while the test TU spells the same call QEAA -> LNK2001; the
+    // Itanium ABI ignores access, so gcc built green and hid the mismatch. This
+    // seam is declared and defined public on both sides and simply forwards to
+    // the private implementation, so declaration/definition/use agree on the
+    // same mangling on every compiler.
+#if defined(CRPC_TESTING)
+    [[nodiscard]] bool should_retry_for_test(client_detail::call_core& core,
+                                              const rpc_error& error,
+                                              client_detail::failure_origin origin,
+                                              std::chrono::nanoseconds& delay) noexcept;
+#endif
+
 private:
     friend class builder;
     friend struct client_detail::call_core;

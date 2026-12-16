@@ -925,6 +925,9 @@ _TEST_ONLY_SEAMS = (
      'epoch_store; P-C9.out.txt:17 prod_calls=0'),
     ('set_local_anchor',
      'registry_client.hpp:154 in #if CRPC_TESTING; S3 1afd9cb contract'),
+    ('should_retry_for_test',
+     'client_facade.hpp in #if CRPC_TESTING; D-NEW-TLS-CI-01 public seam '
+     'forwarding to client::should_retry'),
 )
 
 # (ii) Production dual-use / internal-dependency whitelist. These MUST stay
