@@ -138,6 +138,7 @@ public:
     // shutting_down after close().
     status acquire(borrow& out) {
         std::unique_lock<std::mutex> lock(mutex_);
+        std::size_t index = 0;
         for (;;) {
             if (capacity_ == 0) {
                 return status{rpc_code::resource_exhausted,
@@ -148,25 +149,11 @@ public:
                               "object pool has been shut down"};
             }
             if (free_count_ != 0) {
-                const std::size_t index = free_[--free_count_];
-                T* object = object_at(index);
-                try {
-                    new (static_cast<void*>(object)) T();
-                } catch (...) {
-                    // T's constructor threw: restore the slot so the pool
-                    // stays consistent, then let the caller see the error.
-                    free_[free_count_++] = index;
-                    throw;
-                }
-                out.index = index;
-                out.generation = slots_[index].generation;
-                out.object = object;
-                ++in_use_;
-                if (in_use_ > peak_in_use_) {
-                    peak_in_use_ = in_use_;
-                }
-                ++total_acquires_;
-                return status{};
+                // Phase 1 (under lock): consume a slot index. Do NOT run T's
+                // constructor here -- T() is user code and may re-enter a
+                // locked pool method, which would relock mutex_ on this thread.
+                index = free_[--free_count_];
+                break;
             }
             if (!block_on_exhaustion_) {
                 return status{rpc_code::resource_exhausted,
@@ -180,29 +167,93 @@ public:
             cv_.wait(lock);
             --waiting_;
         }
+        // Release the wait-loop lock before running user code; phase 2 and the
+        // exception path re-acquire it below.
+        lock.unlock();
+        // The slot is out of the free list but not yet counted in use, so no
+        // other acquirer can take it. Construct T with the mutex released so a
+        // re-entrant call from T's constructor is safe.
+        T* object = object_at(index);
+        try {
+            new (static_cast<void*>(object)) T();
+        } catch (...) {
+            // T's constructor threw: restore the slot so the pool stays
+            // consistent, then let the caller see the error.
+            std::lock_guard<std::mutex> relock(mutex_);
+            free_[free_count_++] = index;
+            throw;
+        }
+
+        // Phase 2 (under lock): publish the borrow and counters. A close() that
+        // raced with the unlocked construction is noticed here; in that case we
+        // still must destroy the freshly built object, but with the mutex
+        // released, so the re-entrancy guarantee holds on this path too.
+        bool shut_down = false;
+        {
+            std::lock_guard<std::mutex> relock(mutex_);
+            shut_down = closed_;
+            if (!shut_down) {
+                out.index = index;
+                out.generation = slots_[index].generation;
+                out.object = object;
+                ++in_use_;
+                if (in_use_ > peak_in_use_) {
+                    peak_in_use_ = in_use_;
+                }
+                ++total_acquires_;
+            }
+        }
+        if (shut_down) {
+            object->~T();
+            std::lock_guard<std::mutex> relock(mutex_);
+            free_[free_count_++] = index;
+            return status{rpc_code::shutting_down,
+                          "object pool has been shut down"};
+        }
+        return status{};
     }
 
     // Returns a borrowed slot. Validates the token so a double return or a
     // stale handle cannot corrupt the free list. Idempotent failure.
     status return_object(std::size_t index, u64 generation) noexcept {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (index >= capacity_ || slots_ == nullptr) {
-            return status{rpc_code::invalid_argument,
-                          "object pool handle does not name a slot of this pool"};
+        // Phase 1 (under lock): validate the token, take the object pointer and
+        // invalidate the token *before* running user code. Bumping generation
+        // here makes any second return with the old token fail validation, so a
+        // re-entrant destructor cannot cause a second ~T() or a double push.
+        T* dying = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (index >= capacity_ || slots_ == nullptr) {
+                return status{rpc_code::invalid_argument,
+                              "object pool handle does not name a slot of this pool"};
+            }
+            if (slots_[index].generation != generation) {
+                return status{rpc_code::invalid_argument,
+                              "object pool handle is stale: the slot was already returned"};
+            }
+            dying = object_at(index);
+            ++slots_[index].generation;
         }
-        if (slots_[index].generation != generation) {
-            return status{rpc_code::invalid_argument,
-                          "object pool handle is stale: the slot was already returned"};
-        }
-        object_at(index)->~T();
-        ++slots_[index].generation;
-        // free_count_ is bounded by capacity_: this push is the mirror of the
-        // pop that issued the borrow.
-        free_[free_count_++] = index;
-        --in_use_;
-        ++total_releases_;
-        if (waiting_ != 0) {
-            cv_.notify_one();
+
+        // ~T() is user code and may re-enter any locked pool method. It must run
+        // with mutex_ released; MSVC's non-recursive mutex throws EDEADLK on a
+        // same-thread relock, which cannot cross this noexcept boundary.
+        dying->~T();
+
+        // Phase 2 (under lock): publish the slot and bookkeeping. The push is
+        // unconditional: phase 1 already invalidated our own token, and a
+        // re-entrant acquire cannot obtain this slot while ~T() is running, so
+        // nobody else can return it for us.
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            // free_count_ is bounded by capacity_: this push is the mirror of the
+            // pop that issued the borrow.
+            free_[free_count_++] = index;
+            --in_use_;
+            ++total_releases_;
+            if (waiting_ != 0) {
+                cv_.notify_one();
+            }
         }
         return status{};
     }

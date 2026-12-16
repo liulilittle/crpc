@@ -2,7 +2,9 @@
 #include <crpc/memory/object_pool.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <thread>
 
@@ -52,6 +54,47 @@ struct alignas(64) over_align {
 bool is_aligned_to(const void* p, std::size_t alignment) {
     return reinterpret_cast<std::uintptr_t>(p) % alignment == 0;
 }
+
+// A pooled type that, on destruction, re-enters a set of pool methods. Each of
+// these methods acquires the pool's non-recursive mutex, so before the fix the
+// re-entrant call throws std::system_error(EDEADLK) across a noexcept boundary
+// and terminates the process. After the two-phase fix, destruction runs with
+// the mutex released, so every call below must succeed.
+struct reentrant_node {
+    object_pool<reentrant_node>* back = nullptr;
+    std::function<void()> on_destroy;
+    std::atomic<int>* dtor_calls = nullptr;
+    ~reentrant_node() noexcept {
+        if (dtor_calls != nullptr) {
+            dtor_calls->fetch_add(1);
+        }
+        if (on_destroy) {
+            on_destroy();
+        }
+    }
+};
+
+// A pooled type whose constructor obtains a pool back-pointer through a global
+// and re-enters a locked pool method. This is the construction-path twin of the
+// destructor defect: stock acquire() placement-new-constructs T under mutex_.
+struct ctor_reentrant_node {
+    static object_pool<ctor_reentrant_node>* back;
+    static std::atomic<int>* ctor_calls;
+    static std::atomic<int>* reentry_code;
+    ctor_reentrant_node() noexcept {
+        if (ctor_calls != nullptr) {
+            ctor_calls->fetch_add(1);
+        }
+        if (back != nullptr && reentry_code != nullptr) {
+            (void)back->total_releases(); // locked method: relocks mutex_
+            reentry_code->store(1);
+        }
+    }
+    ~ctor_reentrant_node() noexcept = default;
+};
+object_pool<ctor_reentrant_node>* ctor_reentrant_node::back = nullptr;
+std::atomic<int>* ctor_reentrant_node::ctor_calls = nullptr;
+std::atomic<int>* ctor_reentrant_node::reentry_code = nullptr;
 
 } // namespace
 
@@ -334,6 +377,169 @@ CRPC_TEST(pool_respects_object_alignment) {
         CRPC_CHECK(is_aligned_to(h.get(), alignof(over_align)));
         CRPC_CHECK_EQ(7, h->x);
     }
+}
+
+CRPC_TEST(pool_reentrant_destructor_calls_locked_methods) {
+    // Regression for the held-lock destructor deadlock: before the two-phase
+    // fix, the first of these re-entrant calls threw system_error(EDEADLK)
+    // across a noexcept boundary and terminated the process. After the fix the
+    // destructor runs with the mutex released, so all of them must succeed.
+    object_pool<reentrant_node> pool(object_pool<reentrant_node>::options{2, false});
+    std::atomic<int> dtors{0};
+    std::atomic<int> reentered{0};
+    {
+        object_pool<reentrant_node>::handle h = pool.acquire().value();
+        CRPC_REQUIRE(h.valid());
+        h->dtor_calls = &dtors;
+        h->on_destroy = [&]() {
+            reentered.fetch_add(1);
+            (void)pool.total_releases();
+            (void)pool.total_acquires();
+            (void)pool.in_use();
+            (void)pool.available();
+            (void)pool.peak_in_use();
+            (void)pool.is_closed();
+            (void)pool.capacity();
+        };
+    } // handle destructor -> state::return_object -> ~reentrant_node()
+    CRPC_CHECK_EQ(1, dtors.load());
+    CRPC_CHECK_EQ(1, reentered.load());
+    CRPC_CHECK_EQ(static_cast<std::size_t>(0), pool.in_use());
+    CRPC_CHECK_EQ(static_cast<std::size_t>(2), pool.available());
+    CRPC_CHECK_EQ(static_cast<std::uint64_t>(1), pool.total_acquires());
+    CRPC_CHECK_EQ(static_cast<std::uint64_t>(1), pool.total_releases());
+}
+
+CRPC_TEST(pool_reentrant_destructor_stale_token_is_rejected) {
+    // Detects the "generation bumped too late" mutation. state::return_object
+    // must invalidate the borrowed token *before* it runs ~T(), so a re-entrant
+    // release using the same (now stale) token is rejected and cannot cause a
+    // second destructor call or a second freelist push.
+    object_pool_detail::state<reentrant_node> st(2, false);
+    object_pool_detail::state<reentrant_node>::borrow b;
+    CRPC_REQUIRE(st.acquire(b).ok());
+
+    std::atomic<int> dtors{0};
+    std::atomic<int> rejected{0};
+    std::atomic<bool> already_reentered{false};
+    b.object->dtor_calls = &dtors;
+    b.object->on_destroy = [&]() {
+        if (already_reentered.exchange(true)) {
+            return; // break the mutation's recursion; still observe double dtor
+        }
+        status s = st.return_object(b.index, b.generation);
+        if (!s.ok() && s.code() == rpc_code::invalid_argument) {
+            rejected.fetch_add(1);
+        }
+    };
+
+    CRPC_CHECK(st.return_object(b.index, b.generation).ok());
+    CRPC_CHECK_EQ(1, dtors.load());
+    CRPC_CHECK_EQ(1, rejected.load());
+    CRPC_CHECK_EQ(static_cast<std::size_t>(0), st.in_use());
+    CRPC_CHECK_EQ(static_cast<std::uint64_t>(1), st.total_releases());
+}
+
+CRPC_TEST(pool_reentrant_destructor_nonblocking_acquire_is_exhausted) {
+    // capacity=1, non-blocking: during ~T() the slot must NOT be back in the
+    // free list yet, so a re-entrant acquire() reports resource_exhausted
+    // (code 13) instead of reconstructing T over the dying object.
+    object_pool<reentrant_node> pool(object_pool<reentrant_node>::options{1, false});
+    std::atomic<int> dtors{0};
+    std::atomic<int> reentry_code{0};
+    {
+        object_pool<reentrant_node>::handle h = pool.acquire().value();
+        CRPC_REQUIRE(h.valid());
+        h->dtor_calls = &dtors;
+        h->on_destroy = [&]() {
+            result<object_pool<reentrant_node>::handle> r = pool.acquire();
+            reentry_code.store(static_cast<int>(r.code()));
+        };
+    }
+    CRPC_CHECK_EQ(1, dtors.load());
+    CRPC_CHECK_EQ(static_cast<int>(rpc_code::resource_exhausted), reentry_code.load());
+    CRPC_CHECK_EQ(static_cast<std::size_t>(0), pool.in_use());
+    CRPC_CHECK_EQ(static_cast<std::size_t>(1), pool.available());
+    CRPC_CHECK_EQ(static_cast<std::uint64_t>(1), pool.total_releases());
+
+    // The slot is reusable after the destructor completed.
+    object_pool<reentrant_node>::handle again = pool.acquire().value();
+    CRPC_CHECK(again.valid());
+    again->on_destroy = nullptr;
+    again->dtor_calls = nullptr;
+}
+
+CRPC_TEST(pool_reentrant_destructor_wakes_blocked_waiter) {
+    // The slot is pushed to the free list and notify_one() fires in phase 2,
+    // after ~T() has re-entered the pool. The external waiter must still be
+    // woken exactly once, with no double destruction.
+    object_pool<reentrant_node> pool(object_pool<reentrant_node>::options{1, true});
+    std::atomic<int> dtors{0};
+    std::atomic<bool> reentered{false};
+    {
+        object_pool<reentrant_node>::handle h = pool.acquire().value();
+        CRPC_REQUIRE(h.valid());
+        h->dtor_calls = &dtors;
+        h->on_destroy = [&]() {
+            reentered.store(true);
+            (void)pool.total_releases();
+        };
+
+        std::atomic<bool> waiter_started{false};
+        std::atomic<bool> waiter_done{false};
+        std::atomic<bool> waiter_ok{false};
+        std::thread waiter([&]() {
+            waiter_started.store(true);
+            result<object_pool<reentrant_node>::handle> r = pool.acquire();
+            waiter_ok.store(r.ok());
+            if (r.ok()) {
+                object_pool<reentrant_node>::handle h2 = std::move(r.value());
+                h2->on_destroy = nullptr;
+                h2->dtor_calls = nullptr;
+            }
+            waiter_done.store(true);
+        });
+        CRPC_REQUIRE(crpc_test::wait_for([&]() { return waiter_started.load(); }, 5000));
+        // Give the waiter time to park on the condition variable.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CRPC_CHECK_FALSE(waiter_done.load());
+        CRPC_CHECK(h.release().ok());
+        CRPC_CHECK(crpc_test::wait_for([&]() { return waiter_done.load(); }, 5000));
+        waiter.join();
+        CRPC_CHECK(waiter_ok.load());
+        CRPC_CHECK(reentered.load());
+    }
+    CRPC_CHECK_EQ(1, dtors.load());
+    CRPC_CHECK_EQ(static_cast<std::size_t>(0), pool.in_use());
+    CRPC_CHECK_EQ(static_cast<std::uint64_t>(2), pool.total_acquires());
+    // h was released explicitly, the waiter's h2 was returned by its destructor.
+    CRPC_CHECK_EQ(static_cast<std::uint64_t>(2), pool.total_releases());
+}
+
+CRPC_TEST(pool_reentrant_constructor_calls_locked_methods) {
+    // Construction-path twin: acquire() placement-new-constructs T under the
+    // pool mutex. Before the symmetric two-phase fix, T's constructor calling
+    // a locked pool method threw EDEADLK across a noexcept boundary.
+    object_pool<ctor_reentrant_node> pool(
+        object_pool<ctor_reentrant_node>::options{2, false});
+    std::atomic<int> ctor_calls{0};
+    std::atomic<int> reentry_code{0};
+    ctor_reentrant_node::back = &pool;
+    ctor_reentrant_node::ctor_calls = &ctor_calls;
+    ctor_reentrant_node::reentry_code = &reentry_code;
+    {
+        object_pool<ctor_reentrant_node>::handle h = pool.acquire().value();
+        CRPC_CHECK(h.valid());
+    }
+    ctor_reentrant_node::back = nullptr;
+    ctor_reentrant_node::ctor_calls = nullptr;
+    ctor_reentrant_node::reentry_code = nullptr;
+    CRPC_CHECK_EQ(1, ctor_calls.load());
+    CRPC_CHECK_EQ(1, reentry_code.load());
+    CRPC_CHECK_EQ(static_cast<std::size_t>(0), pool.in_use());
+    CRPC_CHECK_EQ(static_cast<std::size_t>(2), pool.available());
+    CRPC_CHECK_EQ(static_cast<std::uint64_t>(1), pool.total_acquires());
+    CRPC_CHECK_EQ(static_cast<std::uint64_t>(1), pool.total_releases());
 }
 
 CRPC_TEST_MAIN()
