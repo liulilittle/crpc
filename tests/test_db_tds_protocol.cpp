@@ -160,7 +160,7 @@ void put_le16_vec(std::vector<std::byte>& out, std::uint16_t value) {
     out.push_back(static_cast<std::byte>((value >> 8) & 0xffu));
 }
 
-void put_le32_vec(std::vector<std::byte>& out, std::uint32_t value) {
+[[maybe_unused]] void put_le32_vec(std::vector<std::byte>& out, std::uint32_t value) {
     for (int i = 0; i < 4; ++i) {
         out.push_back(static_cast<std::byte>((value >> (8 * i)) & 0xffu));
     }
@@ -174,7 +174,7 @@ void put_be32_vec(std::vector<std::byte>& out, std::uint32_t value) {
 
 // One COLMETADATA column. NVARCHAR (0xE7) carries a 2-byte max length plus a
 // five-byte collation; fixed-width types carry no type-specific bytes.
-void put_oom_colmeta(std::vector<std::byte>& out, std::uint8_t type,
+[[maybe_unused]] void put_oom_colmeta(std::vector<std::byte>& out, std::uint8_t type,
                      std::string_view name, std::uint16_t max_length = 0) {
     out.push_back(static_cast<std::byte>(token_type::colmetadata));
     put_le16_vec(out, 1);
