@@ -1117,6 +1117,7 @@ private:
             write_completion_ = nullptr;
             borrowed_plaintext_ = span<const std::byte>();
             write_buffer_base_ = 0;
+            write_drive_again_ = false;
             result = io_result{{}, 0};
             return;
         }
@@ -1158,7 +1159,13 @@ private:
                 borrowed_plaintext_ = span<const std::byte>();
                 write_length_ = 0;
                 write_offset_ = 0;
+                write_drive_again_ = false;
                 result = io_result{{}, total};
+            } else {
+                // More records remain. Flag it so a successful transport
+                // completion can re-drive try_write_locked() for the next
+                // record without waiting for an unrelated read-side event.
+                write_drive_again_ = true;
             }
         } else if (written > 0) {
             // Partial-write mode is deliberately not enabled, so a positive
@@ -1269,6 +1276,7 @@ private:
         }
         state_ = state::failed;
         error_ = ec;
+        write_drive_again_ = false;
     }
 
     void deliver_eof() noexcept {
@@ -1438,6 +1446,12 @@ private:
                 // A successful sink completion must account for every byte.
                 fail_locked(make_error_code(tls_errc::ssl_protocol_error));
                 need_drive = true;
+            } else if (write_drive_again_ && write_completion_ != nullptr) {
+                // A multi-record write still has unwritten plaintext. Consume
+                // the flag so a single successful completion re-drives exactly
+                // one more record; try_write_locked() re-arms it if any remain.
+                write_drive_again_ = false;
+                need_drive = true;
             }
         }
 
@@ -1486,6 +1500,11 @@ private:
     std::size_t write_length_ = 0;
     std::size_t write_offset_ = 0;
     completion* write_completion_ = nullptr;
+    // Set in try_write_locked() when a record was written but the write still
+    // has unwritten bytes. A successful transport completion consumes it to
+    // re-drive try_write_locked() for the next record (C1). Private impl field:
+    // no public ABI change.
+    bool write_drive_again_ = false;
 
     std::array<std::byte, k_read_chunk> scratch_{};
     std::vector<std::byte> plaintext_pending_;
