@@ -214,6 +214,54 @@ CRPC_TEST(ws_handshake_client_validates_response) {
     CRPC_CHECK_FALSE(validate_upgrade_response(bad_accept, key).ok());
 }
 
+CRPC_TEST(ws_handshake_ws01_rejects_unsolicited_extension_in_101) {
+    const std::string key = "dGhlIHNhbXBsZSBub25jZQ==";
+    http::response resp = make_upgrade_response(key);
+    resp.headers.add("Sec-WebSocket-Extensions", "permessage-deflate");
+    CRPC_CHECK_FALSE(validate_upgrade_response(resp, key).ok());
+}
+
+CRPC_TEST(ws_handshake_ws01_rejects_unsolicited_protocol_in_101) {
+    const std::string key = "dGhlIHNhbXBsZSBub25jZQ==";
+    http::response resp = make_upgrade_response(key);
+    resp.headers.add("Sec-WebSocket-Protocol", "chat");
+    CRPC_CHECK_FALSE(validate_upgrade_response(resp, key).ok());
+}
+
+CRPC_TEST(ws_handshake_ws01_rejects_both_unsolicited_headers_in_101) {
+    const std::string key = "dGhlIHNhbXBsZSBub25jZQ==";
+    http::response resp = make_upgrade_response(key);
+    resp.headers.add("Sec-WebSocket-Extensions", "permessage-deflate");
+    resp.headers.add("Sec-WebSocket-Protocol", "chat");
+    CRPC_CHECK_FALSE(validate_upgrade_response(resp, key).ok());
+}
+
+CRPC_TEST(ws_handshake_ws02_rejects_http_1_0_upgrade_request) {
+    http::request req = make_valid_client_request(sixteen_byte_key());
+    req.version = http::http_version::http_1_0;
+    CRPC_CHECK_FALSE(validate_upgrade_request(req).ok());
+}
+
+CRPC_TEST(ws_handshake_ws02_rejects_http_2_upgrade_request) {
+    http::request req = make_valid_client_request(sixteen_byte_key());
+    req.version = http::http_version::http_2;
+    CRPC_CHECK_FALSE(validate_upgrade_request(req).ok());
+}
+
+CRPC_TEST(ws_handshake_ws_accepts_conforming_101_without_option_headers) {
+    const std::string key = "dGhlIHNhbXBsZSBub25jZQ==";
+    const http::response resp = make_upgrade_response(key);
+    CRPC_CHECK(resp.version == http::http_version::http_1_1);
+    CRPC_CHECK(validate_upgrade_response(resp, key).ok());
+}
+
+CRPC_TEST(ws_handshake_ws_accepts_conforming_http_1_1_get_request) {
+    http::request req = make_valid_client_request(sixteen_byte_key());
+    req.version = http::http_version::http_1_1;
+    const result<std::string> out = validate_upgrade_request(req);
+    CRPC_CHECK(out.ok());
+}
+
 CRPC_TEST(ws_handshake_validates_missing_version_field) {
     http::request req = make_valid_client_request(sixteen_byte_key());
     // A request without Sec-WebSocket-Version is rejected as well; build one by

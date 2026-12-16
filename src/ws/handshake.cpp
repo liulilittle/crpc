@@ -104,6 +104,10 @@ http::request make_upgrade_request(std::string_view host, std::string_view path,
 }
 
 result<std::string> validate_upgrade_request(const http::request& req) {
+    if (req.version != http::http_version::http_1_1) {
+        return rpc_error{rpc_code::invalid_argument,
+                         "a WebSocket upgrade requires HTTP/1.1 or later"};
+    }
     if (req.method != http::method::get) {
         return rpc_error{rpc_code::invalid_argument,
                          "a WebSocket upgrade must be a GET request"};
@@ -161,6 +165,11 @@ status validate_upgrade_response(const http::response& resp, std::string_view ke
     if (accept == nullptr || trim_ows(*accept) != compute_accept(key)) {
         return status{rpc_code::protocol_error,
                       "Sec-WebSocket-Accept does not match the request key"};
+    }
+    if (resp.headers.contains("sec-websocket-extensions") ||
+        resp.headers.contains("sec-websocket-protocol")) {
+        return status{rpc_code::protocol_error,
+                      "a 101 response must not carry unsolicited extensions or subprotocols"};
     }
     return status{};
 }
