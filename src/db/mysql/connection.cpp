@@ -471,6 +471,8 @@ status connection::authenticate(const handshake& greeting) {
     bool requesting_public_key = false;
 
     for (;;) {
+        const bool expecting_key = requesting_public_key;
+        requesting_public_key = false;
         std::vector<std::byte> reply;
         const status read = read_message(reply);
         if (!read) {
@@ -604,8 +606,10 @@ status connection::authenticate(const handshake& greeting) {
                 requesting_public_key = true;
                 continue;
             }
-            if (requesting_public_key) {
-                requesting_public_key = false;
+            if (expecting_key) {
+                // Consumed at the loop top; no stale flag can survive an early
+                // exit (fast-auth 0x03 or an auth-switch) between the 0x02
+                // request and this key reply.
                 // Strip the 0x01 marker, then any trailing NUL or padding
                 // whitespace around the PEM text.
                 std::string pem;
