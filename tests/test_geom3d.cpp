@@ -564,6 +564,96 @@ CRPC_TEST(geom3d_polyhedron_halfspace_contains_and_ray) {
     CRPC_CHECK_FALSE(empty.contains(vec3(0.0f, 0.0f, 0.0f)));
 }
 
+CRPC_TEST(geom3d_polyhedron_ray_behind_and_boundaries) {
+    const geom::convex_polyhedron front =
+        box_polyhedron(vec3(-1.0f, -2.0f, -3.0f), vec3(1.0f, 2.0f, 3.0f));
+    const geom::convex_polyhedron behind =
+        box_polyhedron(vec3(-10.0f, -1.0f, -1.0f), vec3(-5.0f, 1.0f, 1.0f));
+
+    // A box wholly behind the ray origin must miss, never report t=0.
+    const geom::ray3 behind_ray{vec3(0.0f, 0.0f, 0.0f),
+                                vec3(1.0f, 0.0f, 0.0f), 30.0f};
+    const auto behind_hit = geom::ray3_polyhedron_hit(behind_ray, behind);
+    CRPC_CHECK_FALSE(behind_hit.ok());
+    if (!behind_hit.ok()) {
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::not_found),
+                      static_cast<int>(behind_hit.error().code));
+    }
+    CRPC_CHECK_FALSE(geom::intersects(behind_ray, behind));
+    CRPC_CHECK_FALSE(geom::ray3_aabb_hit(behind_ray, behind.bounds()).ok());
+
+    // Forward hit keeps t=9 and reports intersection through the wrapper.
+    const geom::ray3 front_ray{vec3(-10.0f, 0.0f, 0.0f),
+                               vec3(1.0f, 0.0f, 0.0f), 30.0f};
+    const auto front_hit = geom::ray3_polyhedron_hit(front_ray, front);
+    CRPC_CHECK(front_hit.ok());
+    if (front_hit.ok()) {
+        CRPC_CHECK(close(front_hit.value(), 9.0f));
+    }
+    CRPC_CHECK(geom::intersects(front_ray, front));
+
+    // Origin inside or on a face of the box yields t=0, not a miss.
+    const geom::ray3 inside_ray{vec3(0.0f, 0.0f, 0.0f),
+                                vec3(1.0f, 0.0f, 0.0f), 30.0f};
+    const auto inside_hit = geom::ray3_polyhedron_hit(inside_ray, front);
+    CRPC_CHECK(inside_hit.ok());
+    if (inside_hit.ok()) {
+        CRPC_CHECK(close(inside_hit.value(), 0.0f));
+    }
+    const geom::ray3 face_ray{vec3(1.0f, 0.0f, 0.0f),
+                              vec3(1.0f, 0.0f, 0.0f), 30.0f};
+    const auto face_hit = geom::ray3_polyhedron_hit(face_ray, front);
+    CRPC_CHECK(face_hit.ok());
+    if (face_hit.ok()) {
+        CRPC_CHECK(close(face_hit.value(), 0.0f));
+    }
+    CRPC_CHECK(geom::intersects(face_ray, front));
+
+    // max_length boundary: exactly reaching the hit distance still hits,
+    // stopping short misses.
+    const geom::ray3 exact_ray{vec3(-10.0f, 0.0f, 0.0f),
+                               vec3(1.0f, 0.0f, 0.0f), 9.0f};
+    const auto exact_hit = geom::ray3_polyhedron_hit(exact_ray, front);
+    CRPC_CHECK(exact_hit.ok());
+    if (exact_hit.ok()) {
+        CRPC_CHECK(close(exact_hit.value(), 9.0f));
+    }
+    const geom::ray3 short_ray{vec3(-10.0f, 0.0f, 0.0f),
+                               vec3(1.0f, 0.0f, 0.0f), 8.0f};
+    const auto short_hit = geom::ray3_polyhedron_hit(short_ray, front);
+    CRPC_CHECK_FALSE(short_hit.ok());
+    if (!short_hit.ok()) {
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::not_found),
+                      static_cast<int>(short_hit.error().code));
+    }
+
+    // Segment behind the box must miss; a crossing segment reports the
+    // analytic fraction (hit at x=-1 from x=-10 over a length of 20 => 0.45).
+    const geom::segment3 behind_seg{vec3(0.0f, 0.0f, 0.0f),
+                                    vec3(5.0f, 0.0f, 0.0f)};
+    const auto behind_seg_hit = geom::segment3_polyhedron_hit(behind_seg, behind);
+    CRPC_CHECK_FALSE(behind_seg_hit.ok());
+    if (!behind_seg_hit.ok()) {
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::not_found),
+                      static_cast<int>(behind_seg_hit.error().code));
+    }
+    const geom::segment3 crossing{vec3(-10.0f, 0.0f, 0.0f),
+                                  vec3(10.0f, 0.0f, 0.0f)};
+    const auto crossing_hit = geom::segment3_polyhedron_hit(crossing, front);
+    CRPC_CHECK(crossing_hit.ok());
+    if (crossing_hit.ok()) {
+        CRPC_CHECK(close(crossing_hit.value(), 0.45f));
+    }
+
+    // The infinite line still reports the nearest face behind the origin.
+    const geom::line3 infinite{vec3(0.0f, 0.0f, 0.0f), vec3(1.0f, 0.0f, 0.0f)};
+    const auto line_hit = geom::line3_polyhedron_hit(infinite, behind);
+    CRPC_CHECK(line_hit.ok());
+    if (line_hit.ok()) {
+        CRPC_CHECK(close(line_hit.value(), -5.0f));
+    }
+}
+
 // --- 3D ray / line / segment -------------------------------------------------
 
 CRPC_TEST(geom3d_ray_sphere_plane_and_analytic_oracle) {

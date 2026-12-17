@@ -478,7 +478,7 @@ result<real> ray3_polyhedron_hit(const ray3& r,
             tmax = std::min(tmax, t);
         }
     }
-    if (tmax < tmin - 1e-9) {
+    if (tmax < tmin - 1e-9 || tmax < -static_cast<double>(k_epsilon)) {
         return miss("ray misses the polyhedron");
     }
     const double t = tmin >= 0.0 ? tmin : 0.0;
