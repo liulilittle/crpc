@@ -427,6 +427,9 @@ result<resp_value> client::impl::execute_over_pool(resp_protocol protocol,
     command_channel channel(*guard.conn);
     channel.set_protocol(protocol);
     result<resp_value> reply = channel.execute(cmd);
+    if (!reply) {
+        guard.conn->close();
+    }
     const status settled = settle_switch(reply, state);
     if (!settled.ok()) {
         return rpc_error{settled.code(), settled.message()};
@@ -449,6 +452,7 @@ result<std::vector<resp_value>> client::impl::execute_batch_over_pool(
     channel.set_protocol(protocol);
     result<std::vector<resp_value>> replies = channel.execute_batch(commands);
     if (!replies.ok()) {
+        guard.conn->close();
         result<resp_value> folded =
             rpc_error{replies.code(), replies.error().message};
         const status settled = settle_switch(folded, state);
@@ -474,6 +478,9 @@ status client::connect() {
     command_channel channel(*conn);
     channel.set_protocol(impl_->opts.protocol);
     result<resp_value> reply = channel.execute(resp_command{"PING"});
+    if (!reply) {
+        conn->close();
+    }
     impl_->release_connection(std::move(conn));
     const status settled = impl_->settle_switch(reply, state);
     if (!settled.ok()) {

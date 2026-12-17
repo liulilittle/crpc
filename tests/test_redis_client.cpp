@@ -42,14 +42,17 @@ namespace {
 struct scripted_reply {
     std::vector<std::string> chunks;
     std::chrono::milliseconds delay{0};
+    std::vector<std::string> tail;
+    std::chrono::milliseconds tail_delay{0};
 };
 
 using server_handler = std::function<scripted_reply(const crpc::redis::command&)>;
 
 class fake_redis_server final : public crpc::io::source {
 public:
-    fake_redis_server(crpc::connection* conn, server_handler handler)
-        : conn_(conn), handler_(std::move(handler)) {
+    fake_redis_server(crpc::connection* conn, server_handler handler,
+                      std::atomic<int>* written)
+        : conn_(conn), handler_(std::move(handler)), written_(written) {
         conn_->bind_source(this);
     }
 
@@ -92,13 +95,22 @@ public:
                     continue;
                 }
                 scripted_reply reply = handler_(cmd);
-                if (reply.delay.count() > 0) {
+                if (reply.delay.count() > 0 || !reply.tail.empty()) {
                     workers_.emplace_back([this, reply = std::move(reply)]() {
                         try {
-                            std::this_thread::sleep_for(reply.delay);
+                            if (reply.delay.count() > 0) {
+                                std::this_thread::sleep_for(reply.delay);
+                            }
                             for (const std::string& chunk : reply.chunks) {
                                 write_chunk(chunk);
                             }
+                            if (!reply.tail.empty()) {
+                                std::this_thread::sleep_for(reply.tail_delay);
+                                for (const std::string& chunk : reply.tail) {
+                                    write_chunk(chunk);
+                                }
+                            }
+                            written_->fetch_add(1, std::memory_order_release);
                         } catch (...) {
                         }
                     });
@@ -106,6 +118,7 @@ public:
                     for (const std::string& chunk : reply.chunks) {
                         write_chunk(chunk);
                     }
+                    written_->fetch_add(1, std::memory_order_release);
                 }
             }
         } catch (...) {
@@ -140,6 +153,7 @@ private:
     crpc::connection* conn_;
     server_handler handler_;
     crpc::redis::resp_parser parser_;
+    std::atomic<int>* written_;
     std::vector<std::thread> workers_;
 };
 
@@ -157,7 +171,8 @@ public:
 
     void on_accept(std::unique_ptr<crpc::connection> conn) noexcept override {
         try {
-            auto server = std::make_unique<fake_redis_server>(conn.get(), factory_());
+            auto server = std::make_unique<fake_redis_server>(conn.get(), factory_(),
+                                                              &written_);
             servers_.push_back(std::move(server));
             conns_.push_back(std::move(conn));
         } catch (...) {
@@ -166,8 +181,13 @@ public:
 
     std::size_t accepts() const noexcept { return servers_.size(); }
 
+    int written_total() const noexcept {
+        return written_.load(std::memory_order_acquire);
+    }
+
 private:
     std::function<server_handler()> factory_;
+    std::atomic<int> written_{0};
     // `conns_` is declared before `servers_` so the reverse destruction order
     // destroys each server (which unbinds from its connection) before the
     // connection it points at.
@@ -436,6 +456,196 @@ CRPC_TEST(client_transport_error_fails_the_result) {
     // failure (the exact code depends on whether the reconnect backoff window
     // has elapsed, hence the retryable check rather than a fixed code).
     CRPC_CHECK(crpc::is_retryable(reply.code()));
+}
+
+// --- failure paths drop the pooled connection --------------------------------
+
+namespace {
+
+crpc::redis::client::options short_timeout_options(const harness& h) {
+    crpc::redis::client::options opts = h.options();
+    opts.pool.connection.operation_timeout = std::chrono::milliseconds(300);
+    return opts;
+}
+
+bool simple_reply_is(const crpc::result<crpc::redis::resp_value>& reply,
+                     const std::string& expected) {
+    if (!reply.ok() || !reply.value().is_simple_string()) {
+        return false;
+    }
+    return reply.value().as_simple_string() == expected;
+}
+
+} // namespace
+
+CRPC_TEST(client_execute_timeout_drops_connection) {
+    harness h([](const crpc::redis::command& cmd) -> scripted_reply {
+        if (cmd.size() > 1 && cmd[1] == "k1") {
+            return {{"+STALE_K1\r\n"}, std::chrono::milliseconds(600)};
+        }
+        return {{"+FRESH_K2\r\n"}, {}};
+    });
+    crpc::redis::client c(short_timeout_options(h), h.backend);
+
+    crpc::result<crpc::redis::resp_value> r1 = c.execute({"GET", "k1"});
+    CRPC_CHECK_FALSE(r1.ok());
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::deadline_exceeded),
+                  static_cast<int>(r1.code()));
+    CRPC_CHECK_EQ(std::size_t{0}, c.total());
+    CRPC_CHECK_FALSE(c.is_open());
+
+    CRPC_CHECK(crpc_test::wait_for(
+        [&h] { return h.server->written_total() >= 1; }, 3000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    crpc::result<crpc::redis::resp_value> r2 = c.execute({"GET", "k2"});
+    CRPC_CHECK(r2.ok());
+    CRPC_CHECK(simple_reply_is(r2, "FRESH_K2"));
+    CRPC_CHECK_EQ(std::size_t{1}, c.total());
+    CRPC_CHECK(h.server->accepts() >= 2);
+}
+
+CRPC_TEST(client_execute_batch_timeout_drops_connection) {
+    harness h([](const crpc::redis::command& cmd) -> scripted_reply {
+        if (cmd.size() > 1 && cmd[1] == "b1") {
+            return {{"+STALE_BATCH\r\n"}, std::chrono::milliseconds(600)};
+        }
+        return {{"+FRESH_K2\r\n"}, {}};
+    });
+    crpc::redis::client c(short_timeout_options(h), h.backend);
+
+    crpc::result<std::vector<crpc::redis::resp_value>> rb =
+        c.execute_batch({crpc::redis::command{"GET", "b1"}});
+    CRPC_CHECK_FALSE(rb.ok());
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::deadline_exceeded),
+                  static_cast<int>(rb.code()));
+    CRPC_CHECK_EQ(std::size_t{0}, c.total());
+    CRPC_CHECK_FALSE(c.is_open());
+
+    CRPC_CHECK(crpc_test::wait_for(
+        [&h] { return h.server->written_total() >= 1; }, 3000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    crpc::result<crpc::redis::resp_value> r2 = c.execute({"GET", "k2"});
+    CRPC_CHECK(r2.ok());
+    CRPC_CHECK(simple_reply_is(r2, "FRESH_K2"));
+    CRPC_CHECK_EQ(std::size_t{1}, c.total());
+    CRPC_CHECK(h.server->accepts() >= 2);
+}
+
+CRPC_TEST(client_connect_ping_timeout_drops_connection) {
+    harness h([](const crpc::redis::command& cmd) -> scripted_reply {
+        if (!cmd.empty() && cmd[0] == "PING") {
+            return {{"+STALE_PING\r\n"}, std::chrono::milliseconds(600)};
+        }
+        return {{"+FRESH_K2\r\n"}, {}};
+    });
+    crpc::redis::client c(short_timeout_options(h), h.backend);
+
+    crpc::status st = c.connect();
+    CRPC_CHECK_FALSE(st.ok());
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::deadline_exceeded),
+                  static_cast<int>(st.code()));
+    CRPC_CHECK_EQ(std::size_t{0}, c.total());
+    CRPC_CHECK_FALSE(c.is_open());
+
+    CRPC_CHECK(crpc_test::wait_for(
+        [&h] { return h.server->written_total() >= 1; }, 3000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    crpc::result<crpc::redis::resp_value> r2 = c.execute({"GET", "k2"});
+    CRPC_CHECK(r2.ok());
+    CRPC_CHECK(simple_reply_is(r2, "FRESH_K2"));
+    CRPC_CHECK_EQ(std::size_t{1}, c.total());
+    CRPC_CHECK(h.server->accepts() >= 2);
+}
+
+CRPC_TEST(client_execute_decode_error_drops_connection) {
+    harness h([](const crpc::redis::command& cmd) -> scripted_reply {
+        if (cmd.size() > 1 && cmd[1] == "d1") {
+            scripted_reply reply;
+            reply.chunks = {"?\r\n"};
+            reply.tail = {"+STALE_DECODE\r\n"};
+            reply.tail_delay = std::chrono::milliseconds(120);
+            return reply;
+        }
+        return {{"+FRESH_K2\r\n"}, {}};
+    });
+    crpc::redis::client c(short_timeout_options(h), h.backend);
+
+    crpc::result<crpc::redis::resp_value> r1 = c.execute({"GET", "d1"});
+    CRPC_CHECK_FALSE(r1.ok());
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::protocol_error),
+                  static_cast<int>(r1.code()));
+    CRPC_CHECK_EQ(std::size_t{0}, c.total());
+    CRPC_CHECK_FALSE(c.is_open());
+
+    CRPC_CHECK(crpc_test::wait_for(
+        [&h] { return h.server->written_total() >= 1; }, 3000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    crpc::result<crpc::redis::resp_value> r2 = c.execute({"GET", "k2"});
+    CRPC_CHECK(r2.ok());
+    CRPC_CHECK(simple_reply_is(r2, "FRESH_K2"));
+    CRPC_CHECK_EQ(std::size_t{1}, c.total());
+    CRPC_CHECK(h.server->accepts() >= 2);
+}
+
+CRPC_TEST(client_execute_batch_decode_error_drops_connection) {
+    harness h([](const crpc::redis::command& cmd) -> scripted_reply {
+        if (cmd.size() > 1 && cmd[1] == "d2") {
+            scripted_reply reply;
+            reply.chunks = {"?\r\n"};
+            reply.tail = {"+STALE_DECODE\r\n"};
+            reply.tail_delay = std::chrono::milliseconds(120);
+            return reply;
+        }
+        return {{"+FRESH_K2\r\n"}, {}};
+    });
+    crpc::redis::client c(short_timeout_options(h), h.backend);
+
+    crpc::result<std::vector<crpc::redis::resp_value>> rb =
+        c.execute_batch({crpc::redis::command{"GET", "d2"}});
+    CRPC_CHECK_FALSE(rb.ok());
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::protocol_error),
+                  static_cast<int>(rb.code()));
+    CRPC_CHECK_EQ(std::size_t{0}, c.total());
+    CRPC_CHECK_FALSE(c.is_open());
+
+    CRPC_CHECK(crpc_test::wait_for(
+        [&h] { return h.server->written_total() >= 1; }, 3000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    crpc::result<crpc::redis::resp_value> r2 = c.execute({"GET", "k2"});
+    CRPC_CHECK(r2.ok());
+    CRPC_CHECK(simple_reply_is(r2, "FRESH_K2"));
+    CRPC_CHECK_EQ(std::size_t{1}, c.total());
+    CRPC_CHECK(h.server->accepts() >= 2);
+}
+
+CRPC_TEST(client_redis_error_reply_keeps_connection) {
+    harness h([](const crpc::redis::command& cmd) -> scripted_reply {
+        if (!cmd.empty() && cmd[0] == "PING") {
+            return {{"-ERR nope\r\n"}, {}};
+        }
+        return {{"+OK\r\n"}, {}};
+    });
+    crpc::redis::client::options opts = short_timeout_options(h);
+    crpc::redis::client c(opts, h.backend);
+
+    crpc::status st = c.connect();
+    CRPC_CHECK_FALSE(st.ok());
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::application),
+                  static_cast<int>(st.code()));
+    CRPC_CHECK_EQ(std::size_t{1}, c.total());
+    CRPC_CHECK(c.is_open());
+
+    crpc::result<crpc::redis::resp_value> reply = c.execute({"PING"});
+    CRPC_CHECK(reply.ok());
+    CRPC_CHECK(reply.value().is_error());
+    CRPC_CHECK_EQ(std::string("ERR nope"), reply.value().as_error());
+    CRPC_CHECK_EQ(std::size_t{1}, c.total());
+    CRPC_CHECK_EQ(std::size_t{1}, h.server->accepts());
 }
 
 // --- typed convenience -------------------------------------------------------
