@@ -274,6 +274,17 @@ inline constexpr std::size_t resp_default_max_value_size = 512u * 1024u * 1024u;
 // frames must not be able to exhaust the stack.
 inline constexpr std::size_t resp_default_max_depth = 128;
 
+// Internal hard ceiling for the decoder. `resp_parser` clamps the caller's
+// max_depth to this value so a configured value larger than the thread stack
+// can never make `parse_value` recurse until the process overflows. The
+// `max_depth()` getter still reports the caller's configured value; only the
+// depth check is tightened. This value equals resp_default_max_depth because
+// it must leave stack headroom for both parser recursion and recursive error
+// unwinding of the partially built value: at 512 the parser still overflows
+// (measured), while 128 stays below the ~190-layer parse threshold and the
+// ~900-layer recursive-destructor threshold.
+inline constexpr std::size_t resp_hard_max_depth = 128;
+
 // Streaming RESP decoder. Bytes are copied into an internal buffer; a complete
 // value is only produced by next(). feed() accepts arbitrarily split chunks,
 // including one byte at a time, and several values in one chunk.
@@ -366,8 +377,18 @@ public:
     // (out too small, or a simple string/error payload carrying CR/LF, or a
     // blob error carrying CR/LF under RESP2, or a big number carrying CR/LF
     // under RESP3) is rpc_code::encode_error and leaves `written` zero.
+    // Depth invariant: the encoder and comparator walk values recursively and
+    // reject any value nested deeper than resp_hard_max_depth (128). encode()
+    // returns rpc_code::encode_error, encoded_size() returns 0, and operator==
+    // returns false for such values; encode_to_string() throws std::length_error
+    // (distinct from the CR/LF std::invalid_argument). Values produced by
+    // resp_parser are always within this depth because the decoder clamps to the
+    // same hard cap. Only values a caller builds by hand can exceed it; a value
+    // nested far deeper than 128 also risks overflowing the stack when it is
+    // destroyed, because resp_value owns nested containers recursively -- callers
+    // must not construct such values.
     [[nodiscard]] status encode(span<std::byte> out, const resp_value& value,
-                                std::size_t& written) const;
+                                 std::size_t& written) const;
     [[nodiscard]] status encode(span<std::byte> out, const resp_command& command,
                                 std::size_t& written) const;
 

@@ -16,6 +16,12 @@ namespace {
 
 constexpr std::size_t npos = static_cast<std::size_t>(-1);
 
+// Maximum nesting the encoder/comparator will walk. Matches the parser's hard
+// cap so a value produced by the decoder is always encodable. Kept as a single
+// invariant shared by every recursive entry; a value deeper than this is
+// rejected fail-closed before any byte is written.
+constexpr std::size_t kEncodeMaxDepth = resp_hard_max_depth;
+
 constexpr std::byte cr_byte = static_cast<std::byte>('\r');
 constexpr std::byte lf_byte = static_cast<std::byte>('\n');
 
@@ -89,6 +95,65 @@ bool contains_crlf(const std::string& text) noexcept {
            text.find('\n') != std::string::npos;
 }
 
+// Independent fail-closed depth pre-check. Returns true when `value` is nested
+// deeper than kEncodeMaxDepth. It is deliberately separate from
+// value_has_forbidden_crlf: "too deep" and "payload contains CR/LF" are
+// distinct failures with distinct error codes/messages. The walk is iterative
+// and bounded, so it never itself overflows the stack.
+bool value_depth_exceeded(const resp_value& value) noexcept {
+    struct frame {
+        const resp_value* node;
+        std::size_t depth;
+    };
+    try {
+        std::vector<frame> work;
+        work.push_back({&value, 0});
+        while (!work.empty()) {
+            const frame current = work.back();
+            work.pop_back();
+            if (current.depth > kEncodeMaxDepth) {
+                return true;
+            }
+            const resp_value& node = *current.node;
+            const std::size_t next = current.depth + 1;
+            if (node.has_attributes()) {
+                for (const auto& entry : node.attributes()) {
+                    work.push_back({&entry.first, next});
+                    work.push_back({&entry.second, next});
+                }
+            }
+            switch (node.type()) {
+            case resp_type::array:
+                for (const resp_value& item : node.as_array()) {
+                    work.push_back({&item, next});
+                }
+                break;
+            case resp_type::set_value:
+                for (const resp_value& item : node.as_set()) {
+                    work.push_back({&item, next});
+                }
+                break;
+            case resp_type::push:
+                for (const resp_value& item : node.as_push()) {
+                    work.push_back({&item, next});
+                }
+                break;
+            case resp_type::map_value:
+                for (const auto& entry : node.as_map()) {
+                    work.push_back({&entry.first, next});
+                    work.push_back({&entry.second, next});
+                }
+                break;
+            default:
+                break;
+            }
+        }
+        return false;
+    } catch (const std::bad_alloc&) {
+        return true;
+    }
+}
+
 // A simple string or error is one line, so its payload must not carry CR or LF:
 // the wire form would be a frame the parser above rejects, and a payload with an
 // embedded CRLF would be read back as a prefix, silently dropping the rest. Two
@@ -98,13 +163,17 @@ bool contains_crlf(const std::string& text) noexcept {
 // The check is recursive so a bad value nested in an array, set, push or map is
 // caught before a single byte is written.
 bool value_has_forbidden_crlf(const resp_value& value,
-                              resp_protocol protocol) noexcept {
+                               resp_protocol protocol,
+                               std::size_t depth) noexcept {
+    if (depth > kEncodeMaxDepth) {
+        return false; // Defence in depth; the entry pre-check already rejects.
+    }
     // RESP3 attribute frames are only written under RESP3; a RESP2 encode drops
     // them, so their content does not reach the wire and needs no check.
     if (protocol == resp_protocol::resp3 && value.has_attributes()) {
         for (const auto& entry : value.attributes()) {
-            if (value_has_forbidden_crlf(entry.first, protocol) ||
-                value_has_forbidden_crlf(entry.second, protocol)) {
+            if (value_has_forbidden_crlf(entry.first, protocol, depth + 1) ||
+                value_has_forbidden_crlf(entry.second, protocol, depth + 1)) {
                 return true;
             }
         }
@@ -125,29 +194,29 @@ bool value_has_forbidden_crlf(const resp_value& value,
                contains_crlf(value.as_big_number());
     case resp_type::array:
         for (const resp_value& item : value.as_array()) {
-            if (value_has_forbidden_crlf(item, protocol)) {
+            if (value_has_forbidden_crlf(item, protocol, depth + 1)) {
                 return true;
             }
         }
         return false;
     case resp_type::set_value:
         for (const resp_value& item : value.as_set()) {
-            if (value_has_forbidden_crlf(item, protocol)) {
+            if (value_has_forbidden_crlf(item, protocol, depth + 1)) {
                 return true;
             }
         }
         return false;
     case resp_type::push:
         for (const resp_value& item : value.as_push()) {
-            if (value_has_forbidden_crlf(item, protocol)) {
+            if (value_has_forbidden_crlf(item, protocol, depth + 1)) {
                 return true;
             }
         }
         return false;
     case resp_type::map_value:
         for (const auto& entry : value.as_map()) {
-            if (value_has_forbidden_crlf(entry.first, protocol) ||
-                value_has_forbidden_crlf(entry.second, protocol)) {
+            if (value_has_forbidden_crlf(entry.first, protocol, depth + 1) ||
+                value_has_forbidden_crlf(entry.second, protocol, depth + 1)) {
                 return true;
             }
         }
@@ -254,15 +323,18 @@ void append_bulk(std::string& out, const std::string& data) {
 // string, and a map/set/push becomes an array. A RESP3 attribute prefix comes
 // first; RESP2 has no attribute frame, so the value is written without it.
 void encode_value_text(std::string& out, const resp_value& value,
-                       resp_protocol protocol) {
+                       resp_protocol protocol, std::size_t depth) {
+    if (depth > kEncodeMaxDepth) {
+        return; // Defence in depth; entry pre-check already rejects deep values.
+    }
     if (protocol == resp_protocol::resp3 && value.has_attributes()) {
         const resp_map& attributes = value.attributes();
         out += '|';
         out += std::to_string(attributes.size());
         append_crlf(out);
         for (const auto& entry : attributes) {
-            encode_value_text(out, entry.first, protocol);
-            encode_value_text(out, entry.second, protocol);
+            encode_value_text(out, entry.first, protocol, depth + 1);
+            encode_value_text(out, entry.second, protocol, depth + 1);
         }
     }
     switch (value.type()) {
@@ -297,7 +369,7 @@ void encode_value_text(std::string& out, const resp_value& value,
         out += std::to_string(items.size());
         append_crlf(out);
         for (const resp_value& item : items) {
-            encode_value_text(out, item, protocol);
+            encode_value_text(out, item, protocol, depth + 1);
         }
         break;
     }
@@ -377,8 +449,8 @@ void encode_value_text(std::string& out, const resp_value& value,
             append_crlf(out);
         }
         for (const auto& entry : entries) {
-            encode_value_text(out, entry.first, protocol);
-            encode_value_text(out, entry.second, protocol);
+            encode_value_text(out, entry.first, protocol, depth + 1);
+            encode_value_text(out, entry.second, protocol, depth + 1);
         }
         break;
     }
@@ -392,7 +464,7 @@ void encode_value_text(std::string& out, const resp_value& value,
         out += std::to_string(items.size());
         append_crlf(out);
         for (const resp_value& item : items) {
-            encode_value_text(out, item, protocol);
+            encode_value_text(out, item, protocol, depth + 1);
         }
         break;
     }
@@ -406,11 +478,223 @@ void encode_value_text(std::string& out, const resp_value& value,
         out += std::to_string(items.size());
         append_crlf(out);
         for (const resp_value& item : items) {
-            encode_value_text(out, item, protocol);
+            encode_value_text(out, item, protocol, depth + 1);
         }
         break;
     }
     }
+}
+
+std::size_t value_size_impl(const resp_value& value, resp_protocol protocol,
+                            std::size_t depth) noexcept;
+
+std::size_t value_body_size_impl(const resp_value& value, resp_protocol protocol,
+                                 std::size_t depth) noexcept {
+    if (depth > kEncodeMaxDepth) {
+        return 0; // Defence in depth; entry pre-check already rejects.
+    }
+    switch (value.type()) {
+    case resp_type::null_value:
+        return protocol == resp_protocol::resp3 ? 3u : 5u;
+    case resp_type::simple_string:
+        return value.as_simple_string().size() + 3u;
+    case resp_type::error:
+        return value.as_error().size() + 3u;
+    case resp_type::integer: {
+        char buffer[32];
+        const std::size_t digits =
+            format_i64(value.as_integer(), buffer, sizeof(buffer));
+        return digits + 3u;
+    }
+    case resp_type::bulk_string: {
+        const std::size_t size = value.as_bulk_string().size();
+        return digit_count(size) + 5u + size;
+    }
+    case resp_type::array: {
+        const resp_array& items = value.as_array();
+        std::size_t total = digit_count(items.size()) + 3u;
+        for (const resp_value& item : items) {
+            total += value_size_impl(item, protocol, depth + 1);
+        }
+        return total;
+    }
+    case resp_type::boolean:
+        return 4u;
+    case resp_type::double_value: {
+        char buffer[64];
+        const std::size_t text_size =
+            format_double(value.as_double(), buffer, sizeof(buffer));
+        if (protocol == resp_protocol::resp3) {
+            return text_size + 3u;
+        }
+        return digit_count(text_size) + 5u + text_size;
+    }
+    case resp_type::big_number: {
+        const std::size_t size = value.as_big_number().size();
+        if (protocol == resp_protocol::resp3) {
+            return size + 3u;
+        }
+        return digit_count(size) + 5u + size;
+    }
+    case resp_type::blob_error: {
+        const std::size_t size = value.as_blob_error().size();
+        if (protocol == resp_protocol::resp3) {
+            return digit_count(size) + 5u + size;
+        }
+        return size + 3u;
+    }
+    case resp_type::verbatim_string: {
+        const std::size_t payload = value.as_verbatim_string().size();
+        const std::size_t total = value.verbatim_format().size() + 1u + payload;
+        if (protocol == resp_protocol::resp3) {
+            return digit_count(total) + 5u + total;
+        }
+        return digit_count(payload) + 5u + payload;
+    }
+    case resp_type::map_value: {
+        const resp_map& entries = value.as_map();
+        if (protocol == resp_protocol::resp3) {
+            std::size_t total = digit_count(entries.size()) + 3u;
+            for (const auto& entry : entries) {
+                total += value_size_impl(entry.first, protocol, depth + 1) +
+                         value_size_impl(entry.second, protocol, depth + 1);
+            }
+            return total;
+        }
+        std::size_t total =
+            digit_count(static_cast<std::uint64_t>(entries.size()) * 2u) + 3u;
+        for (const auto& entry : entries) {
+            total += value_size_impl(entry.first, protocol, depth + 1) +
+                     value_size_impl(entry.second, protocol, depth + 1);
+        }
+        return total;
+    }
+    case resp_type::set_value: {
+        const resp_set& items = value.as_set();
+        std::size_t total = digit_count(items.size()) + 3u;
+        for (const resp_value& item : items) {
+            total += value_size_impl(item, protocol, depth + 1);
+        }
+        return total;
+    }
+    case resp_type::push: {
+        const resp_push& items = value.as_push();
+        std::size_t total = digit_count(items.size()) + 3u;
+        for (const resp_value& item : items) {
+            total += value_size_impl(item, protocol, depth + 1);
+        }
+        return total;
+    }
+    }
+    return 0u;
+}
+
+std::size_t value_size_impl(const resp_value& value, resp_protocol protocol,
+                            std::size_t depth) noexcept {
+    if (depth > kEncodeMaxDepth) {
+        return 0;
+    }
+    std::size_t attribute_size = 0;
+    if (protocol == resp_protocol::resp3 && value.has_attributes()) {
+        const resp_map& attributes = value.attributes();
+        attribute_size = digit_count(attributes.size()) + 3u;
+        for (const auto& entry : attributes) {
+            attribute_size +=
+                value_size_impl(entry.first, protocol, depth + 1) +
+                value_size_impl(entry.second, protocol, depth + 1);
+        }
+    }
+    return attribute_size + value_body_size_impl(value, protocol, depth);
+}
+
+bool values_equal_impl(const resp_value& lhs, const resp_value& rhs,
+                       std::size_t depth) noexcept {
+    if (depth > kEncodeMaxDepth) {
+        return false; // Fail-closed; entry pre-check already rejects deep trees.
+    }
+    const resp_type type = lhs.type();
+    if (type != rhs.type()) {
+        return false;
+    }
+    if (lhs.has_attributes() != rhs.has_attributes()) {
+        return false;
+    }
+    if (lhs.has_attributes()) {
+        const resp_map& a = lhs.attributes();
+        const resp_map& b = rhs.attributes();
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (!values_equal_impl(a[i].first, b[i].first, depth + 1) ||
+                !values_equal_impl(a[i].second, b[i].second, depth + 1)) {
+                return false;
+            }
+        }
+    }
+    switch (type) {
+    case resp_type::null_value:
+        return true;
+    case resp_type::simple_string:
+        return lhs.as_simple_string() == rhs.as_simple_string();
+    case resp_type::error:
+        return lhs.as_error() == rhs.as_error();
+    case resp_type::integer:
+        return lhs.as_integer() == rhs.as_integer();
+    case resp_type::bulk_string:
+        return lhs.as_bulk_string() == rhs.as_bulk_string();
+    case resp_type::array: {
+        const resp_array& a = lhs.as_array();
+        const resp_array& b = rhs.as_array();
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (!values_equal_impl(a[i], b[i], depth + 1)) return false;
+        }
+        return true;
+    }
+    case resp_type::boolean:
+        return lhs.as_boolean() == rhs.as_boolean();
+    case resp_type::double_value:
+        return lhs.as_double() == rhs.as_double();
+    case resp_type::big_number:
+        return lhs.as_big_number() == rhs.as_big_number();
+    case resp_type::blob_error:
+        return lhs.as_blob_error() == rhs.as_blob_error();
+    case resp_type::verbatim_string:
+        return lhs.as_verbatim_string() == rhs.as_verbatim_string() &&
+               lhs.verbatim_format() == rhs.verbatim_format();
+    case resp_type::map_value: {
+        const resp_map& a = lhs.as_map();
+        const resp_map& b = rhs.as_map();
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (!values_equal_impl(a[i].first, b[i].first, depth + 1) ||
+                !values_equal_impl(a[i].second, b[i].second, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case resp_type::set_value: {
+        const resp_set& a = lhs.as_set();
+        const resp_set& b = rhs.as_set();
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (!values_equal_impl(a[i], b[i], depth + 1)) return false;
+        }
+        return true;
+    }
+    case resp_type::push: {
+        const resp_push& a = lhs.as_push();
+        const resp_push& b = rhs.as_push();
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (!values_equal_impl(a[i], b[i], depth + 1)) return false;
+        }
+        return true;
+    }
+    }
+    return false;
 }
 
 } // namespace
@@ -605,54 +889,14 @@ bool operator==(const resp_push_value& lhs, const resp_push_value& rhs) noexcept
 }
 
 bool operator==(const resp_value& lhs, const resp_value& rhs) noexcept {
-    // Hand-written on purpose. std::variant::operator== would ask for
-    // operator== on the alternatives, and the alternatives are implicitly
-    // convertible to resp_value, so ADL would resolve that back to this
-    // function and recurse without bound. Only the public type()/as_*()
-    // accessors are used, so no friend declaration is needed and the shared
-    // build keeps a single, consistent linkage.
-    const resp_type type = lhs.type();
-    if (type != rhs.type()) {
+    // Values nested deeper than the encoder's hard limit are outside the value
+    // model's supported depth and compare unequal (fail-closed) rather than
+    // recursing until the stack overflows. The bounded helper walks both trees
+    // with an explicit depth, so shallow semantics are unchanged.
+    if (value_depth_exceeded(lhs) || value_depth_exceeded(rhs)) {
         return false;
     }
-    if (lhs.has_attributes() != rhs.has_attributes()) {
-        return false;
-    }
-    if (lhs.has_attributes() && lhs.attributes() != rhs.attributes()) {
-        return false;
-    }
-    switch (type) {
-    case resp_type::null_value:
-        return true;
-    case resp_type::simple_string:
-        return lhs.as_simple_string() == rhs.as_simple_string();
-    case resp_type::error:
-        return lhs.as_error() == rhs.as_error();
-    case resp_type::integer:
-        return lhs.as_integer() == rhs.as_integer();
-    case resp_type::bulk_string:
-        return lhs.as_bulk_string() == rhs.as_bulk_string();
-    case resp_type::array:
-        return lhs.as_array() == rhs.as_array();
-    case resp_type::boolean:
-        return lhs.as_boolean() == rhs.as_boolean();
-    case resp_type::double_value:
-        return lhs.as_double() == rhs.as_double();
-    case resp_type::big_number:
-        return lhs.as_big_number() == rhs.as_big_number();
-    case resp_type::blob_error:
-        return lhs.as_blob_error() == rhs.as_blob_error();
-    case resp_type::verbatim_string:
-        return lhs.as_verbatim_string() == rhs.as_verbatim_string() &&
-               lhs.verbatim_format() == rhs.verbatim_format();
-    case resp_type::map_value:
-        return lhs.as_map() == rhs.as_map();
-    case resp_type::set_value:
-        return lhs.as_set() == rhs.as_set();
-    case resp_type::push:
-        return lhs.as_push() == rhs.as_push();
-    }
-    return false;
+    return values_equal_impl(lhs, rhs, 0);
 }
 
 bool operator!=(const resp_value& lhs, const resp_value& rhs) noexcept {
@@ -803,7 +1047,9 @@ void resp_parser::reset() noexcept {
 resp_parser::parse_result resp_parser::parse_value(std::size_t& pos,
                                                     std::size_t depth,
                                                     resp_value& out) {
-    if (depth > max_depth_) {
+    const std::size_t effective_max_depth =
+        max_depth_ < resp_hard_max_depth ? max_depth_ : resp_hard_max_depth;
+    if (depth > effective_max_depth) {
         error_ = rpc_code::resource_exhausted;
         return parse_result::error;
     }
@@ -1036,6 +1282,10 @@ resp_parser::parse_result resp_parser::parse_value(std::size_t& pos,
                     if (pos >= buffer_.size()) {
                         return parse_result::need_more;
                     }
+                    if (entries.size() > max_value_size_) {
+                        error_ = rpc_code::resource_exhausted;
+                        return parse_result::error;
+                    }
                     if (static_cast<char>(buffer_[pos]) == '.') {
                         break;
                     }
@@ -1070,6 +1320,10 @@ resp_parser::parse_result resp_parser::parse_value(std::size_t& pos,
             for (;;) {
                 if (pos >= buffer_.size()) {
                     return parse_result::need_more;
+                }
+                if (items.size() > max_value_size_) {
+                    error_ = rpc_code::resource_exhausted;
+                    return parse_result::error;
                 }
                 if (static_cast<char>(buffer_[pos]) == '.') {
                     break;
@@ -1224,115 +1478,20 @@ void resp_encoder::protocol(resp_protocol value) noexcept { protocol_ = value; }
 resp_protocol resp_encoder::protocol() const noexcept { return protocol_; }
 
 std::size_t resp_encoder::value_size(const resp_value& value) const noexcept {
-    // The attribute prefix is RESP3-only. It must be counted exactly as
-    // encode_value_text writes it, or the size/encode agreement check fails.
-    std::size_t attribute_size = 0;
-    if (protocol_ == resp_protocol::resp3 && value.has_attributes()) {
-        const resp_map& attributes = value.attributes();
-        attribute_size = digit_count(attributes.size()) + 3u;
-        for (const auto& entry : attributes) {
-            attribute_size += value_size(entry.first) + value_size(entry.second);
-        }
+    // A value nested beyond the hard limit has no well-defined wire size; the
+    // iterative guard runs before any recursive walk, so deep values cannot
+    // overflow the stack here.
+    if (value_depth_exceeded(value)) {
+        return 0;
     }
-    return attribute_size + value_body_size(value);
+    return value_size_impl(value, protocol_, 0);
 }
 
 std::size_t resp_encoder::value_body_size(const resp_value& value) const noexcept {
-    switch (value.type()) {
-    case resp_type::null_value:
-        // RESP3 `_` + CRLF is 3 bytes; the RESP2 fallback `$-1` + CRLF is 5.
-        return protocol_ == resp_protocol::resp3 ? 3u : 5u;
-    case resp_type::simple_string:
-        return value.as_simple_string().size() + 3u;
-    case resp_type::error:
-        return value.as_error().size() + 3u;
-    case resp_type::integer: {
-        // A stack buffer keeps value_size() allocation-free, so its noexcept
-        // contract cannot terminate on bad_alloc.
-        char buffer[32];
-        const std::size_t digits =
-            format_i64(value.as_integer(), buffer, sizeof(buffer));
-        return digits + 3u;
+    if (value_depth_exceeded(value)) {
+        return 0;
     }
-    case resp_type::bulk_string: {
-        const std::size_t size = value.as_bulk_string().size();
-        return digit_count(size) + 5u + size;
-    }
-    case resp_type::array: {
-        const resp_array& items = value.as_array();
-        std::size_t total = digit_count(items.size()) + 3u;
-        for (const resp_value& item : items) {
-            total += value_size(item);
-        }
-        return total;
-    }
-    case resp_type::boolean:
-        return 4u;
-    case resp_type::double_value: {
-        char buffer[64];
-        const std::size_t text_size =
-            format_double(value.as_double(), buffer, sizeof(buffer));
-        if (protocol_ == resp_protocol::resp3) {
-            return text_size + 3u;
-        }
-        return digit_count(text_size) + 5u + text_size;
-    }
-    case resp_type::big_number: {
-        const std::size_t size = value.as_big_number().size();
-        if (protocol_ == resp_protocol::resp3) {
-            return size + 3u;
-        }
-        return digit_count(size) + 5u + size;
-    }
-    case resp_type::blob_error: {
-        const std::size_t size = value.as_blob_error().size();
-        if (protocol_ == resp_protocol::resp3) {
-            return digit_count(size) + 5u + size;
-        }
-        return size + 3u;
-    }
-    case resp_type::verbatim_string: {
-        const std::size_t payload = value.as_verbatim_string().size();
-        const std::size_t total = value.verbatim_format().size() + 1u + payload;
-        if (protocol_ == resp_protocol::resp3) {
-            return digit_count(total) + 5u + total;
-        }
-        return digit_count(payload) + 5u + payload;
-    }
-    case resp_type::map_value: {
-        const resp_map& entries = value.as_map();
-        if (protocol_ == resp_protocol::resp3) {
-            std::size_t total = digit_count(entries.size()) + 3u;
-            for (const auto& entry : entries) {
-                total += value_size(entry.first) + value_size(entry.second);
-            }
-            return total;
-        }
-        std::size_t total =
-            digit_count(static_cast<std::uint64_t>(entries.size()) * 2u) + 3u;
-        for (const auto& entry : entries) {
-            total += value_size(entry.first) + value_size(entry.second);
-        }
-        return total;
-    }
-    case resp_type::set_value: {
-        const resp_set& items = value.as_set();
-        std::size_t total = digit_count(items.size()) + 3u;
-        for (const resp_value& item : items) {
-            total += value_size(item);
-        }
-        return total;
-    }
-    case resp_type::push: {
-        const resp_push& items = value.as_push();
-        std::size_t total = digit_count(items.size()) + 3u;
-        for (const resp_value& item : items) {
-            total += value_size(item);
-        }
-        return total;
-    }
-    }
-    return 0u;
+    return value_body_size_impl(value, protocol_, 0);
 }
 
 std::size_t resp_encoder::encoded_size(const resp_value& value) const noexcept {
@@ -1348,8 +1507,12 @@ std::size_t resp_encoder::encoded_size(const resp_command& command) const noexce
 }
 
 status resp_encoder::encode(span<std::byte> out, const resp_value& value,
-                            std::size_t& written) const {
-    if (value_has_forbidden_crlf(value, protocol_)) {
+                             std::size_t& written) const {
+    if (value_depth_exceeded(value)) {
+        written = 0;
+        return status(rpc_code::resource_exhausted);
+    }
+    if (value_has_forbidden_crlf(value, protocol_, 0)) {
         written = 0;
         return status(rpc_code::encode_error);
     }
@@ -1357,7 +1520,7 @@ status resp_encoder::encode(span<std::byte> out, const resp_value& value,
         const std::size_t declared = value_size(value);
         std::string text;
         text.reserve(declared);
-        encode_value_text(text, value, protocol_);
+        encode_value_text(text, value, protocol_, 0);
         // The size computation and the encoder must agree; a mismatch would be
         // a silent over-read, so it is a hard error rather than a memcpy of the
         // declared size.
@@ -1412,13 +1575,16 @@ status resp_encoder::encode(span<std::byte> out, const resp_command& command,
 }
 
 std::string resp_encoder::encode_to_string(const resp_value& value) const {
-    if (value_has_forbidden_crlf(value, protocol_)) {
+    if (value_depth_exceeded(value)) {
+        throw std::length_error("resp value nesting exceeds the encoder depth limit");
+    }
+    if (value_has_forbidden_crlf(value, protocol_, 0)) {
         throw std::invalid_argument(
             "resp simple string/error payload must not contain CR or LF");
     }
     std::string text;
     text.reserve(value_size(value));
-    encode_value_text(text, value, protocol_);
+    encode_value_text(text, value, protocol_, 0);
     return text;
 }
 

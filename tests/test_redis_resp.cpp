@@ -18,6 +18,7 @@
 #include <crpc/redis/resp.hpp>
 
 #include "test_framework.hpp"
+#include "support/seh_guard.hpp"
 
 using namespace crpc;
 using namespace crpc::redis;
@@ -87,6 +88,40 @@ void check_bulk(const resp_value& value, const std::string& expected) {
 void check_error(const resp_value& value, const std::string& expected) {
     CRPC_CHECK(value.is_error());
     CRPC_CHECK_EQ(expected, value.as_error());
+}
+
+// Builds a value nested `depth` levels deep without recursing: each step moves
+// the current value into a fresh one-element array. The iterative construction
+// keeps the test itself out of the stack-overflow path that these cases are
+// measuring. The chain is intentionally leaked to the caller as an owning value.
+resp_value make_deep_array(std::size_t depth) {
+    resp_value value{resp_integer{7}};
+    for (std::size_t i = 0; i < depth; ++i) {
+        resp_array_value wrapper;
+        wrapper.items.push_back(std::move(value));
+        value = resp_value{std::move(wrapper)};
+    }
+    return value;
+}
+
+std::string streamed_agg_wire(char marker, std::size_t count) {
+    std::string wire;
+    wire += marker;
+    wire += "?\r\n";
+    for (std::size_t i = 0; i < count; ++i) {
+        wire += ":1\r\n";
+    }
+    wire += ".\r\n";
+    return wire;
+}
+
+resp_parser::result parse_wire(const std::string& wire, std::size_t max_value_size,
+                               std::size_t max_depth, resp_parser& parser_out) {
+    parser_out = resp_parser(max_value_size, max_depth);
+    const std::vector<std::byte> bytes = bytes_of(wire);
+    parser_out.feed(as_span(bytes));
+    resp_value ignored;
+    return parser_out.next(ignored);
 }
 
 } // namespace
@@ -1443,6 +1478,234 @@ CRPC_TEST(resp_encode_resp3_attribute_forbidden_crlf_is_rejected) {
         threw = true;
     }
     CRPC_CHECK(threw);
+}
+
+// --- DEF-1: encoder / comparator depth guard --------------------------------
+
+CRPC_TEST(resp_encode_depth_within_limit_succeeds) {
+    // A value exactly at the hard limit must still encode; this is the control
+    // that a depth guard must not reject as if it were a CRLF violation.
+    resp_value value = make_deep_array(resp_default_max_depth);
+    CRPC_CHECK(encoded_value_size(value, resp_protocol::resp2) > 0);
+    CRPC_CHECK(encoded_value_size(value, resp_protocol::resp3) > 0);
+    std::string s2;
+    std::string s3;
+    try {
+        s2 = encode_value_to_string(value, resp_protocol::resp2);
+        s3 = encode_value_to_string(value, resp_protocol::resp3);
+    } catch (...) {
+        CRPC_CHECK(false);
+    }
+    CRPC_CHECK(!s2.empty());
+    CRPC_CHECK(!s3.empty());
+    std::vector<std::byte> buf(encoded_value_size(value, resp_protocol::resp2));
+    std::size_t written = 0;
+    CRPC_CHECK(encode_value(as_writable_span(buf), value, written,
+                            resp_protocol::resp2).ok());
+    CRPC_CHECK_EQ(written, buf.size());
+    CRPC_CHECK(value == value);
+}
+
+CRPC_TEST(resp_encode_depth_one_over_limit_uses_independent_error) {
+    // One level beyond the hard limit must fail with an independent error, not
+    // the CRLF-type invalid_argument. 129 levels is far below the stack-overflow
+    // threshold, so this cases the semantics without relying on SEH.
+    resp_value* pv = new resp_value(make_deep_array(resp_default_max_depth + 1));
+    resp_value& v = *pv;
+    bool length_threw = false;
+    bool crlf_threw = false;
+    bool other_threw = false;
+    try {
+        (void)encode_value_to_string(v, resp_protocol::resp3);
+    } catch (const std::length_error&) {
+        length_threw = true;
+    } catch (const std::invalid_argument&) {
+        crlf_threw = true;
+    } catch (...) {
+        other_threw = true;
+    }
+    CRPC_CHECK(length_threw);
+    CRPC_CHECK_FALSE(crlf_threw);
+    CRPC_CHECK_FALSE(other_threw);
+}
+
+CRPC_TEST(resp_encode_depth_beyond_limit_no_crash_all_entries) {
+    // 200000 levels would overflow an unbounded recursive walk. Each public
+    // entry is guarded separately so a crash in one does not hide the others.
+    // The deep value is leaked on purpose: its destructor would itself recurse
+    // 200000 levels and defeat the measurement.
+    resp_value* pv = new resp_value(make_deep_array(200000));
+    resp_value& v = *pv;
+
+    const int rc_size_resp2 = crpc::test::run_guarded([&]() -> int {
+        CRPC_CHECK_EQ(std::size_t(0), encoded_value_size(v, resp_protocol::resp2));
+        return 0;
+    });
+    CRPC_CHECK_EQ(0, rc_size_resp2);
+
+    const int rc_size_resp3 = crpc::test::run_guarded([&]() -> int {
+        CRPC_CHECK_EQ(std::size_t(0), encoded_value_size(v, resp_protocol::resp3));
+        return 0;
+    });
+    CRPC_CHECK_EQ(0, rc_size_resp3);
+
+    const int rc_span = crpc::test::run_guarded([&]() -> int {
+        std::vector<std::byte> buf(1024);
+        std::size_t written = 123;
+        const status st = encode_value(as_writable_span(buf), v, written,
+                                       resp_protocol::resp2);
+        CRPC_CHECK_FALSE(st.ok());
+        const int code = static_cast<int>(st.code());
+        CRPC_CHECK(code == static_cast<int>(rpc_code::encode_error) ||
+                   code == static_cast<int>(rpc_code::resource_exhausted));
+        CRPC_CHECK_EQ(std::size_t(0), written);
+        return 0;
+    });
+    CRPC_CHECK_EQ(0, rc_span);
+
+    const int rc_string = crpc::test::run_guarded([&]() -> int {
+        bool length_threw = false;
+        bool crlf_threw = false;
+        try {
+            (void)encode_value_to_string(v, resp_protocol::resp3);
+        } catch (const std::length_error&) {
+            length_threw = true;
+        } catch (const std::invalid_argument&) {
+            crlf_threw = true;
+        }
+        CRPC_CHECK(length_threw);
+        CRPC_CHECK_FALSE(crlf_threw);
+        return 0;
+    });
+    CRPC_CHECK_EQ(0, rc_string);
+
+    const int rc_eq = crpc::test::run_guarded([&]() -> int {
+        CRPC_CHECK_FALSE(v == v);
+        return 0;
+    });
+    CRPC_CHECK_EQ(0, rc_eq);
+}
+
+// --- DEF-2: streamed aggregate element cap ----------------------------------
+
+CRPC_TEST(resp_streamed_aggregates_respect_max_value_size) {
+    for (char marker : {'*', '~'}) {
+        resp_parser ready;
+        CRPC_CHECK_EQ(static_cast<int>(parse_wire(streamed_agg_wire(marker, 8), 8,
+                                                   resp_default_max_depth, ready)),
+                      static_cast<int>(resp_parser::result::value_ready));
+        resp_parser over;
+        CRPC_CHECK_EQ(static_cast<int>(parse_wire(streamed_agg_wire(marker, 20), 8,
+                                                   resp_default_max_depth, over)),
+                      static_cast<int>(resp_parser::result::error));
+        CRPC_CHECK_EQ(static_cast<int>(over.error()),
+                      static_cast<int>(rpc_code::resource_exhausted));
+        resp_parser edge;
+        CRPC_CHECK_EQ(static_cast<int>(parse_wire(streamed_agg_wire(marker, 9), 8,
+                                                   resp_default_max_depth, edge)),
+                      static_cast<int>(resp_parser::result::error));
+        CRPC_CHECK_EQ(static_cast<int>(edge.error()),
+                      static_cast<int>(rpc_code::resource_exhausted));
+    }
+}
+
+CRPC_TEST(resp_streamed_map_counts_pairs_and_respects_cap) {
+    auto map_wire = [](std::size_t pairs) {
+        std::string wire = "%?\r\n";
+        for (std::size_t i = 0; i < pairs; ++i) {
+            wire += "+k\r\n:1\r\n";
+        }
+        wire += ".\r\n";
+        return wire;
+    };
+    resp_parser ready;
+    CRPC_CHECK_EQ(static_cast<int>(parse_wire(map_wire(8), 8,
+                                   resp_default_max_depth, ready)),
+                  static_cast<int>(resp_parser::result::value_ready));
+    resp_parser over;
+    CRPC_CHECK_EQ(static_cast<int>(parse_wire(map_wire(20), 8,
+                                   resp_default_max_depth, over)),
+                  static_cast<int>(resp_parser::result::error));
+    CRPC_CHECK_EQ(static_cast<int>(over.error()),
+                  static_cast<int>(rpc_code::resource_exhausted));
+    resp_parser pair_edge;
+    CRPC_CHECK_EQ(static_cast<int>(parse_wire(map_wire(9), 8,
+                                   resp_default_max_depth, pair_edge)),
+                  static_cast<int>(resp_parser::result::error));
+    CRPC_CHECK_EQ(static_cast<int>(pair_edge.error()),
+                  static_cast<int>(rpc_code::resource_exhausted));
+}
+
+// --- DEF-3: decoder internal hard depth cap ---------------------------------
+
+CRPC_TEST(resp_parser_internal_hard_depth_cap_no_crash) {
+    std::string wire;
+    for (int i = 0; i < 200000; ++i) {
+        wire += "*1\r\n";
+    }
+    wire += "+ok\r\n";
+
+    resp_parser parser(resp_default_max_value_size, 1000000);
+    const std::vector<std::byte> bytes = bytes_of(wire);
+    parser.feed(as_span(bytes));
+    const int rc = crpc::test::run_guarded([&]() -> int {
+        resp_value value;
+        const resp_parser::result result = parser.next(value);
+        CRPC_CHECK_EQ(static_cast<int>(result),
+                      static_cast<int>(resp_parser::result::error));
+        CRPC_CHECK_EQ(static_cast<int>(parser.error()),
+                      static_cast<int>(rpc_code::resource_exhausted));
+        return 0;
+    });
+    CRPC_CHECK_EQ(0, rc);
+}
+
+CRPC_TEST(resp_parser_clamps_caller_depth_to_hard_cap) {
+    auto nested = [](std::size_t arrays) {
+        std::string wire;
+        for (std::size_t i = 0; i < arrays; ++i) {
+            wire += "*1\r\n";
+        }
+        wire += "+ok\r\n";
+        return wire;
+    };
+
+    resp_parser within(resp_default_max_value_size, 1000000);
+    CRPC_CHECK_EQ(static_cast<int>(parse_wire(nested(resp_default_max_depth),
+                                     resp_default_max_value_size, 1000000, within)),
+                  static_cast<int>(resp_parser::result::value_ready));
+    CRPC_CHECK_EQ(within.max_depth(), static_cast<std::size_t>(1000000));
+
+    resp_parser beyond(resp_default_max_value_size, 1000000);
+    CRPC_CHECK_EQ(static_cast<int>(parse_wire(nested(resp_default_max_depth + 1),
+                                     resp_default_max_value_size, 1000000, beyond)),
+                  static_cast<int>(resp_parser::result::error));
+    CRPC_CHECK_EQ(static_cast<int>(beyond.error()),
+                  static_cast<int>(rpc_code::resource_exhausted));
+}
+
+CRPC_TEST(resp_parser_attribute_fold_counts_once_at_hard_cap) {
+    auto chain = [](std::size_t frames) {
+        std::string wire;
+        for (std::size_t i = 0; i < frames; ++i) {
+            wire += "|0\r\n";
+        }
+        wire += "+ok\r\n";
+        return wire;
+    };
+
+    resp_parser at_limit;
+    CRPC_CHECK_EQ(static_cast<int>(parse_wire(chain(resp_default_max_depth),
+                                     resp_default_max_value_size,
+                                     resp_default_max_depth, at_limit)),
+                  static_cast<int>(resp_parser::result::value_ready));
+    resp_parser over_limit;
+    CRPC_CHECK_EQ(static_cast<int>(parse_wire(chain(resp_default_max_depth + 1),
+                                     resp_default_max_value_size,
+                                     resp_default_max_depth, over_limit)),
+                  static_cast<int>(resp_parser::result::error));
+    CRPC_CHECK_EQ(static_cast<int>(over_limit.error()),
+                  static_cast<int>(rpc_code::resource_exhausted));
 }
 
 CRPC_TEST_MAIN()
