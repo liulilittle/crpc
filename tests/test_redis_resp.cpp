@@ -20,6 +20,24 @@
 #include "test_framework.hpp"
 #include "support/seh_guard.hpp"
 
+// A few cases below build a deliberately leaked deep value (its destructor
+// would recurse deep enough to defeat the measurement). LeakSanitizer must be
+// told to ignore these intentional leaks; use the sanitizer interface when
+// compiling with ASan and a no-op otherwise.
+#if defined(__SANITIZE_ADDRESS__)
+#define CRPC_HAS_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define CRPC_HAS_ASAN 1
+#endif
+#endif
+#if defined(CRPC_HAS_ASAN)
+#include <sanitizer/lsan_interface.h>
+#define CRPC_LSAN_IGNORE(p) __lsan_ignore_object(p)
+#else
+#define CRPC_LSAN_IGNORE(p) ((void)0)
+#endif
+
 using namespace crpc;
 using namespace crpc::redis;
 
@@ -1511,6 +1529,7 @@ CRPC_TEST(resp_encode_depth_one_over_limit_uses_independent_error) {
     // the CRLF-type invalid_argument. 129 levels is far below the stack-overflow
     // threshold, so this cases the semantics without relying on SEH.
     resp_value* pv = new resp_value(make_deep_array(resp_default_max_depth + 1));
+    CRPC_LSAN_IGNORE(pv);
     resp_value& v = *pv;
     bool length_threw = false;
     bool crlf_threw = false;
@@ -1535,6 +1554,7 @@ CRPC_TEST(resp_encode_depth_beyond_limit_no_crash_all_entries) {
     // The deep value is leaked on purpose: its destructor would itself recurse
     // 200000 levels and defeat the measurement.
     resp_value* pv = new resp_value(make_deep_array(200000));
+    CRPC_LSAN_IGNORE(pv);
     resp_value& v = *pv;
 
     const int rc_size_resp2 = crpc::test::run_guarded([&]() -> int {
