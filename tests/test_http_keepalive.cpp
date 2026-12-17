@@ -741,19 +741,25 @@ CRPC_TEST(closed_connection_is_not_reused) {
             CRPC_CHECK_EQ(std::string("AAAAA"), first.value().body);
         }
         CRPC_CHECK_EQ(std::uint64_t{1}, pool.opened());
+#ifndef SYNC_MUT
+        // Wait, while the lease still owns the connection, until the backend
+        // observes the peer's FIN. Polling `get()` after release would be a
+        // use-after-free: release() deletes a connection it finds closed.
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (borrowed.value().get()->is_open() &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CRPC_CHECK(!borrowed.value().get()->is_open());
+#else
+        std::this_thread::sleep_for(std::chrono::milliseconds(0));
+#endif
         (void)borrowed.value().release();
     }
-    CRPC_CHECK_EQ(std::size_t{1}, pool.idle());
+    CRPC_CHECK_EQ(std::size_t{0}, pool.idle());
 
-    // The scripted handler closes once its script is exhausted; give the
-    // backend thread a moment to observe the FIN before the next borrow.
-    //
-    // Tried replacing this with a wait on an observed-close counter: the
-    // scripted handler finishes its loop *before* the socket is closed, so that
-    // counter fired early and the case then reused the still-open connection
-    // (it went red at :794/:802/:803). The fixture has no cheap way to observe
-    // the close itself, so the fixed wait stays.
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    // The lease poll above waits for the channel to observe the FIN deterministically.
 
     result<http::response> second{rpc_error{rpc_code::canceled, "not run"}};
     {
