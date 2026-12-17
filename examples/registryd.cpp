@@ -229,6 +229,11 @@ int main(int argc, char** argv) {
 
     // Attach the raft node after the lease is held (D-A-6).
     service->set_raft(raft.get());
+    if (!service->replay_ok()) {
+        std::fprintf(stderr,
+                     "registryd: state-machine replay failed; refusing to serve\n");
+        return 1;
+    }
     auto server = builder.build();
     if (!server) {
         std::fprintf(stderr, "registryd: server build failed\n");
