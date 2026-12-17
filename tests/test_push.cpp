@@ -542,6 +542,113 @@ CRPC_TEST(hub_ordered_gap_detected) {
     CRPC_CHECK(seen);
 }
 
+CRPC_TEST(hub_ordered_reliable_gap_discards_stale_replay) {
+    hub h;
+    subscribe_options options;
+    options.max_messages = 64;
+    options.max_replay = 64;
+    options.max_bytes = 1u << 20;
+    options.retransmit_budget = 10;
+    CRPC_CHECK(h.subscribe("t", 1, delivery_mode::reliable, true, options).ok());
+    auto connection = h.attach(1);
+    CRPC_CHECK(connection != hub::invalid_connection);
+
+    h.publish("t", as_bytes("a"), delivery_mode::reliable); // seq 1, topic_seq 1
+    push_message message;
+    CRPC_CHECK(h.try_take(connection, std::string_view("t"), message));
+    CRPC_CHECK_EQ(message.seq, static_cast<u64>(1));
+
+    publish_options jump;
+    jump.has_topic_seq = true;
+    jump.topic_seq = 5;
+    h.publish("t", as_bytes("e"), delivery_mode::reliable, jump); // gap -> seq 2, ts 5
+    CRPC_CHECK(h.try_take(connection, std::string_view("t"), message));
+    CRPC_CHECK_EQ(message.seq, static_cast<u64>(2));
+    CRPC_CHECK_EQ(message.topic_seq, static_cast<u64>(5));
+
+    publish_options next;
+    next.has_topic_seq = true;
+    next.topic_seq = 6;
+    h.publish("t", as_bytes("f"), delivery_mode::reliable, next); // seq 3, ts 6
+    CRPC_CHECK(h.try_take(connection, std::string_view("t"), message));
+    CRPC_CHECK_EQ(message.topic_seq, static_cast<u64>(6));
+
+    CRPC_CHECK(h.retransmit(1).ok());
+    bool stale = false;
+    while (h.try_take(connection, std::string_view("t"), message)) {
+        if (message.topic_seq < 5) {
+            stale = true;
+        }
+    }
+    CRPC_CHECK_FALSE(stale);
+    CRPC_CHECK_EQ(h.stats().ordered_gaps, static_cast<u64>(1));
+    CRPC_CHECK_EQ(h.stats().active_subscriptions, static_cast<u64>(1));
+}
+
+CRPC_TEST(hub_ordered_reliable_gap_front_replay_no_spurious_disconnect) {
+    hub h;
+    subscribe_options options;
+    options.max_messages = 64;
+    options.max_replay = 64;
+    options.max_bytes = 1u << 20;
+    options.retransmit_budget = 1;
+    CRPC_CHECK(h.subscribe("t", 1, delivery_mode::reliable, true, options).ok());
+    auto connection = h.attach(1);
+    CRPC_CHECK(connection != hub::invalid_connection);
+
+    h.publish("t", as_bytes("a"), delivery_mode::reliable); // seq 1, topic_seq 1
+    push_message message;
+    CRPC_CHECK(h.try_take(connection, std::string_view("t"), message));
+
+    publish_options jump;
+    jump.has_topic_seq = true;
+    jump.topic_seq = 5;
+    h.publish("t", as_bytes("e"), delivery_mode::reliable, jump); // gap -> seq 2, ts 5
+
+    const status first = h.retransmit_front(1, "t");
+    CRPC_CHECK(first.ok());
+    CRPC_CHECK(h.try_take(connection, std::string_view("t"), message));
+    CRPC_CHECK_EQ(message.seq, static_cast<u64>(2));
+    CRPC_CHECK_EQ(message.topic_seq, static_cast<u64>(5));
+
+    const status second = h.retransmit_front(1, "t");
+    CRPC_CHECK(second.ok());
+    CRPC_CHECK_EQ(h.stats().not_acknowledged, static_cast<u64>(0));
+    CRPC_CHECK_EQ(h.stats().active_subscriptions, static_cast<u64>(1));
+}
+
+CRPC_TEST(hub_ordered_reliable_gap_replay_trim_stats) {
+    hub h;
+    subscribe_options options;
+    options.max_messages = 8;
+    options.max_replay = 1;
+    options.max_bytes = 1u << 20;
+    options.retransmit_budget = 10;
+    CRPC_CHECK(h.subscribe("t", 1, delivery_mode::reliable, true, options).ok());
+    auto connection = h.attach(1);
+    CRPC_CHECK(connection != hub::invalid_connection);
+
+    h.publish("t", as_bytes("a"), delivery_mode::reliable); // seq 1, topic_seq 1
+    push_message message;
+    CRPC_CHECK(h.try_take(connection, std::string_view("t"), message));
+
+    publish_options jump;
+    jump.has_topic_seq = true;
+    jump.topic_seq = 5;
+    h.publish("t", as_bytes("e"), delivery_mode::reliable, jump); // gap -> seq 2, ts 5
+    CRPC_CHECK_EQ(h.stats().dropped_overflow, static_cast<u64>(0));
+    CRPC_CHECK_EQ(h.stats().queued_messages, static_cast<u64>(1));
+
+    CRPC_CHECK(h.retransmit(1).ok());
+    bool stale = false;
+    while (h.try_take(connection, std::string_view("t"), message)) {
+        if (message.topic_seq < 5) {
+            stale = true;
+        }
+    }
+    CRPC_CHECK_FALSE(stale);
+}
+
 // --- Hub: slow subscriber and leaks -----------------------------------------
 
 CRPC_TEST(hub_slow_subscriber_disconnected) {
@@ -1174,6 +1281,280 @@ CRPC_TEST(hub_stats_aggregates_track_every_mutation) {
     CRPC_CHECK_EQ(d.stats().active_queues, static_cast<u64>(0));
     CRPC_CHECK_EQ(d.stats().queued_messages, static_cast<u64>(0));
     CRPC_CHECK_EQ(d.stats().queued_bytes, static_cast<u64>(0));
+}
+
+// --- Hub: slow-subscriber high-water endpoint invariant ---------------------
+
+CRPC_TEST(hub_ack_drain_clears_slow_high_water) {
+    hub_options config;
+    config.slow_watermark_bytes = 64;
+    config.slow_timeout = std::chrono::milliseconds(1);
+    hub h(config);
+
+    subscribe_options options;
+    options.max_messages = 1000;
+    options.max_bytes = 1u << 20;
+    CRPC_CHECK(h.subscribe("t", 1, delivery_mode::reliable, false, options).ok());
+    auto connection = h.attach(1);
+    CRPC_CHECK(connection != hub::invalid_connection);
+
+    h.tick(0);
+    h.publish("t", as_bytes(std::string(100, 'x')), delivery_mode::reliable);
+    CRPC_CHECK(h.stats().queued_bytes > static_cast<u64>(64));
+
+    CRPC_CHECK(h.ack(1, "t", 1).ok());
+    CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(0));
+
+    h.tick(10'000'000);
+    CRPC_CHECK_EQ(h.stats().slow_disconnects, static_cast<u64>(0));
+    CRPC_CHECK_EQ(h.stats().active_subscriptions, static_cast<u64>(1));
+}
+
+CRPC_TEST(hub_overflow_drop_below_watermark_clears_high_water) {
+    hub_options config;
+    config.slow_watermark_bytes = 64;
+    config.slow_timeout = std::chrono::milliseconds(1);
+
+    // (a) drop_oldest brings the queue back below the watermark.
+    {
+        hub h(config);
+        subscribe_options options;
+        options.max_messages = 10;
+        options.max_bytes = 90;
+        options.on_overflow = overflow_policy::drop_oldest;
+        CRPC_CHECK(h.subscribe("t", 1, delivery_mode::reliable, false, options).ok());
+        auto connection = h.attach(1);
+        CRPC_CHECK(connection != hub::invalid_connection);
+        h.tick(0);
+        h.publish("t", as_bytes(std::string(80, 'a')), delivery_mode::reliable);
+        CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(80));
+        h.publish("t", as_bytes(std::string(20, 'b')), delivery_mode::reliable);
+        CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(20));
+        h.tick(10'000'000);
+        CRPC_CHECK_EQ(h.stats().slow_disconnects, static_cast<u64>(0));
+        CRPC_CHECK_EQ(h.stats().active_subscriptions, static_cast<u64>(1));
+    }
+
+    // (c) an over-size message drains the queue then is rejected by deliver().
+    {
+        hub h(config);
+        subscribe_options options;
+        options.max_messages = 10;
+        options.max_bytes = 100;
+        options.on_overflow = overflow_policy::drop_oldest;
+        CRPC_CHECK(h.subscribe("t", 1, delivery_mode::unreliable, false, options).ok());
+        auto connection = h.attach(1);
+        CRPC_CHECK(connection != hub::invalid_connection);
+        h.tick(0);
+        h.publish("t", as_bytes(std::string(80, 'a')), delivery_mode::unreliable);
+        CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(80));
+        h.publish("t", as_bytes(std::string(150, 'b')), delivery_mode::unreliable);
+        CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(0));
+        h.tick(10'000'000);
+        CRPC_CHECK_EQ(h.stats().slow_disconnects, static_cast<u64>(0));
+        CRPC_CHECK_EQ(h.stats().active_subscriptions, static_cast<u64>(1));
+    }
+}
+
+CRPC_TEST(hub_front_replay_capacity_reject_clears_high_water) {
+    hub_options config;
+    config.slow_watermark_bytes = 64;
+    config.slow_timeout = std::chrono::milliseconds(1);
+    hub h(config);
+    subscribe_options options;
+    options.max_messages = 8;
+    options.max_replay = 8;
+    options.max_bytes = 100;
+    options.retransmit_budget = 10;
+    CRPC_CHECK(h.subscribe("t", 1, delivery_mode::reliable, true, options).ok());
+    auto connection = h.attach(1);
+    CRPC_CHECK(connection != hub::invalid_connection);
+    h.tick(0);
+    h.publish("t", as_bytes(std::string(40, 'A')), delivery_mode::reliable); // seq 1
+    h.publish("t", as_bytes(std::string(40, 'B')), delivery_mode::reliable); // seq 2
+    push_message message;
+    CRPC_CHECK(h.try_take(connection, std::string_view("t"), message)); // seq 1
+    CRPC_CHECK(h.try_take(connection, std::string_view("t"), message)); // seq 2
+    h.publish("t", as_bytes(std::string(40, 'C')), delivery_mode::reliable); // seq 3
+    h.publish("t", as_bytes(std::string(30, 'u')), delivery_mode::unreliable);
+    CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(70));
+    const status rejected = h.retransmit_front(1, "t");
+    CRPC_CHECK_EQ(code_id(rejected.code()),
+                  code_id(rpc_code::resource_exhausted));
+    CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(40));
+    h.tick(10'000'000);
+    CRPC_CHECK_EQ(h.stats().slow_disconnects, static_cast<u64>(0));
+    CRPC_CHECK_EQ(h.stats().active_subscriptions, static_cast<u64>(1));
+}
+
+CRPC_TEST(hub_slow_timer_not_reset_by_overflow_churn) {
+    hub_options config;
+    config.slow_watermark_bytes = 64;
+    config.slow_timeout = std::chrono::milliseconds(1);
+    hub h(config);
+    subscribe_options options;
+    options.max_messages = 2;
+    options.max_bytes = 200;
+    options.on_overflow = overflow_policy::drop_oldest;
+    CRPC_CHECK(h.subscribe("t", 1, delivery_mode::unreliable, false, options).ok());
+    auto connection = h.attach(1);
+    CRPC_CHECK(connection != hub::invalid_connection);
+    h.tick(0);
+    h.publish("t", as_bytes(std::string(40, 'x')), delivery_mode::unreliable);
+    h.publish("t", as_bytes(std::string(40, 'x')), delivery_mode::unreliable);
+    CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(80));
+    h.tick(500'000);
+    h.publish("t", as_bytes(std::string(40, 'x')), delivery_mode::unreliable);
+    CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(80));
+    h.tick(1'200'000);
+    CRPC_CHECK_EQ(h.stats().slow_disconnects, static_cast<u64>(1));
+    CRPC_CHECK_EQ(h.stats().active_subscriptions, static_cast<u64>(0));
+}
+
+CRPC_TEST(hub_slow_timer_not_reset_by_front_replay_churn) {
+    hub_options config;
+    config.slow_watermark_bytes = 64;
+    config.slow_timeout = std::chrono::milliseconds(1);
+    hub h(config);
+    subscribe_options options;
+    options.max_messages = 8;
+    options.max_replay = 8;
+    options.max_bytes = 100;
+    options.retransmit_budget = 10;
+    CRPC_CHECK(h.subscribe("t", 1, delivery_mode::reliable, true, options).ok());
+    auto connection = h.attach(1);
+    CRPC_CHECK(connection != hub::invalid_connection);
+    h.tick(0);
+    h.publish("t", as_bytes(std::string(40, 'A')), delivery_mode::reliable); // seq 1
+    push_message message;
+    CRPC_CHECK(h.try_take(connection, std::string_view("t"), message));
+    h.publish("t", as_bytes(std::string(50, 'u')), delivery_mode::unreliable);
+    h.publish("t", as_bytes(std::string(40, 'B')), delivery_mode::reliable); // seq 2
+    CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(90));
+    h.tick(500'000);
+    CRPC_CHECK(h.retransmit_front(1, "t").ok());
+    CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(80));
+    h.tick(1'200'000);
+    CRPC_CHECK_EQ(h.stats().slow_disconnects, static_cast<u64>(1));
+    CRPC_CHECK_EQ(h.stats().active_subscriptions, static_cast<u64>(0));
+}
+
+CRPC_TEST(hub_slow_timer_not_reset_by_tail_requeue_churn) {
+    hub_options config;
+    config.slow_watermark_bytes = 64;
+    config.slow_timeout = std::chrono::milliseconds(1);
+    hub h(config);
+    subscribe_options options;
+    options.max_messages = 8;
+    options.max_replay = 8;
+    options.max_bytes = 100;
+    options.retransmit_budget = 10;
+    CRPC_CHECK(h.subscribe("t", 1, delivery_mode::reliable, false, options).ok());
+    auto connection = h.attach(1);
+    CRPC_CHECK(connection != hub::invalid_connection);
+    h.tick(0);
+    h.publish("t", as_bytes(std::string(40, 'A')), delivery_mode::reliable); // seq 1
+    push_message message;
+    CRPC_CHECK(h.try_take(connection, std::string_view("t"), message));
+    h.publish("t", as_bytes(std::string(50, 'u')), delivery_mode::unreliable);
+    h.publish("t", as_bytes(std::string(40, 'B')), delivery_mode::reliable); // seq 2
+    CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(90));
+    h.tick(500'000);
+    CRPC_CHECK(h.retransmit(1).ok());
+    CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(80));
+    h.tick(1'200'000);
+    CRPC_CHECK_EQ(h.stats().slow_disconnects, static_cast<u64>(1));
+    CRPC_CHECK_EQ(h.stats().active_subscriptions, static_cast<u64>(0));
+}
+
+CRPC_TEST(hub_take_drain_clears_slow_high_water) {
+    hub_options config;
+    config.slow_watermark_bytes = 64;
+    config.slow_timeout = std::chrono::milliseconds(1);
+    hub h(config);
+
+    subscribe_options options;
+    options.max_messages = 1000;
+    options.max_bytes = 1u << 20;
+    CRPC_CHECK(h.subscribe("t", 1, delivery_mode::reliable, false, options).ok());
+    auto connection = h.attach(1);
+    CRPC_CHECK(connection != hub::invalid_connection);
+
+    h.tick(0);
+    h.publish("t", as_bytes(std::string(80, 'x')), delivery_mode::reliable);
+    CRPC_CHECK(h.stats().queued_bytes > static_cast<u64>(64));
+
+    push_message message;
+    CRPC_CHECK(h.try_take(connection, std::string_view("t"), message));
+    CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(0));
+
+    h.tick(10'000'000);
+    CRPC_CHECK_EQ(h.stats().slow_disconnects, static_cast<u64>(0));
+    CRPC_CHECK_EQ(h.stats().active_subscriptions, static_cast<u64>(1));
+}
+
+CRPC_TEST(hub_requeue_success_clears_slow_high_water) {
+    hub_options config;
+    config.slow_watermark_bytes = 64;
+    config.slow_timeout = std::chrono::milliseconds(1);
+    hub h(config);
+
+    subscribe_options options;
+    options.max_messages = 8;
+    options.max_bytes = 100;
+    options.on_overflow = overflow_policy::drop_oldest;
+    options.retransmit_budget = 10;
+    CRPC_CHECK(h.subscribe("t", 1, delivery_mode::reliable, false, options).ok());
+    auto connection = h.attach(1);
+    CRPC_CHECK(connection != hub::invalid_connection);
+
+    h.tick(0);
+    h.publish("t", as_bytes(std::string(20, 'a')), delivery_mode::reliable); // seq 1
+    push_message message;
+    CRPC_CHECK(h.try_take(connection, std::string_view("t"), message));
+    h.publish("t", as_bytes(std::string(90, 'u')), delivery_mode::unreliable);
+    CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(90));
+
+    h.tick(500'000);
+    CRPC_CHECK(h.retransmit(1).ok());
+    CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(20));
+    CRPC_CHECK_EQ(h.stats().dropped_overflow, static_cast<u64>(1));
+
+    h.tick(1'200'000);
+    CRPC_CHECK_EQ(h.stats().slow_disconnects, static_cast<u64>(0));
+    CRPC_CHECK_EQ(h.stats().active_subscriptions, static_cast<u64>(1));
+}
+
+CRPC_TEST(hub_front_replay_success_clears_slow_high_water) {
+    hub_options config;
+    config.slow_watermark_bytes = 64;
+    config.slow_timeout = std::chrono::milliseconds(1);
+    hub h(config);
+
+    subscribe_options options;
+    options.max_messages = 8;
+    options.max_replay = 8;
+    options.max_bytes = 100;
+    options.retransmit_budget = 10;
+    CRPC_CHECK(h.subscribe("t", 1, delivery_mode::reliable, true, options).ok());
+    auto connection = h.attach(1);
+    CRPC_CHECK(connection != hub::invalid_connection);
+
+    h.tick(0);
+    h.publish("t", as_bytes(std::string(20, 'a')), delivery_mode::reliable); // seq 1
+    push_message message;
+    CRPC_CHECK(h.try_take(connection, std::string_view("t"), message));
+    h.publish("t", as_bytes(std::string(90, 'u')), delivery_mode::unreliable);
+    CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(90));
+
+    h.tick(500'000);
+    CRPC_CHECK(h.retransmit_front(1, "t").ok());
+    CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(20));
+    CRPC_CHECK_EQ(h.stats().dropped_overflow, static_cast<u64>(1));
+
+    h.tick(1'200'000);
+    CRPC_CHECK_EQ(h.stats().slow_disconnects, static_cast<u64>(0));
+    CRPC_CHECK_EQ(h.stats().active_subscriptions, static_cast<u64>(1));
 }
 
 CRPC_TEST_MAIN()

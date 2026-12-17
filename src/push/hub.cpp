@@ -210,6 +210,13 @@ struct hub::impl {
         }
     }
 
+    void maybe_clear_high_water(subscription_state& sub) noexcept {
+        if (sub.queue.empty() || sub.queued_bytes <= options.slow_watermark_bytes) {
+            sub.high_water = false;
+            sub.high_water_since_ns = 0;
+        }
+    }
+
     // --- incremental accounting ----------------------------------------------
     //
     // Every mutation of a subscription's queue, or of the subscription table,
@@ -344,6 +351,7 @@ struct hub::impl {
             }
             if (sub.queue.size() >= max_messages ||
                 sub.queued_bytes + entry.bytes > max_bytes) {
+                maybe_clear_high_water(sub);
                 return false;
             }
         }
@@ -364,6 +372,7 @@ struct hub::impl {
             ++counters.retransmits;
         }
         note_high_water(sub);
+        maybe_clear_high_water(sub);
         return true;
     }
 
@@ -417,6 +426,10 @@ struct hub::impl {
                            rpc_code::failed_precondition, topic_seq,
                            sub.expected_topic_seq);
                 clear_queue(sub);
+                if (sub.next_seq > 1 && sub.next_seq - 1 > sub.acked_upto) {
+                    sub.acked_upto = sub.next_seq - 1;
+                }
+                sub.replay.clear();
                 sub.expected_topic_seq = topic_seq + 1;
             } else {
                 ++counters.ordered_duplicates;
@@ -464,6 +477,7 @@ struct hub::impl {
                        rpc_code::resource_exhausted, topic_seq, bytes);
             if (sub.queue.size() >= max_messages ||
                 sub.queued_bytes + bytes > max_bytes) {
+                maybe_clear_high_water(sub);
                 ++counters.dropped_overflow;
                 if (!reliable) {
                     ++counters.dropped_unreliable;
@@ -508,6 +522,7 @@ struct hub::impl {
 
         queue_push_back(sub, std::move(message));
         note_high_water(sub);
+        maybe_clear_high_water(sub);
         return false;
     }
 
@@ -591,6 +606,7 @@ struct hub::impl {
         }
         if (sub.queue.size() + needed > count_capacity ||
             sub.queued_bytes + needed_bytes > byte_capacity) {
+            maybe_clear_high_water(sub);
             return status(rpc_error(rpc_code::resource_exhausted,
                                     "queue cannot hold the replay window"));
         }
@@ -617,6 +633,7 @@ struct hub::impl {
             }
         }
         note_high_water(sub);
+        maybe_clear_high_water(sub);
         return status{};
     }
 
@@ -649,10 +666,7 @@ struct hub::impl {
         if (was_reliable) {
             mark_replay_transmitted(sub, seq);
         }
-        if (sub.queue.empty() || sub.queued_bytes <= options.slow_watermark_bytes) {
-            sub.high_water = false;
-            sub.high_water_since_ns = 0;
-        }
+        maybe_clear_high_water(sub);
         return true;
     }
 
@@ -916,6 +930,7 @@ struct hub::impl {
                 ++it;
             }
         }
+        maybe_clear_high_water(sub);
         return status{};
     }
 
