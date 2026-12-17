@@ -415,6 +415,12 @@ CRPC_TEST(distributed_push_recovers_after_middle_hop_partition) {
     // The middle hop is down. The upstream hub keeps the subscription and
     // queues the message for the disconnected bridge; it is not acked.
     hop2.stop();
+    // stop() closes the bridge's client connection, but the server-side detach
+    // runs asynchronously on the shard thread. Wait for it to complete before
+    // publishing: a detach that lands after the publish clears the queue and
+    // would zero the count this test observes.
+    CRPC_CHECK(crpc_test::wait_for(
+        [&b] { return b.srv->stats().push_active_connections == 0; }, 5000));
     const std::string second = "during-partition";
     CRPC_CHECK(a.srv->publish(
         topic,
@@ -424,6 +430,11 @@ CRPC_TEST(distributed_push_recovers_after_middle_hop_partition) {
     CRPC_CHECK(crpc_test::wait_for([&hop1] { return hop1.relayed() == 2; }, 5000));
     CRPC_CHECK(crpc_test::wait_for(
         [&b] { return b.srv->stats().push_queued_messages >= 1; }, 5000));
+    // >= 1 alone can be satisfied by an underflowed counter (a lost increment
+    // wraps after any earlier pop); pin the exact queue contents instead.
+    const crpc::server::statistics queued = b.srv->stats();
+    CRPC_CHECK_EQ(std::size_t{1}, queued.push_queued_messages);
+    CRPC_CHECK_EQ(second.size(), queued.push_queued_bytes);
 
     // Reconnecting the same bridge subscriber id replays the unacknowledged
     // message; the downstream subscriber sees it exactly once.

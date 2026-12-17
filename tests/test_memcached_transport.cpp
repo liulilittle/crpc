@@ -37,7 +37,30 @@ std::vector<std::byte> to_bytes(std::string_view text) {
 
 class noop_completion final : public crpc::io::completion {
 public:
-    void complete(crpc::io::io_result) noexcept override {}
+    void complete(crpc::io::io_result result) noexcept override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            done_ = true;
+            ec_ = result.ec;
+        }
+        cv_.notify_all();
+    }
+
+    void wait() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this] { return done_; });
+    }
+
+    [[nodiscard]] std::error_code ec() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return ec_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    bool done_ = false;
+    std::error_code ec_{};
 };
 
 // Records everything the client writes, so a case can wait until the request has
@@ -131,6 +154,8 @@ CRPC_TEST(transport_round_trip_store_and_get) {
     noop_completion done;
     const std::vector<std::byte> stored = to_bytes("STORED\r\n");
     pair.second->sink().push(crpc::span<const std::byte>(stored.data(), stored.size()), &done);
+    done.wait();
+    CRPC_CHECK(!done.ec());
     caller.join();
     CRPC_CHECK(outcome.has_value());
     if (!outcome.has_value()) {
@@ -168,6 +193,8 @@ CRPC_TEST(transport_get_miss_is_empty_value_list) {
     noop_completion done;
     const std::vector<std::byte> miss = to_bytes("END\r\n");
     pair.second->sink().push(crpc::span<const std::byte>(miss.data(), miss.size()), &done);
+    done.wait();
+    CRPC_CHECK(!done.ec());
     caller.join();
     CRPC_CHECK(outcome.has_value());
     if (!outcome.has_value()) {
@@ -202,20 +229,27 @@ CRPC_TEST(transport_reassembles_fragmented_value) {
     CRPC_CHECK(server.wait_for(request.size(), 5000));
 
     // Push the reply in many small pieces, with the header split from the value
-    // and the value split across pushes: the parser must reassemble it.
-    noop_completion done;
+    // and the value split across pushes: the parser must reassemble it. Each
+    // push waits for its own completion so only one write is ever in flight on
+    // this in-process direction (io.hpp invariant I5).
     const std::string header = "VALUE big 0 " + std::to_string(value.size()) + "\r\n";
     const std::string body = value + "\r\nEND\r\n";
     const std::vector<std::byte> header_bytes = to_bytes(header);
+    noop_completion header_done;
     pair.second->sink().push(
-        crpc::span<const std::byte>(header_bytes.data(), header_bytes.size()), &done);
+        crpc::span<const std::byte>(header_bytes.data(), header_bytes.size()), &header_done);
+    header_done.wait();
+    CRPC_CHECK(!header_done.ec());
 
     constexpr std::size_t piece = 4096;
     for (std::size_t offset = 0; offset < body.size(); offset += piece) {
         const std::size_t count = std::min(piece, body.size() - offset);
         const std::vector<std::byte> chunk = to_bytes(body.substr(offset, count));
+        noop_completion piece_done;
         pair.second->sink().push(
-            crpc::span<const std::byte>(chunk.data(), chunk.size()), &done);
+            crpc::span<const std::byte>(chunk.data(), chunk.size()), &piece_done);
+        piece_done.wait();
+        CRPC_CHECK(!piece_done.ec());
     }
     caller.join();
     CRPC_CHECK(outcome.has_value());
@@ -255,6 +289,8 @@ CRPC_TEST(transport_reports_eof_mid_reply) {
     noop_completion done;
     const std::vector<std::byte> partial = to_bytes("VALUE k 0 5\r\nhe");
     pair.second->sink().push(crpc::span<const std::byte>(partial.data(), partial.size()), &done);
+    done.wait();
+    CRPC_CHECK(!done.ec());
     pair.second->close();
     caller.join();
     CRPC_CHECK(outcome.has_value());
@@ -373,6 +409,8 @@ CRPC_TEST(transport_rejects_unsolicited_bytes) {
     noop_completion done;
     const std::vector<std::byte> two = to_bytes("END\r\nSTORED\r\n");
     pair.second->sink().push(crpc::span<const std::byte>(two.data(), two.size()), &done);
+    done.wait();
+    CRPC_CHECK(!done.ec());
     caller.join();
     CRPC_CHECK(outcome.has_value());
     if (!outcome.has_value()) {
