@@ -343,7 +343,7 @@ result<std::string> format_integer(std::int64_t value,
         return invalid("unsupported locale \"" + options.locale +
                        "\": en, de, zh and fr are implemented");
     }
-    if (options.use_currency && options.currency.size() != 3) {
+    if (options.use_currency && !options.percent && options.currency.size() != 3) {
         return invalid("currency must be a three-letter ISO 4217 code, got \"" +
                        options.currency + "\"");
     }

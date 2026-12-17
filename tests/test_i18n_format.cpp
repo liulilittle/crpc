@@ -320,4 +320,26 @@ CRPC_TEST(format_rejects_invalid_options_and_values) {
                   crpc::i18n::format_number(HUGE_VAL, plain("en-US")).code());
 }
 
+CRPC_TEST(format_integer_ignores_currency_in_percent_mode) {
+    // Percent takes precedence over use_currency, so the currency field is
+    // ignored (not validated) in percent mode -- same as format_number.
+    locale_format_options pct = plain("en-US", 0);
+    pct.percent = true;
+    pct.use_currency = true;
+    pct.currency = "";
+    CRPC_CHECK_EQ(std::string("100%"),
+                  text_of(crpc::i18n::format_integer(1, pct)));
+    CRPC_CHECK_EQ(std::string("1%"),
+                  text_of(crpc::i18n::format_number(0.01, pct)));
+
+    // Non-percent still rejects a malformed currency code on both formatters.
+    locale_format_options bad = plain("en-US");
+    bad.use_currency = true;
+    bad.currency = "US";
+    CRPC_CHECK_EQ(crpc::rpc_code::invalid_argument,
+                  crpc::i18n::format_integer(1, bad).code());
+    CRPC_CHECK_EQ(crpc::rpc_code::invalid_argument,
+                  crpc::i18n::format_number(1.0, bad).code());
+}
+
 CRPC_TEST_MAIN()

@@ -388,22 +388,24 @@ const std::string* message_catalog::find_message(const locale_block& block,
 
 result<std::string> message_catalog::get(std::string_view key,
                                          std::string_view locale) const {
-    std::string requested = locale.empty() ? current_ : normalize_locale(locale);
+    std::string requested =
+        (locale.empty() || ascii_equal_ignore_case(locale, "C"))
+            ? current_
+            : normalize_locale(locale);
     std::string last = requested;
 
     if (const locale_block* block = find_block(requested)) {
         if (const std::string* message = find_message(*block, key)) {
             return *message;
         }
-    } else {
-        const std::string language = language_of(requested);
+    }
+    const std::string language = language_of(requested);
+    if (language != requested) {
+        last = language;
         if (const locale_block* language_block = find_block(language)) {
-            last = language;
             if (const std::string* message = find_message(*language_block, key)) {
                 return *message;
             }
-        } else {
-            last = language;
         }
     }
 
@@ -425,7 +427,9 @@ result<std::string> message_catalog::plural(std::string_view key,
                                             std::int64_t count,
                                             std::string_view locale) const {
     const std::string requested =
-        locale.empty() ? current_ : normalize_locale(locale);
+        (locale.empty() || ascii_equal_ignore_case(locale, "C"))
+            ? current_
+            : normalize_locale(locale);
     const plural_category selected = plural_category_for(requested, count);
     const std::string suffix = "." + std::string(to_string(selected));
 
@@ -443,8 +447,9 @@ result<std::string> message_catalog::plural(std::string_view key,
         if (const std::string* message = lookup(*block)) {
             return *message;
         }
-    } else {
-        const std::string language = language_of(requested);
+    }
+    const std::string language = language_of(requested);
+    if (language != requested) {
         if (const locale_block* language_block = find_block(language)) {
             if (const std::string* message = lookup(*language_block)) {
                 return *message;

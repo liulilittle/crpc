@@ -254,4 +254,160 @@ CRPC_TEST(catalog_load_rejects_broken_input) {
                   crpc::i18n::message_catalog::load("[en\n", "ini").code());
 }
 
+CRPC_TEST(catalog_current_locale_sentinel_accepts_capital_and_lowercase_c) {
+    // "C" and "c" select the current locale, not a literal [c] section. The
+    // catalog has no [c] section, so a plain normalized "c" lookup would fall
+    // through to the default locale (en) instead of the current one (de).
+    static constexpr std::string_view kSentinel =
+        "[en]\n"
+        "greeting = Hello, {name}!\n"
+        "only_en = English only\n"
+        "[de]\n"
+        "greeting = Hallo, {name}!\n"
+        "notes.one = {count} Datei\n"
+        "notes.other = {count} Dateien\n"
+        "[fr]\n"
+        "greeting = Bonjour\n";
+    const auto loaded = crpc::i18n::message_catalog::load(kSentinel, "ini");
+    CRPC_REQUIRE(loaded.ok());
+    const auto catalog = loaded.value();
+    auto mutable_catalog = catalog;
+    CRPC_REQUIRE(mutable_catalog.set_locale("de"));
+
+    CRPC_CHECK_EQ(std::string("Hallo, {name}!"),
+                  text_of(mutable_catalog.get("greeting", "C")));
+    CRPC_CHECK_EQ(std::string("Hallo, {name}!"),
+                  text_of(mutable_catalog.get("greeting", "c")));
+    CRPC_CHECK_EQ(std::string("Hallo, {name}!"),
+                  text_of(mutable_catalog.get("greeting", "")));
+
+    // "notes" exists only in de (default en has no notes.*), so these checks
+    // are only satisfiable when "C"/"c" resolve to current_ (de).
+    CRPC_CHECK_EQ(std::string("{count} Datei"),
+                  text_of(mutable_catalog.plural("notes", 1, "C")));
+    CRPC_CHECK_EQ(std::string("{count} Dateien"),
+                  text_of(mutable_catalog.plural("notes", 2, "C")));
+    CRPC_CHECK_EQ(std::string("{count} Datei"),
+                  text_of(mutable_catalog.plural("notes", 1, "c")));
+    CRPC_CHECK_EQ(std::string("{count} Dateien"),
+                  text_of(mutable_catalog.plural("notes", 2, "c")));
+    CRPC_CHECK_EQ(std::string("{count} Datei"),
+                  text_of(mutable_catalog.plural("notes", 1, "")));
+
+    // format delegates to get and inherits the sentinel.
+    const std::vector<std::pair<std::string_view, std::string_view>> named = {
+        {"name", "Ada"}};
+    CRPC_CHECK_EQ(std::string("Hallo, Ada!"),
+                  text_of(mutable_catalog.format("greeting", named, "C")));
+    CRPC_CHECK_EQ(std::string("Hallo, Ada!"),
+                  text_of(mutable_catalog.format("greeting", named, "c")));
+
+    // An explicit locale is still honored, not replaced by current_.
+    CRPC_CHECK_EQ(std::string("Bonjour"), text_of(mutable_catalog.get("greeting", "fr")));
+
+    // Strict mode: the sentinel resolves current_ without a default fallback.
+    crpc::i18n::message_catalog_options strict;
+    strict.fallback_to_default = false;
+    const auto strict_loaded = crpc::i18n::message_catalog::load(kSentinel, "ini", strict);
+    CRPC_REQUIRE(strict_loaded.ok());
+    auto strict_catalog = strict_loaded.value();
+    CRPC_REQUIRE(strict_catalog.set_locale("de"));
+    CRPC_CHECK_EQ(std::string("Hallo, {name}!"),
+                  text_of(strict_catalog.get("greeting", "C")));
+    CRPC_CHECK_EQ(std::string("Hallo, {name}!"),
+                  text_of(strict_catalog.get("greeting", "c")));
+    CRPC_CHECK_EQ(std::string("{count} Datei"),
+                  text_of(strict_catalog.plural("notes", 1, "C")));
+    const auto strict_missing = strict_catalog.get("only_en", "C");
+    CRPC_CHECK_FALSE(strict_missing.ok());
+    CRPC_CHECK_EQ(crpc::rpc_code::not_found, strict_missing.code());
+}
+
+CRPC_TEST(catalog_region_section_missing_key_falls_back_to_language) {
+    // Requested locale -> its language -> default_locale, even when the
+    // requested section exists but lacks the key.
+    static constexpr std::string_view kRegional =
+        "[en]\n"
+        "greeting = Hello\n"
+        "files.one = {count} file\n"
+        "files.other = {count} files\n"
+        "only_en = English only\n"
+        "[fr]\n"
+        "greeting = Bonjour\n"
+        "files.one = {count} fichier\n"
+        "files.other = {count} fichiers\n"
+        "items.other = {count} articles\n"
+        "[fr-CA]\n"
+        "own = Qu\xC3\xA9" "b\xC3\xA9" "cois\n"
+        "items.other = {count} articles canadiens\n";
+    const auto loaded = crpc::i18n::message_catalog::load(kRegional, "ini");
+    CRPC_REQUIRE(loaded.ok());
+    const auto catalog = loaded.value();
+
+    // fr-CA lacks greeting: fall back to its language fr.
+    CRPC_CHECK_EQ(std::string("Bonjour"), text_of(catalog.get("greeting", "fr-CA")));
+    // fr-CA lacks files.*: plural falls back to fr with the requested
+    // category (fr: one at 0, other at 2).
+    CRPC_CHECK_EQ(std::string("{count} fichier"),
+                  text_of(catalog.plural("files", 0, "fr-CA")));
+    CRPC_CHECK_EQ(std::string("{count} fichiers"),
+                  text_of(catalog.plural("files", 2, "fr-CA")));
+    // The region section's own keys still win over the language.
+    CRPC_CHECK_EQ(std::string("Qu\xC3\xA9" "b\xC3\xA9" "cois"),
+                  text_of(catalog.get("own", "fr-CA")));
+    CRPC_CHECK_EQ(std::string("{count} articles canadiens"),
+                  text_of(catalog.plural("items", 2, "fr-CA")));
+    // Default locale fallback is unchanged.
+    CRPC_CHECK_EQ(std::string("English only"), text_of(catalog.get("only_en", "fr-CA")));
+
+    // Strict mode drops the default step but keeps the language step.
+    crpc::i18n::message_catalog_options strict;
+    strict.fallback_to_default = false;
+    const auto strict_loaded = crpc::i18n::message_catalog::load(kRegional, "ini", strict);
+    CRPC_REQUIRE(strict_loaded.ok());
+    const auto strict_catalog = strict_loaded.value();
+    CRPC_CHECK_EQ(std::string("Bonjour"),
+                  text_of(strict_catalog.get("greeting", "fr-CA")));
+    CRPC_CHECK_EQ(std::string("{count} fichiers"),
+                  text_of(strict_catalog.plural("files", 2, "fr-CA")));
+
+    // get names the locale tried last: fr (the language), not fr-ca.
+    const auto strict_missing = strict_catalog.get("only_en", "fr-CA");
+    CRPC_CHECK_FALSE(strict_missing.ok());
+    CRPC_CHECK_EQ(crpc::rpc_code::not_found, strict_missing.code());
+    if (!strict_missing.ok()) {
+        const std::string& message = strict_missing.error().message;
+        CRPC_CHECK(message.find("\"fr\"") != std::string::npos);
+        CRPC_CHECK(message.find("fr-ca") == std::string::npos);
+    }
+    // plural keeps naming the requested locale.
+    const auto strict_plural_missing = strict_catalog.plural("absent", 2, "fr-CA");
+    CRPC_CHECK_FALSE(strict_plural_missing.ok());
+    CRPC_CHECK_EQ(crpc::rpc_code::not_found, strict_plural_missing.code());
+    if (!strict_plural_missing.ok()) {
+        CRPC_CHECK(strict_plural_missing.error().message.find("\"fr-ca\"") !=
+                   std::string::npos);
+    }
+}
+
+CRPC_TEST(plural_category_for_matches_portuguese_portugal_case_insensitively) {
+    using crpc::i18n::plural_category;
+    using crpc::i18n::plural_category_for;
+
+    // CLDR pt-PT: one i = 1 and v = 0, so 0 is other (plain pt has one at 0).
+    // The lookup lower-cases the tag, so the table entry must be lower-cased
+    // too for the binary search to reach it.
+    CRPC_CHECK_EQ(plural_category::other, plural_category_for("pt-PT", 0));
+    CRPC_CHECK_EQ(plural_category::other, plural_category_for("pt-pt", 0));
+    CRPC_CHECK_EQ(plural_category::other, plural_category_for("PT-pt", 0));
+    CRPC_CHECK_EQ(plural_category::other, plural_category_for("pt_PT", 0));
+    CRPC_CHECK_EQ(plural_category::one, plural_category_for("pt-PT", 1));
+    CRPC_CHECK_EQ(plural_category::many, plural_category_for("pt-PT", 1000000));
+    // Controls unchanged: pt and pt-BR (falls back to pt), unknown -> other.
+    CRPC_CHECK_EQ(plural_category::one, plural_category_for("pt", 0));
+    CRPC_CHECK_EQ(plural_category::one, plural_category_for("pt-BR", 0));
+    CRPC_CHECK_EQ(plural_category::other, plural_category_for("zz", 0));
+    CRPC_CHECK_EQ(plural_category::other, plural_category_for("zz", 1));
+}
+
 CRPC_TEST_MAIN()
