@@ -338,7 +338,9 @@ CRPC_TEST(actor_stop_from_inside_a_handler_completes_the_queue) {
     crpc::async::executor pool(single_worker());
     std::atomic<int> handled{0};
     std::atomic<bool> stopped_inside{false};
+    std::atomic<int> gate{-1};
     actor<int> a(pool, 16, [&](int&&) {
+        while (gate.load(std::memory_order_acquire) < 0) { std::this_thread::yield(); }
         const int now = handled.fetch_add(1, std::memory_order_acq_rel) + 1;
         if (now == 1) {
             stopped_inside.store(true, std::memory_order_release);
@@ -352,12 +354,12 @@ CRPC_TEST(actor_stop_from_inside_a_handler_completes_the_queue) {
     CRPC_REQUIRE(a.post(1).ok());
     CRPC_REQUIRE(a.post(2).ok());
     CRPC_REQUIRE(a.post(3).ok());
+    gate.store(1, std::memory_order_release);
 
     CRPC_CHECK(crpc_test::wait_for(
         [&] { return stopped_inside.load(std::memory_order_acquire); }, 5000));
     CRPC_CHECK(crpc_test::wait_for(
         [&] { return handled.load(std::memory_order_acquire) == 3; }, 5000));
-    a.stop();
     CRPC_CHECK_EQ(3, handled.load());
     CRPC_CHECK_FALSE(a.running());
 }
