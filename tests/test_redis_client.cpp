@@ -42,7 +42,7 @@ namespace {
 struct scripted_reply {
     std::vector<std::string> chunks;
     std::chrono::milliseconds delay{0};
-    std::vector<std::string> tail;
+    std::vector<std::string> tail{};
     std::chrono::milliseconds tail_delay{0};
 };
 
