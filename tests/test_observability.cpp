@@ -951,4 +951,241 @@ CRPC_TEST(trace_context_propagates_across_hop) {
     tracer.reset();
 }
 
+namespace {
+
+obs::traceparent_result parse_wire_flags(const char* suffix) {
+    const std::string wire =
+        std::string("00-00000000000000000000000000000001-0000000000000002-") + suffix;
+    return obs::parse_traceparent(std::string_view(wire));
+}
+
+int hex_digit_value(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    return -1;
+}
+
+int format_flags_suffix(const obs::trace_context& context, char out[55]) {
+    const std::size_t length = obs::format_traceparent(context, out, 55);
+    CRPC_CHECK_EQ(length, std::size_t{55});
+    const int high = hex_digit_value(out[53]);
+    const int low = hex_digit_value(out[54]);
+    CRPC_CHECK(high >= 0);
+    CRPC_CHECK(low >= 0);
+    return (high << 4) | low;
+}
+
+} // namespace
+
+CRPC_TEST(flag_bits_survive_child_span) {
+    obs::tracer& tracer = obs::tracer::instance();
+    tracer.reset();
+
+    collecting_exporter exported;
+    obs::tracer_config config;
+    config.sample_rate = 1.0;
+    config.queue_capacity = 64;
+    tracer.configure(config);
+    tracer.set_exporter(&exported);
+    tracer.start();
+
+    {
+        // child + sampled + future bits: 0x03 and 0xFF keep every bit.
+        const obs::traceparent_result p03 = parse_wire_flags("03");
+        CRPC_CHECK(p03.ok());
+        CRPC_CHECK_EQ(static_cast<int>(p03.context.flags), 0x03);
+        obs::span c03 = tracer.start_span("c03", p03.context);
+        CRPC_CHECK(c03.active());
+        CRPC_CHECK(c03.sampled());
+        const obs::trace_context ctx03 = c03.context();
+        CRPC_CHECK_EQ(static_cast<int>(ctx03.flags), 0x03);
+        CRPC_CHECK(ctx03.trace == p03.context.trace);
+        CRPC_CHECK(ctx03.parent == p03.context.span);
+        char header[55];
+        CRPC_CHECK_EQ(format_flags_suffix(ctx03, header), 0x03);
+        CRPC_CHECK_EQ(header[53], '0');
+        CRPC_CHECK_EQ(header[54], '3');
+        c03.finish();
+
+        const obs::traceparent_result pff = parse_wire_flags("ff");
+        CRPC_CHECK(pff.ok());
+        obs::span cff = tracer.start_span("cff", pff.context);
+        CRPC_CHECK(cff.sampled());
+        const obs::trace_context ctxff = cff.context();
+        CRPC_CHECK_EQ(static_cast<int>(ctxff.flags), 0xFF);
+        char header_ff[55];
+        CRPC_CHECK_EQ(format_flags_suffix(ctxff, header_ff), 0xFF);
+        CRPC_CHECK_EQ(header_ff[53], 'f');
+        CRPC_CHECK_EQ(header_ff[54], 'f');
+        cff.finish();
+
+        // child + unsampled + future bits: 0xFE and 0x02 keep bit1..7, clear bit0.
+        const char* suffix_list[] = {"fe", "02"};
+        for (const char* suffix : suffix_list) {
+            const obs::traceparent_result parsed = parse_wire_flags(suffix);
+            CRPC_CHECK(parsed.ok());
+            const int expected = suffix[0] == 'f' ? 0xFE : 0x02;
+            obs::span unsampled = tracer.start_span("unsampled", parsed.context);
+            CRPC_CHECK(unsampled.active());
+            CRPC_CHECK_FALSE(unsampled.sampled());
+            const obs::trace_context ctx = unsampled.context();
+            CRPC_CHECK_EQ(static_cast<int>(ctx.flags), expected);
+            char suffix_out[55];
+            CRPC_CHECK_EQ(format_flags_suffix(ctx, suffix_out), expected);
+            CRPC_CHECK_EQ(suffix_out[53], suffix[0]);
+            CRPC_CHECK_EQ(suffix_out[54], suffix[1]);
+
+            // Multi-hop: start_child preserves every bit across hops.
+            obs::span hop1 = unsampled.start_child("hop1");
+            CRPC_CHECK_FALSE(hop1.sampled());
+            const obs::trace_context ctx1 = hop1.context();
+            CRPC_CHECK_EQ(static_cast<int>(ctx1.flags), expected);
+            CRPC_CHECK(ctx1.parent == ctx.span);
+            obs::span hop2 = hop1.start_child("hop2");
+            CRPC_CHECK_FALSE(hop2.sampled());
+            const obs::trace_context ctx2 = hop2.context();
+            CRPC_CHECK_EQ(static_cast<int>(ctx2.flags), expected);
+            char hop_header[55];
+            CRPC_CHECK_EQ(format_flags_suffix(ctx2, hop_header), expected);
+        }
+    }
+    tracer.shutdown();
+
+    // Exported span_data.flags agrees with the span context (only sampled spans export).
+    std::lock_guard<std::mutex> lock(exported.mutex);
+    CRPC_CHECK_EQ(exported.spans.size(), std::size_t{2});
+    bool saw03 = false;
+    bool sawff = false;
+    for (const obs::span_data& data : exported.spans) {
+        CRPC_CHECK(data.sampled());
+        const std::string_view name(data.name, data.name_len);
+        if (name == "c03") {
+            saw03 = true;
+            CRPC_CHECK_EQ(static_cast<int>(data.flags), 0x03);
+        } else if (name == "cff") {
+            sawff = true;
+            CRPC_CHECK_EQ(static_cast<int>(data.flags), 0xFF);
+        }
+    }
+    CRPC_CHECK(saw03);
+    CRPC_CHECK(sawff);
+    tracer.reset();
+}
+
+CRPC_TEST(flag_bits_root_behavior_and_dirty_parent) {
+    obs::tracer& tracer = obs::tracer::instance();
+    tracer.reset();
+
+    // Root with sample_rate=1.0 produces flags 0x01, sampled.
+    {
+        collecting_exporter exported;
+        tracer.reset();
+        obs::tracer_config config;
+        config.sample_rate = 1.0;
+        config.queue_capacity = 64;
+        tracer.configure(config);
+        tracer.set_exporter(&exported);
+        tracer.start();
+        obs::span root = tracer.start_span("root1");
+        CRPC_CHECK(root.sampled());
+        const obs::trace_context ctx = root.context();
+        CRPC_CHECK_EQ(static_cast<int>(ctx.flags), 0x01);
+        char header[55];
+        CRPC_CHECK_EQ(format_flags_suffix(ctx, header), 0x01);
+        CRPC_CHECK_EQ(header[53], '0');
+        CRPC_CHECK_EQ(header[54], '1');
+        root.finish();
+        tracer.shutdown();
+    }
+    tracer.reset();
+    {
+        // Root with sample_rate=0.0 produces flags 0x00, unsampled.
+        collecting_exporter exported;
+        obs::tracer_config config;
+        config.sample_rate = 0.0;
+        config.queue_capacity = 64;
+        tracer.configure(config);
+        tracer.set_exporter(&exported);
+        tracer.start();
+        obs::span root = tracer.start_span("root0");
+        CRPC_CHECK_FALSE(root.sampled());
+        CRPC_CHECK_EQ(static_cast<int>(root.context().flags), 0x00);
+        root.finish();
+        tracer.shutdown();
+    }
+    tracer.reset();
+    {
+        // Invalid parent with dirty flags: root discards every dirty bit.
+        obs::trace_context dirty;
+        dirty.flags = 0xFE;
+        obs::tracer_config config;
+        config.sample_rate = 0.0;
+        config.queue_capacity = 64;
+        tracer.configure(config);
+        collecting_exporter exported;
+        tracer.set_exporter(&exported);
+        tracer.start();
+        obs::span root0 = tracer.start_span("dirty0", dirty);
+        CRPC_CHECK_FALSE(root0.sampled());
+        CRPC_CHECK_EQ(static_cast<int>(root0.context().flags), 0x00);
+        tracer.shutdown();
+    }
+    tracer.reset();
+    {
+        obs::trace_context dirty;
+        dirty.flags = 0xFE;
+        obs::tracer_config config;
+        config.sample_rate = 1.0;
+        config.queue_capacity = 64;
+        tracer.configure(config);
+        collecting_exporter exported;
+        tracer.set_exporter(&exported);
+        tracer.start();
+        obs::span root1 = tracer.start_span("dirty1", dirty);
+        CRPC_CHECK(root1.sampled());
+        CRPC_CHECK_EQ(static_cast<int>(root1.context().flags), 0x01);
+        root1.finish();
+        tracer.shutdown();
+    }
+    tracer.reset();
+    {
+        // Invalid parent whose bit0 claims sampled while rate=0: bit0 must match sampled_.
+        obs::trace_context dirty;
+        dirty.flags = 0x01;
+        obs::tracer_config config;
+        config.sample_rate = 0.0;
+        config.queue_capacity = 64;
+        tracer.configure(config);
+        collecting_exporter exported;
+        tracer.set_exporter(&exported);
+        tracer.start();
+        obs::span root = tracer.start_span("dirtybit0", dirty);
+        CRPC_CHECK_FALSE(root.sampled());
+        CRPC_CHECK_EQ(static_cast<int>(root.context().flags), 0x00);
+        tracer.shutdown();
+    }
+    tracer.reset();
+    {
+        obs::trace_context dirty;
+        dirty.flags = 0x01;
+        obs::tracer_config config;
+        config.sample_rate = 1.0;
+        config.queue_capacity = 64;
+        tracer.configure(config);
+        collecting_exporter exported;
+        tracer.set_exporter(&exported);
+        tracer.start();
+        obs::span root = tracer.start_span("dirtybit1", dirty);
+        CRPC_CHECK(root.sampled());
+        CRPC_CHECK_EQ(static_cast<int>(root.context().flags), 0x01);
+        root.finish();
+        tracer.shutdown();
+    }
+    tracer.reset();
+}
+
 CRPC_TEST_MAIN()

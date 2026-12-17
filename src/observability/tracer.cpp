@@ -425,7 +425,12 @@ span tracer::start_span(std::string_view name, const trace_context& parent) noex
     result.data_.trace = trace;
     result.data_.span = generate_span_id();
     result.data_.parent = parent_span;
-    result.data_.flags = sampled ? trace_context::sampled_flag : 0;
+    trace_context next;
+    if (parent.trace.valid()) {
+        next = parent;
+    }
+    next.set_sampled(sampled);
+    result.data_.flags = next.flags;
     result.data_.status = rpc_code::ok;
     result.data_.attribute_count = 0;
     result.data_.dropped_attributes = 0;
