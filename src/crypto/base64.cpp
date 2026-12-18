@@ -122,7 +122,7 @@ result<std::string> base64_decode(std::string_view text) {
         }
     }
     if (data_end == 0) {
-        return rpc_error{rpc_code::decode_error, "base64 has no data"};
+        return out;
     }
 
     // Canonical encodings zero the unused low bits of the final sextet: with

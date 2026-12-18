@@ -143,6 +143,12 @@ CRPC_TEST(crypto_base64_matches_rfc4648) {
     CRPC_CHECK_EQ(std::string("fo"), crpc::crypto::base64_decode("Zm8=").value());
     CRPC_CHECK_EQ(std::string("foo"), crpc::crypto::base64_decode("Zm9v").value());
     CRPC_CHECK_EQ(std::string("foobar"), crpc::crypto::base64_decode("Zm9vYmFy").value());
+
+    // The empty byte string is the one case encode/decode must invert exactly:
+    // encode("") is pinned to "" above, so decode("") must succeed and be empty.
+    const auto empty_roundtrip =
+        crpc::crypto::base64_decode(crpc::crypto::base64_encode(std::string_view{}));
+    CRPC_CHECK(empty_roundtrip.ok() && empty_roundtrip.value().empty());
 }
 
 CRPC_TEST(crypto_base64_skips_whitespace_and_refuses_garbage) {
@@ -154,6 +160,9 @@ CRPC_TEST(crypto_base64_skips_whitespace_and_refuses_garbage) {
     CRPC_CHECK_FALSE(static_cast<bool>(crpc::crypto::base64_decode("Zm9v!mFy")));
     // Data after the padding cannot be a valid encoding.
     CRPC_CHECK_FALSE(static_cast<bool>(crpc::crypto::base64_decode("Zg==Zg==")));
+    // More than two padding characters is never canonical (guards the padding
+    // count so the empty-payload fix cannot be widened into accepting "====").
+    CRPC_CHECK_FALSE(static_cast<bool>(crpc::crypto::base64_decode("====")));
     // A lone sextet is not a whole byte.
     CRPC_CHECK_FALSE(static_cast<bool>(crpc::crypto::base64_decode("Z")));
 }
