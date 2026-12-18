@@ -85,10 +85,28 @@ struct close_info {
     return first.empty() ? std::string("en_US") : std::string(first);
 }
 
+// Converts a caller timeout in milliseconds to nanoseconds without signed
+// overflow. A non-positive value maps to zero (immediate expiry downstream);
+// a value too large for nanoseconds saturates to nanoseconds::max(); everything
+// else is converted exactly. The conversion is done here, before any multiply,
+// so no duration_cast ever multiplies an extreme millisecond rep by 1e6.
+[[nodiscard]] std::chrono::nanoseconds saturating_ms_to_ns(
+    std::chrono::milliseconds timeout) noexcept {
+    if (timeout <= std::chrono::milliseconds::zero()) {
+        return std::chrono::nanoseconds::zero();
+    }
+    const auto ns_max_as_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::nanoseconds::max());
+    if (timeout > ns_max_as_ms) {
+        return std::chrono::nanoseconds::max();
+    }
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(timeout);
+}
+
 // Computes an absolute steady_clock deadline from a caller timeout without
 // overflow. A timeout <= 0 yields "now" (immediate expiry); a huge timeout is
-// clamped to time_point::max(). Milliseconds -> nanoseconds is done only on the
-// small (clamped) value.
+// clamped to time_point::max(). The millisecond -> nanosecond conversion is
+// performed by saturating_ms_to_ns at each call site before this is called.
 [[nodiscard]] std::chrono::steady_clock::time_point deadline_after_ns(
     std::chrono::nanoseconds timeout) noexcept {
     const auto now = std::chrono::steady_clock::now();
@@ -446,7 +464,7 @@ status connection::replay_channels() {
 
 result<connection::confirm_event> connection::wait_confirm(
     std::uint16_t id, std::uint64_t target_tag, std::chrono::milliseconds timeout) {
-    const auto deadline = deadline_after_ns(std::chrono::duration_cast<std::chrono::nanoseconds>(timeout));
+    const auto deadline = deadline_after_ns(saturating_ms_to_ns(timeout));
     auto& results = confirm_results_[id];
     for (;;) {
         // Resume a half-content event left by a previous wait first; this may
@@ -533,8 +551,7 @@ result<connection::confirm_event> connection::wait_confirm(
 
 result<consumer_cancel> connection::wait_cancel(std::uint16_t id,
                                                 std::chrono::milliseconds timeout) {
-    const auto deadline = deadline_after_ns(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(timeout));
+    const auto deadline = deadline_after_ns(saturating_ms_to_ns(timeout));
     for (;;) {
         (void)drain_pending_content(deadline);
         const auto pending = consumer_cancels_.find(id);
@@ -1226,8 +1243,7 @@ bool connection::channel_closed(std::uint16_t id) const noexcept {
 
 result<delivery> connection::wait_delivery(std::uint16_t id,
                                            std::chrono::milliseconds timeout) {
-    const auto deadline = deadline_after_ns(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(timeout));
+    const auto deadline = deadline_after_ns(saturating_ms_to_ns(timeout));
     for (;;) {
         // Finish any half-assembled content left by a previous wait first.
         (void)drain_pending_content(deadline);
@@ -1289,8 +1305,7 @@ result<delivery> connection::wait_delivery(std::uint16_t id,
 }
 
 result<returned_message> connection::wait_return(std::chrono::milliseconds timeout) {
-    const auto deadline = deadline_after_ns(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(timeout));
+    const auto deadline = deadline_after_ns(saturating_ms_to_ns(timeout));
     for (;;) {
         (void)drain_pending_content(deadline);
         if (!returns_.empty()) {

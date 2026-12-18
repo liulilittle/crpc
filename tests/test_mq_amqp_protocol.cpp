@@ -1207,18 +1207,65 @@ CRPC_TEST(amqp_payload_frame_timeout_resumes_across_calls) {
     CRPC_CHECK_EQ(std::size_t{2}, d2.value().body.size());
 }
 
+// Seeds a complete, immediately available Basic.Deliver so an extreme-timeout
+// wait returns promptly once the deadline has been computed without UB. The
+// saturation path maps huge timeouts to a far-future (or immediate) deadline;
+// a ready delivery keeps the mock from going dark and spinning.
+void seed_ready_delivery(std::deque<bytes>& script) {
+    push_basic_deliver(script, 1);
+    push_content_header(script, 1, 2);
+    push_body(script, 1, 2);
+}
+
 CRPC_TEST(amqp_extreme_timeout_does_not_overflow) {
-    // milliseconds::max() must be saturated, not overflow now+timeout. The
-    // mock caps its own wait at dark_ms so this returns quickly; without
-    // saturation the deadline arithmetic would be UB / wrap to the past.
-    auto raw2 = std::make_unique<timeout_script_channel>();
-    raw2->dark_ms = std::chrono::milliseconds(5);
-    auto conn2 = make_timeout_connection(std::move(raw2));
-    auto channel2 = conn2->open_channel();
-    CRPC_REQUIRE(channel2.ok());
-    const auto d = channel2.value()->next_delivery(std::chrono::milliseconds::max());
+    // milliseconds::max() must be saturated before the ms->ns multiply. A bare
+    // duration_cast multiplies INT64_MAX by 1e6 and is UB; with saturation the
+    // deadline computation is clean and the queued delivery completes at once.
+    auto raw = std::make_unique<timeout_script_channel>();
+    auto* ch = raw.get();
+    auto conn = make_timeout_connection(std::move(raw));
+    seed_ready_delivery(ch->script);
+    auto channel = conn->open_channel();
+    CRPC_REQUIRE(channel.ok());
+    const auto d = channel.value()->next_delivery(std::chrono::milliseconds::max());
     CRPC_CHECK(d.ok());
-    CRPC_CHECK(conn2->is_open());
+    CRPC_CHECK(d.value().present);
+    CRPC_CHECK(conn->is_open());
+}
+
+CRPC_TEST(amqp_negative_extreme_timeout_does_not_overflow) {
+    // milliseconds::min() must saturate too: a bare duration_cast multiplies
+    // INT64_MIN by 1e6 and overflows on the negative side. Saturation to a
+    // non-positive nanosecond yields "now" from deadline_after_ns (immediate
+    // expiry), so the wait returns promptly with the connection still open.
+    auto raw = std::make_unique<timeout_script_channel>();
+    auto conn = make_timeout_connection(std::move(raw));
+    auto channel = conn->open_channel();
+    CRPC_REQUIRE(channel.ok());
+    const auto d = channel.value()->next_delivery(std::chrono::milliseconds::min());
+    CRPC_CHECK(d.ok());
+    CRPC_CHECK(conn->is_open());
+}
+
+CRPC_TEST(amqp_ms_to_ns_saturation_boundary_does_not_overflow) {
+    // Just above duration_cast<milliseconds>(nanoseconds::max()) the ms->ns
+    // conversion must saturate instead of overflowing; just below it stays
+    // exact. Both sides must complete without UB.
+    const auto ns_max_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::nanoseconds::max());
+    for (const auto timeout : {ns_max_ms - std::chrono::milliseconds(1),
+                               ns_max_ms, ns_max_ms + std::chrono::milliseconds(1)}) {
+        auto raw = std::make_unique<timeout_script_channel>();
+        auto* ch = raw.get();
+        auto conn = make_timeout_connection(std::move(raw));
+        seed_ready_delivery(ch->script);
+        auto channel = conn->open_channel();
+        CRPC_REQUIRE(channel.ok());
+        const auto d = channel.value()->next_delivery(timeout);
+        CRPC_CHECK(d.ok());
+        CRPC_CHECK(d.value().present);
+        CRPC_CHECK(conn->is_open());
+    }
 }
 
 CRPC_TEST_MAIN()
