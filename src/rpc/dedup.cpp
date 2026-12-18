@@ -144,6 +144,7 @@ dedup_table::lease dedup_table::claim_impl(const call_id& key, u64 service_id,
             }
             const u64 token = ++waiter_seq_;
             e.waiters.push_back(entry::waiter{token, wait_key, false});
+            ++waiters_total_;
             claims_waiter_.fetch_add(1, std::memory_order_relaxed);
             const bool woke = e.cv.wait_until(lk, wait_deadline, [&e, token] {
                 return e.completed ||
@@ -160,6 +161,7 @@ dedup_table::lease dedup_table::claim_impl(const call_id& key, u64 service_id,
                     abandoned = e.waiters[i].abandoned;
                     e.waiters[i] = e.waiters.back();
                     e.waiters.pop_back();
+                    --waiters_total_;
                     break;
                 }
             }
@@ -317,6 +319,12 @@ std::size_t dedup_table::abandon_impl(const void* wait_key) noexcept {
     std::size_t ended = 0;
     try {
         std::lock_guard<std::mutex> lk(mutex_);
+        if (waiters_total_ == 0) {
+            // No duplicate is suspended anywhere in the table, so the full scan
+            // below could not mark a single waiter. This is the common
+            // connection-close case: skip the O(N) walk (and the lock hold).
+            return 0;
+        }
         for (entry& e : entries_) {
             bool touched = false;
             for (entry::waiter& w : e.waiters) {

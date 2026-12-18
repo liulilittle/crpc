@@ -4,6 +4,26 @@
 
 ## Unreleased
 
+### RPC: dedup abandon O(1) fast path (ABI MAJOR)
+
+- **ABI breaking: `rpc::dedup_table` layout grew.** A private
+  `std::size_t waiters_total_` member now mirrors the number of live suspended
+  duplicate records. `rpc::dispatcher` holds a `dedup_table` by value, so its
+  size (and that of `rpc::server`) changes too. Consumers that construct or hold
+  a `dispatcher`/`dedup_table` must be rebuilt from these headers. Whether this
+  needs a new soname bump is deferred to the release/version decision (HEAD has
+  no tag and the version is not fixed); the change is classified ABI MAJOR.
+- **PATCH (performance, no semantic change).** `dedup_table::abandon_impl` used
+  to scan every entry and every waiter under the table mutex on every
+  connection close, even when no duplicate was suspended (O(N) hold of the
+  global lock, measured in the tens of microseconds at capacity 4096, blocking
+  all shards' `claim`). With the new counter it returns immediately when the
+  count is zero, reducing the common close path to O(1). Waiter semantics are
+  unchanged: a nonzero count still runs the identical full scan. The counter is
+  incremented at the single `push_back` site and decremented at the single
+  swap-and-pop removal site in `claim_impl`; it is guarded by the table mutex,
+  and the two paths are paired for every waiter.
+
 ### MQ: AMQP wait timeouts and writer field-table depth guard
 
 - **ABI breaking: `db::channel` vtable moved.** Added a virtual overload

@@ -9,6 +9,26 @@ release (1.0.0, `bd006b2`) and 2.0.0. The ABI policy is normative; see
 [abi.md](abi.md). When a change below is MAJOR, a consumer must be rebuilt from
 the same headers; a source-only change is called out as such.
 
+## Unreleased: dedup abandon fast path (MAJOR)
+
+Rebuild every consumer that constructs or holds an `rpc::dedup_table` or an
+`rpc::dispatcher` from these headers.
+
+- `crpc::rpc::dedup_table` gained a private `std::size_t waiters_total_` member,
+  changing its `sizeof`. `crpc::rpc::dispatcher` stores a `dedup_table` by
+  value (and `crpc::server` stores a dispatcher), so their `sizeof` changes as
+  well. A binary compiled against the old headers lays these objects out with
+  the old size and must be recompiled and relinked. No public method signature
+  changed and no source code needs editing. Neither type has a size probe in
+  `crpc_test_abi_docs` (that test probes only `rpc::client`), so this break is
+  recorded here explicitly. A new soname bump is left to the release/version
+  decision; the change is documented as ABI MAJOR.
+
+Behavioural change (no signature change): on a connection close with no
+suspended duplicate, `dedup_table::abandon` no longer scans the whole table
+under the global mutex; it returns immediately. When at least one duplicate is
+suspended, the scan and all wake-up semantics are identical to before.
+
 ## Unreleased: AMQP timeout correctness (MAJOR + MINOR)
 
 Rebuild every consumer from these headers. Three changes cross the ABI boundary:

@@ -961,4 +961,233 @@ CRPC_TEST(dedup_bulkhead_rejected_leader_is_not_retained_and_reruns) {
     CRPC_CHECK_EQ(0u, stats.claims_replay);
 }
 
+// 15. waiters_total_ conservation across every claim outcome. The dedicated
+// counter must mirror exactly the number of live waiter records: it rises once
+// per push (:146) and falls once per swap-and-pop (:158-165), and every outcome
+// (abandoned / served / expired / refused / one-way duplicate) must leave it
+// back at zero. The `abandon` fast path depends on this being exact -- a leak
+// would keep doing the O(N) scan, a premature drop could skip a real wakeup.
+CRPC_TEST(dedup_waiters_total_conservation_across_outcomes) {
+    dedup_options options;
+    options.max_wait = 30000ms;
+    options.entry_ttl = 60000ms;
+    dedup_table table{options};
+    const std::size_t waiters_per_round = 6;
+
+    const auto suspend = [&](const call_id& key, const void* wait_key,
+                             std::vector<std::thread>& threads) {
+        const u64 base = table.stats().claims_waiter;
+        for (std::size_t i = 0; i < waiters_per_round; ++i) {
+            threads.emplace_back([&, wait_key] {
+                auto outcome = table.claim(key, 1, 1, std::chrono::steady_clock::now(),
+                                           std::chrono::steady_clock::now() + 30s,
+                                           wait_key, true);
+                (void)outcome;
+            });
+        }
+        CRPC_CHECK(crpc_test::wait_for(
+            [&table, base, wr = waiters_per_round] {
+                return table.stats().claims_waiter >= base + wr;
+            },
+            5000));
+        CRPC_CHECK_EQ(waiters_per_round, table.debug_waiters_total());
+    };
+    const auto join_all = [](std::vector<std::thread>& threads) {
+        for (auto& t : threads) {
+            t.join();
+        }
+        threads.clear();
+    };
+
+    // Round 1: abandoned. Waiters are marked but their records leave only when
+    // the woken thread unwinds, so the count returns to zero strictly after join.
+    {
+        const call_id key = make_key(60);
+        int conn = 0;
+        auto leader = table.claim(key, 1, 1, std::chrono::steady_clock::now(),
+                                  std::chrono::steady_clock::now() + 30s, nullptr, true);
+        CRPC_CHECK(leader.is_leader());
+        std::vector<std::thread> threads;
+        suspend(key, &conn, threads);
+        // All waiters on this key share the connection identity; abandon ends
+        // every one of them and the counter drains only after they unwind.
+        CRPC_CHECK_EQ(waiters_per_round, table.abandon(&conn));
+        join_all(threads);
+        CRPC_CHECK_EQ(std::size_t{0}, table.debug_waiters_total());
+    }
+
+    // Round 2: served by the leader's completion.
+    {
+        const call_id key = make_key(61);
+        auto leader = table.claim(key, 1, 1, std::chrono::steady_clock::now(),
+                                  std::chrono::steady_clock::now() + 30s, nullptr, true);
+        CRPC_CHECK(leader.is_leader());
+        std::vector<std::thread> threads;
+        suspend(key, nullptr, threads);
+        const std::byte payload[1] = {std::byte{0x7F}};
+        leader.complete(crpc::span<const std::byte>(payload, 1), true, rpc_code::ok);
+        join_all(threads);
+        CRPC_CHECK_EQ(std::size_t{0}, table.debug_waiters_total());
+    }
+
+    // Round 3: expired on the wait bound (no completion, no abandon).
+    {
+        const call_id key = make_key(62);
+        auto leader = table.claim(key, 1, 1, std::chrono::steady_clock::now(),
+                                  std::chrono::steady_clock::now() + 30s, nullptr, true);
+        CRPC_CHECK(leader.is_leader());
+        const std::size_t base = table.stats().claims_waiter;
+        std::vector<std::thread> threads;
+        for (std::size_t i = 0; i < waiters_per_round; ++i) {
+            threads.emplace_back([&] {
+                auto outcome = table.claim(key, 1, 1, std::chrono::steady_clock::now(),
+                                           std::chrono::steady_clock::now() + 20ms,
+                                           nullptr, true);
+                (void)outcome;
+            });
+        }
+        CRPC_CHECK(crpc_test::wait_for(
+            [&table, base, wr = waiters_per_round] {
+                return table.stats().claims_waiter >= base + wr;
+            },
+            5000));
+        CRPC_CHECK_EQ(waiters_per_round, table.debug_waiters_total());
+        join_all(threads);
+        CRPC_CHECK_EQ(std::size_t{0}, table.debug_waiters_total());
+        leader.complete_failed();
+    }
+
+    // Snapshot before round 4: the immediate refusal below is recorded in
+    // waiters_expired by stock code (dedup.cpp:140) without ever pushing a
+    // waiter, so it must not enter the pushed-waiter conservation identity.
+    const dedup_statistics stats = table.stats();
+
+    // Round 4: a refused duplicate (wait_deadline already gone) and a one-way
+    // duplicate never push a waiter, so the counter must stay at zero.
+    {
+        const call_id key = make_key(63);
+        auto leader = table.claim(key, 1, 1, std::chrono::steady_clock::now(),
+                                  std::chrono::steady_clock::now() + 30s, nullptr, true);
+        CRPC_CHECK(leader.is_leader());
+        const auto now = std::chrono::steady_clock::now();
+        auto refused = table.claim(key, 1, 1, now, now - 1s, nullptr, true);
+        CRPC_CHECK(refused.state() == dedup_table::lease::action::expired);
+        auto one_way = table.claim(key, 1, 1, now, now + 30s, nullptr, false);
+        CRPC_CHECK(one_way.state() == dedup_table::lease::action::duplicate);
+        CRPC_CHECK_EQ(std::size_t{0}, table.debug_waiters_total());
+        leader.complete_failed();
+    }
+
+    // Every waiter that was ever pushed reached exactly one terminal outcome;
+    // none is left suspended and no counter leaked.
+    CRPC_CHECK_EQ(std::size_t{0}, table.debug_waiters_total());
+    CRPC_CHECK_EQ(stats.claims_waiter,
+                  stats.waiters_abandoned + stats.waiters_woken + stats.waiters_expired);
+}
+
+// 16. The abandon fast path is O(1) when no duplicate is suspended. Fill the
+// table with many in-flight leaders (max_wait=0, so no waiter can ever exist),
+// then time many `abandon` calls. With the early return this is a lock acquire
+// plus one integer load; without it each call scans the whole table. The bound
+// is deliberately generous (orders of magnitude above the O(1) cost) so it is
+// a trend gate, not a CI-hard performance threshold (see report W5).
+CRPC_TEST(dedup_abandon_fast_path_skips_full_scan) {
+    dedup_options options;
+    options.capacity = 16000;
+    options.max_wait = std::chrono::milliseconds{0};
+    options.entry_ttl = 60000ms;
+    dedup_table table{options};
+    constexpr std::size_t kEntries = 8000;
+    constexpr int kIters = 300;
+
+    std::vector<dedup_table::lease> leaders;
+    leaders.reserve(kEntries);
+    const auto now = std::chrono::steady_clock::now();
+    for (std::size_t i = 0; i < kEntries; ++i) {
+        leaders.push_back(table.claim(make_key(static_cast<unsigned char>(i % 200)),
+                                      1, static_cast<u64>(i / 200 + 1), now, now + 30s,
+                                      nullptr, true));
+    }
+    CRPC_CHECK_EQ(std::size_t{0}, table.debug_waiters_total());
+    const auto stats_before = table.stats();
+    CRPC_CHECK(stats_before.entries >= kEntries);
+
+    int connection = 0;
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < kIters; ++i) {
+        // The key never matches any waiter (there are none); a correct fast path
+        // returns before touching a single entry.
+        CRPC_CHECK_EQ(std::size_t{0}, table.abandon(&connection));
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+    // O(1): tens of microseconds for the whole loop. O(N) scan of 8000 entries
+    // over 300 calls: tens of milliseconds. 5000us separates them by >100x.
+    CRPC_CHECK(micros < 5000);
+    CRPC_CHECK_EQ(std::size_t{0}, table.debug_waiters_total());
+}
+
+// 17. Concurrent stress: many waiters across several keys, with one abandon
+// matching only one connection. Every waiter must reach a terminal outcome (no
+// lost wakeup) and the counter must come back to exactly zero.
+CRPC_TEST(dedup_concurrent_waiters_conserve_under_stress) {
+    dedup_options options;
+    options.capacity = 64;
+    options.max_wait = 30000ms;
+    dedup_table table{options};
+    constexpr std::size_t kLeaders = 8;
+    constexpr std::size_t kWaiters = 10;
+    int target_conn = 0;
+    int other_conn = 0;
+
+    std::vector<dedup_table::lease> leaders;
+    std::vector<std::thread> waiters;
+    std::atomic<int> terminal{0};
+    const u64 base = table.stats().claims_waiter;
+    for (std::size_t k = 0; k < kLeaders; ++k) {
+        const call_id key = make_key(static_cast<unsigned char>(70 + k));
+        auto leader = table.claim(key, 1, 1, std::chrono::steady_clock::now(),
+                                  std::chrono::steady_clock::now() + 30s, nullptr, true);
+        CRPC_CHECK(leader.is_leader());
+        leaders.push_back(std::move(leader));
+        const bool is_target = (k == 0);
+        for (std::size_t i = 0; i < kWaiters; ++i) {
+            waiters.emplace_back([&, key, is_target] {
+                const void* wk = is_target ? static_cast<const void*>(&target_conn)
+                                           : static_cast<const void*>(&other_conn);
+                auto outcome = table.claim(key, 1, 1, std::chrono::steady_clock::now(),
+                                           std::chrono::steady_clock::now() + 30s, wk, true);
+                const auto st = outcome.state();
+                if (st == dedup_table::lease::action::abandoned ||
+                    st == dedup_table::lease::action::served ||
+                    st == dedup_table::lease::action::expired) {
+                    terminal.fetch_add(1, std::memory_order_acq_rel);
+                }
+            });
+        }
+    }
+    const std::size_t expected = kLeaders * kWaiters;
+    CRPC_CHECK(crpc_test::wait_for(
+        [&table, base] { return table.stats().claims_waiter >= base + expected; },
+        5000));
+    CRPC_CHECK_EQ(expected, table.debug_waiters_total());
+
+    // Only the target connection's waiters are abandoned; publish the rest so
+    // every waiter has a wakeup source and none hangs to its deadline.
+    CRPC_CHECK_EQ(kWaiters, table.abandon(&target_conn));
+    for (auto& leader : leaders) {
+        const std::byte payload[1] = {std::byte{0x11}};
+        leader.complete(crpc::span<const std::byte>(payload, 1), true, rpc_code::ok);
+    }
+    for (auto& w : waiters) {
+        w.join();
+    }
+    CRPC_CHECK_EQ(expected, static_cast<std::size_t>(terminal.load()));
+    CRPC_CHECK_EQ(std::size_t{0}, table.debug_waiters_total());
+    const dedup_statistics stats = table.stats();
+    CRPC_CHECK_EQ(std::size_t{0}, stats.waiters_expired);
+    CRPC_CHECK_EQ(stats.claims_waiter,
+                  stats.waiters_abandoned + stats.waiters_woken + stats.waiters_expired);
+}
+
 CRPC_TEST_MAIN()

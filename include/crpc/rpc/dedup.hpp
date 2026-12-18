@@ -249,6 +249,21 @@ public:
 
     [[nodiscard]] dedup_statistics stats() const noexcept;
 
+#if defined(CRPC_TESTING)
+    // TEST-ONLY SEAM. Do not call this from production code.
+    // Exact mirror of the number of live waiter records across the table, read
+    // under the table lock. Lets a test observe the conservation invariant and
+    // the abandon fast path without widening the shipped ABI surface.
+    [[nodiscard]] std::size_t debug_waiters_total() const noexcept {
+        try {
+            std::lock_guard<std::mutex> lk(mutex_);
+            return waiters_total_;
+        } catch (...) {
+            return 0;
+        }
+    }
+#endif
+
 private:
     lease claim_impl(const call_id& key, u64 service_id, u64 method_id,
                      std::chrono::steady_clock::time_point now,
@@ -366,6 +381,11 @@ private:
     std::list<entry> entries_;
     std::unordered_map<table_key, std::list<entry>::iterator, key_hash, key_equal> index_;
     u64 waiter_seq_ = 0;
+    // Exact count of live waiter records across every entry. Guarded by
+    // `mutex_`, incremented at the sole push site and decremented at the sole
+    // swap-and-pop site in claim_impl. Lets abandon_impl skip the O(N) scan
+    // when no duplicate is suspended (the common connection-close case).
+    std::size_t waiters_total_ = 0;
 };
 
 } // namespace crpc::rpc

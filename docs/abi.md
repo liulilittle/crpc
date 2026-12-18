@@ -134,6 +134,23 @@ MINOR symbol. All consumers must be rebuilt from these headers.
   to. The existing one-argument `read_exact(count)` keeps its operation_timeout
   behaviour.
 
+The unreleased dedup abandon fast-path fix adds one MAJOR layout break. All
+consumers must be rebuilt from these headers.
+
+- **MAJOR (layout).** `rpc::dedup_table` gained a private member
+  `std::size_t waiters_total_` (the exact count of live suspended duplicate
+  records, used to skip the O(N) `abandon_impl` scan when none exist). This
+  changes `sizeof(dedup_table)`. Because `rpc::dispatcher` holds a
+  `dedup_table` **by value** as an inline member and constructs it inline,
+  `sizeof(dispatcher)` changes with it; `rpc::server` in turn holds a
+  dispatcher. A consumer built against the old headers lays out these objects
+  with the old size and must be recompiled and relinked. Neither
+  `dedup_table` nor `dispatcher` has a `size_probe` in `test_abi_docs.cpp`
+  (that test probes only `rpc::client`), so this break is documented explicitly
+  rather than guard-gated. Whether this also requires a new soname bump depends
+  on the release/HEAD version policy and is decided by the maintainer; this
+  document classifies the change as ABI MAJOR regardless.
+
 The unreleased G19 Phase 0 cluster-primitive hardening adds one more MAJOR
 break plus MINOR symbols. Four consumer-visible cluster types changed layout,
 so every consumer must be rebuilt from the same headers (sizes measured with
