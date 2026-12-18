@@ -9,6 +9,7 @@
 // codec, and the GBK vectors are Python's gbk codec cross-checked against
 // glibc's iconv. The two exhaustive loops (GBK pairs, GBK BMP coverage) pin
 // the generated table end to end.
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <random>
@@ -20,6 +21,7 @@
 
 #include <cstring>
 
+#include <crpc/crypto/base64.hpp>
 #include <crpc/error.hpp>
 #include <crpc/span.hpp>
 #include <crpc/text/charset.hpp>
@@ -3381,6 +3383,95 @@ CRPC_TEST(charset_offset_contract_68_cases) {
                 CRPC_CHECK(c.offset == off);
             }
         }
+    }
+}
+
+// --- centralized empty-input exact-inverse contract (regression guard) ------
+// encoding.hpp:21-25 promises every encoder is the exact inverse of its
+// decoder, so encode -> decode reproduces the input byte for byte; the empty
+// byte range is a legal input (encoding.hpp:13-15). Each table row asserts
+// decode(encode(empty)) succeeds and yields zero bytes. A failure names the
+// codec that broke the round trip.
+CRPC_TEST(all_codecs_empty_input_roundtrips_exactly) {
+    struct Row {
+        const char* name;
+        bool (*roundtrip)();
+    };
+    static const Row kRows[] = {
+        {"base32", [] {
+            auto r = enc::base32_decode(enc::base32_encode(span_of(std::vector<std::byte>{})));
+            return r.ok() && r.value().empty(); }},
+        {"base32hex", [] {
+            auto r = enc::base32hex_decode(enc::base32hex_encode(span_of(std::vector<std::byte>{})));
+            return r.ok() && r.value().empty(); }},
+        {"base58", [] {
+            auto r = enc::base58_decode(enc::base58_encode(span_of(std::vector<std::byte>{})));
+            return r.ok() && r.value().empty(); }},
+        {"base58-bounded-max0", [] {
+            auto e = enc::base58_encode(span_of(std::vector<std::byte>{}), 0);
+            if (!e.ok()) return false;
+            auto d = enc::base58_decode(e.value(), 0);
+            return d.ok() && d.value().empty(); }},
+        {"base85", [] {
+            auto r = enc::base85_decode(enc::base85_encode(span_of(std::vector<std::byte>{})));
+            return r.ok() && r.value().empty(); }},
+        {"base85-bounded-max0", [] {
+            auto e = enc::base85_encode(span_of(std::vector<std::byte>{}), 0);
+            if (!e.ok()) return false;
+            auto d = enc::base85_decode(e.value(), 0);
+            return d.ok() && d.value().empty(); }},
+        {"ascii85-adobe", [] {
+            auto r = enc::ascii85_decode(enc::ascii85_encode(span_of(std::vector<std::byte>{}), true));
+            return r.ok() && r.value().empty(); }},
+        {"ascii85-bare", [] {
+            auto r = enc::ascii85_decode(enc::ascii85_encode(span_of(std::vector<std::byte>{}), false));
+            return r.ok() && r.value().empty(); }},
+        {"uuencode", [] {
+            auto r = enc::uudecode(enc::uuencode(span_of(std::vector<std::byte>{})));
+            return r.ok() && r.value().empty(); }},
+        {"uuencode-envelope", [] {
+            auto r = enc::uudecode("begin 644 empty\nend\n");
+            return r.ok() && r.value().empty(); }},
+        {"quoted-printable", [] {
+            auto r = enc::quoted_printable_decode(
+                enc::quoted_printable_encode(span_of(std::vector<std::byte>{})));
+            return r.ok() && r.value().empty(); }},
+        {"punycode", [] {
+            auto a = enc::punycode_to_ascii(std::string_view{});
+            if (!a.ok()) return false;
+            auto u = enc::punycode_to_unicode(a.value());
+            return u.ok() && u.value().empty(); }},
+        {"punycode-bounded-max0", [] {
+            auto a = enc::punycode_to_ascii(std::string_view{}, 0);
+            if (!a.ok()) return false;
+            auto u = enc::punycode_to_unicode(a.value());
+            return u.ok() && u.value().empty(); }},
+        {"utf7", [] {
+            auto e = enc::utf7_encode(std::string_view{});
+            if (!e.ok()) return false;
+            auto d = enc::utf7_decode(e.value());
+            return d.ok() && d.value().empty(); }},
+        {"latin1", [] {
+            auto u = enc::latin1_to_utf8(span_of(std::vector<std::byte>{}));
+            if (!u.ok()) return false;
+            auto b = enc::utf8_to_latin1(u.value());
+            return b.ok() && b.value().empty(); }},
+        {"gbk", [] {
+            auto g = enc::utf8_to_gbk(std::string_view{});
+            if (!g.ok()) return false;
+            auto u = enc::gbk_to_utf8(span_of(g.value()));
+            return u.ok() && u.value().empty(); }},
+        {"base64", [] {
+            auto r = crpc::crypto::base64_decode(
+                crpc::crypto::base64_encode(std::string_view{}));
+            return r.ok() && r.value().empty(); }},
+    };
+    for (const Row& row : kRows) {
+        const bool ok = row.roundtrip();
+        if (!ok) {
+            std::printf("empty round-trip FAILED: %s\n", row.name);
+        }
+        CRPC_CHECK(ok);
     }
 }
 
