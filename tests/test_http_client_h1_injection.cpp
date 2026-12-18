@@ -24,6 +24,7 @@
 #include "test_framework.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -291,6 +292,84 @@ CRPC_TEST(h1_keeps_legal_origin_form_passthrough) {
     expect_passthrough("E6_legal_origin",
                        run_case("victim.example", "/a/b?c=1", hdrs({}), hdrs({})),
                        "GET /a/b?c=1 HTTP/1.1");
+}
+
+// Serves a scripted reply in caller-sized chunks. Each read_some returns at most
+// one chunk, so a terminator CR at the end of a chunk and its LF in the next
+// chunk reaches the client's line_reader exactly as a real TCP split would.
+class scripted_reply_channel final : public channel {
+public:
+    scripted_reply_channel(std::string reply, std::size_t chunk)
+        : reply_(std::move(reply)), chunk_(chunk) {}
+
+    status write(span<const std::byte>) override { return status{}; }
+
+    crpc::result<std::vector<std::byte>> read_exact(std::size_t count) override {
+        std::vector<std::byte> out;
+        while (out.size() < count) {
+            std::byte one[1];
+            const auto got = read_some(span<std::byte>(one, 1));
+            if (!got) {
+                return got.error();
+            }
+            if (got.value() == 0) {
+                return crpc::rpc_error{rpc_code::eof, "scripted reply ran dry"};
+            }
+            out.push_back(one[0]);
+        }
+        return out;
+    }
+
+    crpc::result<std::size_t> read_some(span<std::byte> buffer) override {
+        if (offset_ >= reply_.size() || buffer.empty()) {
+            return crpc::rpc_error{rpc_code::eof, "scripted reply ran dry"};
+        }
+        const std::size_t take =
+            std::min(buffer.size(), std::min(chunk_, reply_.size() - offset_));
+        std::memcpy(buffer.data(), reply_.data() + offset_, take);
+        offset_ += take;
+        return take;
+    }
+
+    void close() noexcept override {}
+
+private:
+    std::string reply_;
+    std::size_t chunk_;
+    std::size_t offset_ = 0;
+};
+
+// Drives the production line_reader::line() through a scripted channel. The
+// status line content is exactly 8192 bytes (the client's hard-coded line
+// limit): "HTTP/1.1 200 " plus 8179 reason bytes. The reply is delivered in
+// `chunk`-sized reads. With a chunk boundary just after the status line's CR,
+// the no-newline branch of line() sees 8193 buffered bytes; only a correct
+// "subtract the pending terminator CR" guard lets it wait for the LF. A whole
+// reply in one read takes the newline branch and is the control that must pass
+// on both stock and fixed code.
+static bool client_accepts_status_line(std::size_t chunk) {
+    std::string status = "HTTP/1.1 200 ";
+    status.append(8179, 'X');
+    CRPC_CHECK(status.size() == 8192);
+    const std::string reply = status + "\r\n"
+                              "Content-Length: 0\r\n"
+                              "\r\n";
+    auto link = std::unique_ptr<scripted_reply_channel>(
+        new scripted_reply_channel(reply, chunk));
+    crpc::http::client_options options;
+    options.host = "victim.example";
+    crpc::http::client client(std::move(options), std::move(link));
+    const auto result = client.send_text(method::get, "/", "", "");
+    return result.ok() && result.value().status_code == 200;
+}
+
+CRPC_TEST(h1_status_line_crlf_split_across_reads_is_accepted) {
+    // Control: the whole reply in one read takes the newline branch.
+    CRPC_CHECK(client_accepts_status_line(std::size_t(1) << 20));
+    // CR is the last byte of the first read (8192 content + CR), LF in the next.
+    CRPC_CHECK(client_accepts_status_line(8193));
+    // One byte per read: the CR is again seen with no LF following yet.
+    CRPC_CHECK(client_accepts_status_line(1));
 }
 
 CRPC_TEST_MAIN()

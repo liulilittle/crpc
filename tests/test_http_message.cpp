@@ -34,6 +34,23 @@ void expect_code(const rpc_error& error, rpc_code expected) {
     CRPC_CHECK_EQ(static_cast<int>(expected), static_cast<int>(error.code));
 }
 
+parse_status feed_bytewise(http_parser& parser, std::string_view text) {
+    parse_status status = parse_status::need_more;
+    for (char c : text) {
+        status = parser.feed(span<const std::byte>(
+            reinterpret_cast<const std::byte*>(&c), 1));
+        if (status == parse_status::error) {
+            return status;
+        }
+    }
+    return status;
+}
+
+parse_status feed_split_at(http_parser& parser, std::string_view text, std::size_t at) {
+    (void)feed_text(parser, text.substr(0, at));
+    return feed_text(parser, text.substr(at));
+}
+
 std::string simple_get() {
     return "GET /hello?x=1 HTTP/1.1\r\n"
            "Host: example.com\r\n"
@@ -879,6 +896,71 @@ CRPC_TEST(http_fuzz_mutations_never_crash) {
         (void)feed_text(parser, text.substr(split));
     }
     CRPC_CHECK(true);
+}
+
+// A terminator CR that arrives in one feed and its LF in the next must not be
+// counted as line content. Every limit here is the inclusive size of the line
+// *without* its CRLF; feeding the whole message first proves the split is the
+// only difference. These cases are the executable form of the contract in
+// message.hpp ("feed may be called with any split", "every limit is inclusive").
+CRPC_TEST(http_crlf_request_line_split_at_exact_limit) {
+    parser_limits limits;
+    limits.request_line_bytes = 14; // exactly "GET / HTTP/1.1"
+    const std::string wire = "GET / HTTP/1.1\r\n\r\n";
+
+    http_parser whole(http_parser::kind::request, limits);
+    expect_status(feed_text(whole, wire), parse_status::message_complete);
+
+    http_parser split(http_parser::kind::request, limits);
+    expect_status(feed_split_at(split, wire, 15), parse_status::message_complete);
+
+    http_parser bytewise(http_parser::kind::request, limits);
+    expect_status(feed_bytewise(bytewise, wire), parse_status::message_complete);
+}
+
+CRPC_TEST(http_crlf_header_block_terminator_split_at_exact_limit) {
+    parser_limits limits;
+    limits.header_block_bytes = 6; // exactly "X: y\r\n"; terminator is uncounted
+    const std::string wire = "GET / HTTP/1.1\r\nX: y\r\n\r\n";
+
+    http_parser whole(http_parser::kind::request, limits);
+    expect_status(feed_text(whole, wire), parse_status::message_complete);
+
+    http_parser split(http_parser::kind::request, limits);
+    expect_status(feed_split_at(split, wire, 23), parse_status::message_complete);
+
+    http_parser bytewise(http_parser::kind::request, limits);
+    expect_status(feed_bytewise(bytewise, wire), parse_status::message_complete);
+}
+
+CRPC_TEST(http_crlf_response_status_line_split_at_exact_limit) {
+    parser_limits limits;
+    limits.request_line_bytes = 15; // exactly "HTTP/1.1 200 OK"
+    const std::string wire = "HTTP/1.1 200 OK\r\n\r\n";
+
+    http_parser whole(http_parser::kind::response, limits);
+    expect_status(feed_text(whole, wire), parse_status::message_complete);
+
+    http_parser split(http_parser::kind::response, limits);
+    expect_status(feed_split_at(split, wire, 16), parse_status::message_complete);
+
+    http_parser bytewise(http_parser::kind::response, limits);
+    expect_status(feed_bytewise(bytewise, wire), parse_status::message_complete);
+}
+
+CRPC_TEST(http_crlf_empty_header_line_limit_zero_split) {
+    parser_limits limits;
+    limits.header_block_bytes = 0; // no field lines fit; empty terminator still legal
+    const std::string wire = "GET / HTTP/1.1\r\n\r\n";
+
+    http_parser whole(http_parser::kind::request, limits);
+    expect_status(feed_text(whole, wire), parse_status::message_complete);
+
+    http_parser split(http_parser::kind::request, limits);
+    expect_status(feed_split_at(split, wire, 17), parse_status::message_complete);
+
+    http_parser bytewise(http_parser::kind::request, limits);
+    expect_status(feed_bytewise(bytewise, wire), parse_status::message_complete);
 }
 
 CRPC_TEST_MAIN()

@@ -983,7 +983,9 @@ http_parser::line_result http_parser::read_line(std::size_t limit, const char* w
                                                 std::size_t& consumed) {
     const std::size_t newline = buf_.find('\n');
     if (newline == std::string::npos) {
-        if (buf_.size() > limit) {
+        const std::size_t pending =
+            buf_.size() - (!buf_.empty() && buf_.back() == '\r' ? 1u : 0u);
+        if (pending > limit) {
             fail(rpc_code::resource_exhausted, limit_message(what, limit));
             return line_result::error;
         }

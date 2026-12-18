@@ -90,7 +90,10 @@ public:
                 }
                 return out;
             }
-            if (buffer_.size() - position_ > limit) {
+            const std::size_t buffered = buffer_.size() - position_;
+            const std::size_t pending =
+                buffered - (buffered != 0 && buffer_.back() == '\r' ? 1u : 0u);
+            if (pending > limit) {
                 return rpc_error{rpc_code::resource_exhausted, "an HTTP line exceeds its limit"};
             }
             result<std::size_t> got = fill();
