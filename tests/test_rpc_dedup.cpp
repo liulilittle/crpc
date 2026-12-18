@@ -1036,7 +1036,7 @@ CRPC_TEST(dedup_waiters_total_conservation_across_outcomes) {
         auto leader = table.claim(key, 1, 1, std::chrono::steady_clock::now(),
                                   std::chrono::steady_clock::now() + 30s, nullptr, true);
         CRPC_CHECK(leader.is_leader());
-        const std::size_t base = table.stats().claims_waiter;
+        const std::uint64_t base = table.stats().claims_waiter;
         std::vector<std::thread> threads;
         for (std::size_t i = 0; i < waiters_per_round; ++i) {
             threads.emplace_back([&] {
