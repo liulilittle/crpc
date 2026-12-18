@@ -4,6 +4,17 @@
 // each reply code and state transition is asserted directly, without going
 // through `ftp::client` (which has its own suite).  Transfers still use the real
 // data path: PASV/EPRT, a real TCP listener and a real accepted socket.
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#endif
+
 #include <crpc/ftp/reply.hpp>
 #include <crpc/ftp/server.hpp>
 
@@ -16,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -239,6 +251,29 @@ struct fixture {
     }
     return out;
 }
+
+// Cross-platform resource metric that grows when the stock server retains a
+// joinable std::thread (and its reserved stack) per closed session.  On Linux
+// each retained thread stack is 8 MB of virtual address space, so VmSize grows
+// linearly; on Windows we count process handles (each retained thread is a
+// handle).  C3's regression asserts this does not grow after many sessions.
+#if defined(_WIN32)
+[[nodiscard]] long resource_metric() {
+    DWORD count = 0;
+    return GetProcessHandleCount(GetCurrentProcess(), &count) ? static_cast<long>(count) : -1;
+}
+#else
+[[nodiscard]] long resource_metric() {
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    while (std::getline(status, line)) {
+        if (line.rfind("VmSize:", 0) == 0) {
+            return std::stol(line.substr(7));
+        }
+    }
+    return -1;
+}
+#endif
 
 } // namespace
 
@@ -532,6 +567,254 @@ CRPC_TEST(ftp_server_stop_closes_sessions) {
     (void)control.command("NOOP", text);
     // Stopping twice is harmless.
     f.instance->stop();
+}
+
+// --- ftp 4-defect permanent regressions -------------------------------------
+
+
+CRPC_TEST(ftp_server_bare_stor_does_not_truncate_victim) {
+    // C2 [P2 data loss]: a STOR refused with 425 (no PASV armed) must not open
+    // the target with `trunc` first.  Stock opens at :1490 before the passive
+    // check at :1510, so the victim is zeroed even though nothing is written.
+    const std::string victim(200, 'V');
+    scratch_dir scratch("c2-stor");
+    write_file(scratch / "victim.bin", victim);
+    fixture f;
+    CRPC_REQUIRE(start(f, scratch.path()));
+
+    raw_control control;
+    CRPC_REQUIRE(control.open(server_address(f)));
+    std::string text;
+    CRPC_CHECK_EQ(220, control.reply(text));
+    CRPC_REQUIRE(login(control));
+    CRPC_CHECK_EQ(200, control.command("TYPE I", text));
+
+    CRPC_CHECK_EQ(425, control.command("STOR victim.bin", text));
+    CRPC_CHECK_EQ(victim, read_file(scratch / "victim.bin"));
+}
+
+CRPC_TEST(ftp_server_bare_appe_does_not_create_victim) {
+    // C2 防过修: APPE uses `app` and never truncates an existing file, but a
+    // bare APPE must still not create a brand-new file before the 425 (the
+    // destructive side effect for APPE).  A properly armed APPE still appends.
+    scratch_dir scratch("c2-appe");
+    fixture f;
+    CRPC_REQUIRE(start(f, scratch.path()));
+
+    raw_control control;
+    CRPC_REQUIRE(control.open(server_address(f)));
+    std::string text;
+    CRPC_CHECK_EQ(220, control.reply(text));
+    CRPC_REQUIRE(login(control));
+    CRPC_CHECK_EQ(200, control.command("TYPE I", text));
+
+    CRPC_CHECK_EQ(425, control.command("APPE newfile.bin", text));
+    CRPC_CHECK_FALSE(std::filesystem::exists(scratch / "newfile.bin"));
+
+    // A properly armed STOR still truncates+writes; APPE still appends.
+    write_file(scratch / "data.bin", "abc");
+    int code = 0;
+    auto data = open_pasv(control, code);
+    CRPC_REQUIRE(code == 227);
+    CRPC_REQUIRE(data != nullptr);
+    CRPC_REQUIRE(control.command("STOR data.bin", text) == 150);
+    const std::string payload = "XYZW";
+    CRPC_CHECK(data->write(crpc::span<const std::byte>(
+                               reinterpret_cast<const std::byte*>(payload.data()),
+                               payload.size()))
+                   .ok());
+    data->close();
+    CRPC_CHECK_EQ(226, control.reply(text));
+    CRPC_CHECK_EQ(std::string("XYZW"), read_file(scratch / "data.bin"));
+
+    auto append = open_pasv(control, code);
+    CRPC_REQUIRE(code == 227);
+    CRPC_REQUIRE(append != nullptr);
+    CRPC_REQUIRE(control.command("APPE data.bin", text) == 150);
+    const std::string tail = "12";
+    CRPC_CHECK(append->write(crpc::span<const std::byte>(
+                                 reinterpret_cast<const std::byte*>(tail.data()),
+                                 tail.size()))
+                   .ok());
+    append->close();
+    CRPC_CHECK_EQ(226, control.reply(text));
+    CRPC_CHECK_EQ(std::string("XYZW12"), read_file(scratch / "data.bin"));
+}
+
+CRPC_TEST(ftp_server_bare_readonly_command_not_rejected_without_pasv) {
+    // C2 防过修: the passive guard added to serve_stor must be local to STOR/
+    // APPE.  A read-only command (PWD/SIZE) with no PASV armed must still work.
+    scratch_dir scratch("c2-ro");
+    write_file(scratch / "ok.txt", "hello");
+    fixture f;
+    CRPC_REQUIRE(start(f, scratch.path()));
+
+    raw_control control;
+    CRPC_REQUIRE(control.open(server_address(f)));
+    std::string text;
+    CRPC_CHECK_EQ(220, control.reply(text));
+    CRPC_REQUIRE(login(control));
+    // No PASV issued at all.
+    CRPC_CHECK_EQ(257, control.command("PWD", text));
+    CRPC_CHECK_EQ(213, control.command("SIZE ok.txt", text));
+}
+
+CRPC_TEST(ftp_server_bare_list_lists_cwd_not_root) {
+    // C1 [P2 functional]: `CWD sub` + bare LIST must list the sub directory,
+    // not the root.  Stock calls resolve_path(root, cwd, ".") which rejects
+    // the dot component (:494) and falls back to root (:1311-1314).
+    scratch_dir scratch("c1-list");
+    write_file(scratch / "ROOTFILE.txt", "root");
+    std::error_code ec;
+    std::filesystem::create_directories(scratch / "sub", ec);
+    write_file(scratch / "sub" / "SUBFILE.txt", "sub");
+    fixture f;
+    CRPC_REQUIRE(start(f, scratch.path()));
+
+    raw_control control;
+    CRPC_REQUIRE(control.open(server_address(f)));
+    std::string text;
+    CRPC_CHECK_EQ(220, control.reply(text));
+    CRPC_REQUIRE(login(control));
+    CRPC_CHECK_EQ(250, control.command("CWD sub", text));
+    CRPC_CHECK_EQ(257, control.command("PWD", text));
+
+    int code = 0;
+    auto data = open_pasv(control, code);
+    CRPC_REQUIRE(code == 227);
+    CRPC_REQUIRE(data != nullptr);
+    CRPC_CHECK_EQ(150, control.command("LIST", text));
+    const std::string listing = read_all(*data);
+    data->close();
+    CRPC_CHECK_EQ(226, control.reply(text));
+    CRPC_CHECK(listing.find("SUBFILE.txt") != std::string::npos);
+    CRPC_CHECK(listing.find("ROOTFILE.txt") == std::string::npos);
+}
+
+CRPC_TEST(ftp_server_cwd_dot_does_not_pollute_pwd) {
+    // C1 防过修: "accept dot by continue" would leave "." in parts -> combined
+    // -> virtual_path, so `CWD .` makes PWD read "/sub/.".  The chosen fix
+    // removes the dot component, so PWD stays "/sub".
+    scratch_dir scratch("c1-dot");
+    std::error_code ec;
+    std::filesystem::create_directories(scratch / "sub", ec);
+    fixture f;
+    CRPC_REQUIRE(start(f, scratch.path()));
+
+    raw_control control;
+    CRPC_REQUIRE(control.open(server_address(f)));
+    std::string text;
+    CRPC_CHECK_EQ(220, control.reply(text));
+    CRPC_REQUIRE(login(control));
+    CRPC_CHECK_EQ(250, control.command("CWD sub", text));
+    CRPC_CHECK_EQ(250, control.command("CWD .", text));
+    CRPC_CHECK_EQ(257, control.command("PWD", text));
+    CRPC_CHECK(text.find("/sub/.") == std::string::npos);
+}
+
+CRPC_TEST(ftp_server_path_traversal_still_rejected) {
+    // C1 防过修: accepting "." must not weaken the `..`/absolute guards.
+    scratch_dir scratch("c1-trav");
+    write_file(scratch / "ok.txt", "ok");
+    fixture f;
+    CRPC_REQUIRE(start(f, scratch.path()));
+
+    raw_control control;
+    CRPC_REQUIRE(control.open(server_address(f)));
+    std::string text;
+    CRPC_CHECK_EQ(220, control.reply(text));
+    CRPC_REQUIRE(login(control));
+    CRPC_CHECK(control.command("CWD ..", text) == 550);
+    CRPC_CHECK(control.command("RETR ../ok.txt", text) == 550);
+    CRPC_CHECK(control.command("RETR ./../ok.txt", text) == 550);
+    CRPC_CHECK(control.command("SIZE /etc/passwd", text) == 550);
+}
+
+CRPC_TEST(ftp_server_rejects_oversized_rest_offset) {
+    // C4 [P3 robustness]: REST decimal parsing has no overflow guard (:1140),
+    // so 40x'9' wraps mod 2^64 and yields 350 with a garbage offset.  The fix
+    // adds the numeric_limits guard and returns 501 on overflow.
+    scratch_dir scratch("c4-rest");
+    fixture f;
+    CRPC_REQUIRE(start(f, scratch.path()));
+
+    raw_control control;
+    CRPC_REQUIRE(control.open(server_address(f)));
+    std::string text;
+    CRPC_CHECK_EQ(220, control.reply(text));
+    CRPC_REQUIRE(login(control));
+
+    // 防过修: valid boundaries stay 350, invalid stay 501.
+    CRPC_CHECK_EQ(350, control.command("REST 5", text));
+    CRPC_CHECK_EQ(350, control.command("REST 18446744073709551615", text));
+    CRPC_CHECK(control.command("REST 18446744073709551616", text) == 501);
+    CRPC_CHECK(control.command("REST -5", text) == 501);
+    CRPC_CHECK(control.command("REST abc", text) == 501);
+
+    // 回归: 40x'9' must be rejected.
+    CRPC_CHECK(control.command("REST " + std::string(40, '9'), text) == 501);
+}
+
+CRPC_TEST(ftp_server_bounded_threads_after_sequential_sessions) {
+    // C3 [P2 resource]: every accepted session keeps a joinable std::thread in
+    // impl::workers until stop() (:1577-1583, :1598-1607).  Sequential short
+    // connections therefore pin one OS thread per session.  The fix detaches
+    // workers and makes stop() wait on sessions==0 instead.
+    scratch_dir scratch("c3-threads");
+    fixture f;
+    CRPC_REQUIRE(start(f, scratch.path()));
+
+    const long baseline = resource_metric();
+    CRPC_REQUIRE(baseline > 0);
+
+    constexpr int kConnections = 300;
+    for (int i = 0; i < kConnections; ++i) {
+        raw_control control;
+        CRPC_REQUIRE(control.open(server_address(f)));
+        std::string text;
+        CRPC_CHECK_EQ(220, control.reply(text));
+        CRPC_CHECK_EQ(221, control.command("QUIT", text));
+        (void)crpc_test::wait_for(
+            [&] { return f.instance->active_sessions() == 0; }, 5000);
+    }
+
+    // Give the reclaimed workers' stacks a moment to be released.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const long after = resource_metric();
+    // Stock retains one joinable thread per session: 300 sessions reserve
+    // ~2.4 GB of VmSize on Linux (or 300 handles on Windows).  The fix keeps
+    // this essentially flat.  1 GB / 120 handles separates the two by a wide
+    // margin while tolerating allocator noise.
+#if defined(_WIN32)
+    CRPC_CHECK(after - baseline < 120);
+#else
+    CRPC_CHECK(after - baseline < 1000000);
+#endif
+
+    // stop() must still close everything and be idempotent.
+    f.instance->stop();
+    CRPC_CHECK_EQ(std::size_t{0}, f.instance->active_sessions());
+    f.instance->stop();
+}
+
+CRPC_TEST(ftp_server_stop_waits_for_inflight_session) {
+    // C3 防过修: the fix must preserve stop()'s contract -- it waits for every
+    // session to end, not just flip a flag.  Keep a control connection open
+    // (no QUIT), call stop() from this thread, and require the active-session
+    // count to have dropped to zero when stop() returns.
+    scratch_dir scratch("c3-stop");
+    fixture f;
+    CRPC_REQUIRE(start(f, scratch.path()));
+
+    raw_control control;
+    CRPC_REQUIRE(control.open(server_address(f)));
+    std::string text;
+    CRPC_CHECK_EQ(220, control.reply(text));
+    CRPC_REQUIRE(crpc_test::wait_for(
+        [&] { return f.instance->active_sessions() == 1; }, 5000));
+
+    f.instance->stop();
+    CRPC_CHECK_EQ(std::size_t{0}, f.instance->active_sessions());
 }
 
 #if defined(CRPC_HAVE_OPENSSL)

@@ -88,8 +88,8 @@ public:
     server(server&&) = delete;
     server& operator=(server&&) = delete;
 
-    // Closes the listener and every session, then joins the worker threads.
-    // Idempotent and safe from any thread except a session thread.
+    // Closes the listener and every session, then waits for every session to
+    // end.  Idempotent and safe from any thread except a session thread.
     void stop();
 
     [[nodiscard]] std::uint16_t port() const noexcept;

@@ -35,6 +35,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -490,19 +491,24 @@ struct resolved_path {
     }
 
     std::vector<std::string> parts = split_components(text);
-    for (const std::string& part : parts) {
-        if (part == ".") {
-            return rpc_error{rpc_code::permission_denied,
-                             "relative dot components are not served"};
+    // A "." component is a semantic no-op.  Remove it from the part list so it
+    // never leaks into `combined` -> `virtual_path` (which would make `CWD .`
+    // leave a trailing "/." in PWD).  The remaining components still go through
+    // the `..`/alias checks below and the canonical+inside confinement.
+    for (auto it = parts.begin(); it != parts.end();) {
+        if (*it == ".") {
+            it = parts.erase(it);
+            continue;
         }
-        if (part == "..") {
+        if (*it == "..") {
             return rpc_error{rpc_code::permission_denied,
                              "parent traversal is not served"};
         }
-        if (is_alias_component(part)) {
+        if (is_alias_component(*it)) {
             return rpc_error{rpc_code::permission_denied,
                              "path component is not a plain name"};
         }
+        ++it;
     }
 
     // Walk the virtual path so a `CWD` between commands is honoured.  The cwd is
@@ -645,7 +651,6 @@ struct server::impl : std::enable_shared_from_this<server::impl> {
     std::thread accept_thread;
     mutable std::mutex mutex;
     std::condition_variable idle;
-    std::vector<std::thread> workers;
 
     impl(const server_options& value, std::filesystem::path canonical)
         : options(value), root(std::move(canonical)) {}
@@ -956,8 +961,6 @@ struct server::impl : std::enable_shared_from_this<server::impl> {
             return send_reply(io, 250, "Directory changed to " + state.cwd);
         }
         if (verb == "CDUP" || verb == "XCUP") {
-            auto resolved = resolve_path(root, state.cwd, ".");
-            (void)resolved;
             if (state.cwd == "/" || state.cwd.empty()) {
                 return send_reply(io, 250, "Already at the root");
             }
@@ -1137,7 +1140,11 @@ struct server::impl : std::enable_shared_from_this<server::impl> {
                 if (c < '0' || c > '9') {
                     return send_reply(io, 501, "REST needs a decimal offset");
                 }
-                value = value * 10 + static_cast<std::uint64_t>(c - '0');
+                const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+                if (value > ((std::numeric_limits<std::uint64_t>::max)() - digit) / 10) {
+                    return send_reply(io, 501, "REST needs a decimal offset");
+                }
+                value = value * 10 + digit;
             }
             state.restart_pending = true;
             state.restart_offset = value;
@@ -1487,6 +1494,17 @@ struct server::impl : std::enable_shared_from_this<server::impl> {
         state.restart_offset = 0;
         const bool append = verb == "APPE";
 
+        // Refuse a transfer with no data connection *before* opening the target:
+        // `trunc` (STOR) zeroes the file at open() time and `app` (APPE) creates
+        // a missing file, so checking at the old site (after the open) let a
+        // command answered 425 still destroy or create local data.  Keeping the
+        // check here, after path/parent/target validation and REST consumption,
+        // preserves the established error-code priority and REST symmetry.
+        if (passive == nullptr) {
+            passive_port = 0;
+            return send_reply(io, 425, "Use PASV or EPSV first");
+        }
+
         std::ofstream output;
         if (append) {
             output.open(resolved.value().absolute, std::ios::binary | std::ios::app);
@@ -1507,9 +1525,6 @@ struct server::impl : std::enable_shared_from_this<server::impl> {
             return send_reply(io, 550, "File unavailable");
         }
 
-        if (passive == nullptr) {
-            return send_reply(io, 425, "Use PASV or EPSV first");
-        }
         const status preliminary = send_reply(io, 150, "Opening data connection");
         if (!preliminary) {
             return preliminary;
@@ -1548,7 +1563,13 @@ struct server::impl : std::enable_shared_from_this<server::impl> {
     // --------------------------------------------------------------- lifecycle
 
     void session_finished() noexcept {
-        sessions.fetch_sub(1, std::memory_order_acq_rel);
+        // Change the count under the same mutex `stop_impl` holds while it
+        // evaluates the wait predicate; notifying without the lock lets a
+        // stop() that is about to wait miss the decrement and sleep forever.
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            sessions.fetch_sub(1, std::memory_order_acq_rel);
+        }
         idle.notify_all();
     }
 
@@ -1579,8 +1600,11 @@ struct server::impl : std::enable_shared_from_this<server::impl> {
                 std::unique_ptr<session_io> io(new session_io(std::move(stream)));
                 self->run_session(std::move(io));
             });
-            std::lock_guard<std::mutex> lock(mutex);
-            workers.push_back(std::move(worker));
+            // Do not retain the std::thread object: keeping one joinable
+            // handle per session pins an OS thread stack (and a process handle)
+            // until stop().  The worker captures `self`, so `impl` stays alive
+            // after detach; stop() waits on the session count instead.
+            worker.detach();
         }
     }
 
@@ -1595,16 +1619,11 @@ struct server::impl : std::enable_shared_from_this<server::impl> {
             accept_thread.get_id() != std::this_thread::get_id()) {
             accept_thread.join();
         }
-        std::vector<std::thread> pending;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            pending.swap(workers);
-        }
-        for (std::thread& worker : pending) {
-            if (worker.joinable() && worker.get_id() != std::this_thread::get_id()) {
-                worker.join();
-            }
-        }
+        // Join the accept thread first: no new session can be added after this
+        // point, so waiting on the count cannot race a late fetch_add.  Each
+        // worker decrements under `mutex` and notifies, matching this predicate.
+        std::unique_lock<std::mutex> lock(mutex);
+        idle.wait(lock, [this] { return sessions.load(std::memory_order_acquire) == 0; });
     }
 };
 
