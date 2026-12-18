@@ -59,7 +59,7 @@ struct arena::impl {
         block b{std::move(data), block_bytes_, 0};
         const std::uintptr_t aligned = try_bump(b, bytes, alignment);
         if (aligned == 0) {
-            return nullptr; // unreachable for bytes <= block_bytes_
+            return allocate_dedicated(bytes, alignment);
         }
         normal_.push_back(std::move(b));
         return record(bytes, aligned);

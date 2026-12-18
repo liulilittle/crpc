@@ -300,7 +300,8 @@ void congestion_window::on_ack(u64 acked_bytes) noexcept {
         // avoidance is another congestion signal, and a large step would make
         // that signal arrive too late.
         const u64 segment = 1460;
-        increment = (acked_bytes * segment) / window_bytes_;
+        const u64 w = window_bytes_ ? window_bytes_ : 1ull;
+        increment = (acked_bytes / w) * segment + ((acked_bytes % w) * segment) / w;
         if (increment == 0) {
             increment = 1;
         }

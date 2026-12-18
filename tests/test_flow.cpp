@@ -236,6 +236,50 @@ CRPC_TEST(window_high_water_survives_a_decrease) {
     CRPC_CHECK_EQ(w.bytes(), peak);
 }
 
+// D1 regression: a custom config with min_bytes=0 lets a congestion signal
+// shrink the window to zero; the linear ACK branch must not divide by zero.
+// On the buggy build this case faults (SEH 0xC0000094) and is caught by the
+// harness's unhandled-exception filter, yielding a non-zero exit code.
+CRPC_TEST(window_zero_after_congestion_ack_does_not_divide_by_zero) {
+    congestion_window::config cfg;
+    cfg.initial_bytes = 1;
+    cfg.min_bytes = 0;
+    cfg.max_bytes = ~0ull;
+    cfg.decrease_per_mille = 700;
+    congestion_window w(cfg);
+    w.on_congestion(); // scale_per_mille(1, 700) == 0 -> window == 0
+    CRPC_CHECK_EQ(0ull, w.bytes());
+    w.on_ack(100); // must not raise SIGFPE; window grows via the w=1 guard
+    CRPC_CHECK(w.bytes() > 0);
+}
+
+// D3 regression: an enormous acknowledged-byte count must not wrap the
+// acked*segment product and collapse the linear increment to the +1 fallback.
+CRPC_TEST(window_large_ack_grows_by_split_multiply) {
+    congestion_window::config cfg;
+    cfg.initial_bytes = 1'000'000;
+    cfg.min_bytes = 0;
+    cfg.max_bytes = ~0ull;
+    cfg.decrease_per_mille = 700;
+    congestion_window w(cfg);
+    w.on_congestion(); // window == 700000
+    CRPC_CHECK_EQ(700'000ull, w.bytes());
+    w.on_ack(9'223'372'036'854'775'931ull); // 2^63 + 123
+    // Exact increment ~= 1.92e16; the wrapped stock path yields +1.
+    CRPC_CHECK(w.bytes() >= 1'000'000'000'000'000ull);
+}
+
+// Over-fix guard: on the normal path (window >= segment) the split multiply
+// must be bit-for-bit identical to the former (acked*segment)/window.
+CRPC_TEST(window_normal_path_increment_is_byte_identical) {
+    congestion_window w;
+    w.on_congestion(); // 65536 -> scale_per_mille(65536,700) == 45875
+    CRPC_CHECK_EQ(45'875ull, w.bytes());
+    w.on_ack(1024);
+    // (1024*1460)/45875 == 32 on both the old and split implementations.
+    CRPC_CHECK_EQ(45'907ull, w.bytes());
+}
+
 CRPC_TEST(tracker_computes_rtt_from_token) {
     rtt_tracker tracker;
     const u64 token = tracker.on_send(1'000);

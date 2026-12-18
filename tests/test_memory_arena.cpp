@@ -184,6 +184,62 @@ CRPC_TEST(arena_write_round_trip_across_growth) {
     CRPC_CHECK_EQ(static_cast<std::uint64_t>(0), a.live_allocations());
 }
 
+// D2 regression: a request whose size fits a normal block but whose alignment
+// forces padding past the block end must not be silently refused. The contract
+// (arena.hpp:57-59) only allows nullptr for invalid args or OOM.
+CRPC_TEST(arena_block_sized_request_with_large_alignment_succeeds) {
+    const std::size_t block = 128;
+    arena a(arena_options{block});
+    // Misalign the bump cursor so align_up pushes past the block end. A large
+    // alignment (4096) makes base alignment by luck impossible, so the request
+    // reliably exercises the try_bump-fails path on every run.
+    void* seed = a.allocate(1, 1);
+    CRPC_REQUIRE(seed != nullptr);
+    void* p = a.allocate(block, 4096);
+    CRPC_REQUIRE(p != nullptr); // stock returns nullptr here (false "unreachable")
+    CRPC_CHECK(is_aligned_to(p, 4096));
+    std::memset(p, 0x3C, block);
+    CRPC_CHECK_EQ(static_cast<unsigned char>(0x3C),
+                  static_cast<unsigned char*>(p)[block - 1]);
+    CRPC_CHECK_EQ(static_cast<std::uint64_t>(2), a.live_allocations());
+}
+
+// D2 stress: many legal alignment requests at bytes == block must all succeed.
+CRPC_TEST(arena_repeated_aligned_block_requests_all_succeed) {
+    const std::size_t block = 64;
+    const std::size_t alignments[] = {128, 256, 4096, 65536};
+    std::size_t refused = 0;
+    for (std::size_t i = 0; i < 500; ++i) {
+        arena a(arena_options{block});
+        for (std::size_t alignment : alignments) {
+            if (a.allocate(block, alignment) == nullptr) {
+                ++refused;
+            }
+        }
+    }
+    CRPC_CHECK_EQ(static_cast<std::size_t>(0), refused);
+}
+
+// Over-fix guard: dedicated fallback must not corrupt the normal bump path or
+// the capacity accounting for ordinary allocations.
+CRPC_TEST(arena_normal_capacity_semantics_unchanged) {
+    const std::size_t block = 1024;
+    arena a(arena_options{block});
+    void* p1 = a.allocate(128, 8);
+    CRPC_REQUIRE(p1 != nullptr);
+    const std::size_t cap_before = a.capacity();
+    CRPC_CHECK(cap_before >= block);
+    void* p2 = a.allocate(128, 8);
+    CRPC_REQUIRE(p2 != nullptr);
+    // A normal bump allocation reuses the existing block: capacity unchanged.
+    CRPC_CHECK_EQ(cap_before, a.capacity());
+    CRPC_CHECK_EQ(reinterpret_cast<std::uintptr_t>(p2),
+                  reinterpret_cast<std::uintptr_t>(p1) + 128);
+    a.reset();
+    CRPC_CHECK_EQ(static_cast<std::uint64_t>(0), a.live_allocations());
+    CRPC_CHECK_EQ(static_cast<std::size_t>(0), a.used());
+}
+
 CRPC_TEST(arena_huge_alignment_does_not_wrap) {
     arena a(arena_options{1024});
     const std::size_t huge = std::numeric_limits<std::size_t>::max() / 2;
