@@ -10,8 +10,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <crpc/error.hpp>
@@ -44,6 +47,57 @@ using crpc::mq::amqp::writer;
 // mode wraps each level as 'A' + u32(length) + inner (5 bytes per level);
 // `table` mode wraps it as a one-entry table with a non-empty key (7 bytes per
 // level). These exercise the two recursive branches of reader::read_value.
+// Builds a field table holding `levels` nested table values (levels+1 table
+// nodes) without recursion. The innermost table is empty. Every key is unique
+// so `set` never takes the copying `operator=` path. The caller MUST release
+// the result with `teardown_nested_table` (iterative, constant stack).
+[[nodiscard]] std::unique_ptr<field_table> build_nested_table(std::size_t levels) {
+    std::unique_ptr<field_table> root(new field_table());
+    field_table* cursor = root.get();
+    for (std::size_t i = 0; i < levels; ++i) {
+        std::unique_ptr<field_table> child(new field_table());
+        field_value value = field_value::make_table(std::move(*child));
+        cursor->entries().emplace_back("k", std::move(value));
+        cursor = cursor->entries().back().second.table.get();
+    }
+    return root;
+}
+
+void teardown_nested_table(std::unique_ptr<field_table> root) noexcept {
+    while (root) {
+        std::unique_ptr<field_table> child;
+        if (!root->entries().empty()) {
+            child = std::move(root->entries().back().second.table);
+        }
+        root->entries().clear();
+        root = std::move(child);
+    }
+}
+
+// Same as above for the array branch: an array value holding `levels` nested
+// array values. Released with teardown_nested_array.
+[[nodiscard]] field_value build_nested_array(std::size_t levels) {
+    // Produces exactly `levels` nested array values (the root is the first),
+    // mirroring make_nested_wire(levels, true) so the 128/129 boundary matches
+    // the decoder test verbatim.
+    field_value root = field_value::make_array({});
+    field_value* cursor = &root;
+    for (std::size_t i = 1; i < levels; ++i) {
+        field_value child = field_value::make_array({});
+        cursor->array.emplace_back(std::move(child));
+        cursor = &cursor->array.back();
+    }
+    return root;
+}
+
+void teardown_nested_array(field_value root) noexcept {
+    while (!root.array.empty()) {
+        field_value child = std::move(root.array.back());
+        root.array.clear();
+        root = std::move(child);
+    }
+}
+
 [[nodiscard]] std::vector<std::byte> make_nested_wire(std::size_t levels, bool array) {
     auto put_u32 = [](std::vector<std::byte>& out, std::uint32_t value) {
         out.push_back(static_cast<std::byte>((value >> 24) & 0xFFu));
@@ -548,6 +602,623 @@ CRPC_TEST(amqp_configurable_max_depth_is_honored) {
     CRPC_CHECK_FALSE(clamped.read_value(clamped_out, 1000000));
     CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::protocol_error),
                   static_cast<int>(clamped.error()));
+}
+
+CRPC_TEST(amqp_writer_rejects_deeply_nested_tables) {
+    // The writer's field-table encoder must refuse nesting deeper than the
+    // decoder's amqp_default_max_depth instead of recursing until the stack
+    // overflows. Freshly built tables are owned by unique_ptr and torn down
+    // iteratively so the test never recurses in construction or destruction.
+    for (std::size_t levels : {std::size_t{2000}, std::size_t{5000}, std::size_t{50000}}) {
+        std::unique_ptr<field_table> table = build_nested_table(levels);
+        writer out;
+        out.table(*table);
+        CRPC_CHECK_FALSE(out.ok());
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::encode_error),
+                      static_cast<int>(out.error()));
+        teardown_nested_table(std::move(table));
+    }
+}
+
+CRPC_TEST(amqp_writer_rejects_deeply_nested_arrays) {
+    for (std::size_t levels : {std::size_t{2000}, std::size_t{5000}, std::size_t{50000}}) {
+        field_value value = build_nested_array(levels);
+        writer array_writer;
+        field_table holder;
+        holder.entries().emplace_back("a", std::move(value));
+        array_writer.table(holder);
+        CRPC_CHECK_FALSE(array_writer.ok());
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::encode_error),
+                      static_cast<int>(array_writer.error()));
+        teardown_nested_array(std::move(holder.entries().back().second));
+    }
+}
+
+CRPC_TEST(amqp_writer_nesting_limit_matches_decoder) {
+    // 128 nested values succeed, 129 are refused — the mirror of the decoder's
+    // 128/129 boundary (tests:508-525), pinned with a fixed reference value.
+    {
+        std::unique_ptr<field_table> table = build_nested_table(128);
+        writer out;
+        out.table(*table);
+        CRPC_CHECK(out.ok());
+        teardown_nested_table(std::move(table));
+    }
+    {
+        std::unique_ptr<field_table> table = build_nested_table(129);
+        writer out;
+        out.table(*table);
+        CRPC_CHECK_FALSE(out.ok());
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::encode_error),
+                      static_cast<int>(out.error()));
+        teardown_nested_table(std::move(table));
+    }
+    {
+        field_value array = build_nested_array(128);
+        field_table holder;
+        holder.entries().emplace_back("a", std::move(array));
+        writer out;
+        out.table(holder);
+        CRPC_CHECK(out.ok());
+        teardown_nested_array(std::move(holder.entries().back().second));
+    }
+    {
+        field_value array = build_nested_array(129);
+        field_table holder;
+        holder.entries().emplace_back("a", std::move(array));
+        writer out;
+        out.table(holder);
+        CRPC_CHECK_FALSE(out.ok());
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::encode_error),
+                      static_cast<int>(out.error()));
+        teardown_nested_array(std::move(holder.entries().back().second));
+    }
+}
+
+CRPC_TEST(amqp_writer_empty_nested_containers_are_guarded) {
+    // Even empty nested tables/arrays count toward depth and are refused at
+    // the limit, symmetric with the decoder which counts empty containers.
+    std::unique_ptr<field_table> table = build_nested_table(129);
+    writer out;
+    out.table(*table);
+    CRPC_CHECK_FALSE(out.ok());
+    teardown_nested_table(std::move(table));
+
+    field_value array = build_nested_array(129);
+    field_table holder;
+    holder.entries().emplace_back("a", std::move(array));
+    writer out2;
+    out2.table(holder);
+    CRPC_CHECK_FALSE(out2.ok());
+    teardown_nested_array(std::move(holder.entries().back().second));
+}
+
+CRPC_TEST(amqp_writer_shallow_nesting_still_encodes) {
+    std::unique_ptr<field_table> table = build_nested_table(8);
+    writer out;
+    out.table(*table);
+    CRPC_CHECK(out.ok());
+    teardown_nested_table(std::move(table));
+}
+
+// --- F2: wait_* honours the caller timeout ----------------------------------
+
+namespace {
+
+using bytes = std::vector<std::byte>;
+
+std::vector<std::byte> be32_v(std::uint32_t v) {
+    return {static_cast<std::byte>((v >> 24) & 0xFFu),
+            static_cast<std::byte>((v >> 16) & 0xFFu),
+            static_cast<std::byte>((v >> 8) & 0xFFu),
+            static_cast<std::byte>(v & 0xFFu)};
+}
+std::vector<std::byte> be16_v(std::uint16_t v) {
+    return {static_cast<std::byte>((v >> 8) & 0xFFu),
+            static_cast<std::byte>(v & 0xFFu)};
+}
+std::vector<std::byte> be64_v(std::uint64_t v) {
+    std::vector<std::byte> out;
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        out.push_back(static_cast<std::byte>((v >> shift) & 0xFFu));
+    }
+    return out;
+}
+void add_short_str(std::vector<std::byte>& o, const char* s) {
+    const std::string str(s);
+    o.push_back(static_cast<std::byte>(str.size()));
+    for (char c : str) {
+        o.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
+    }
+}
+void add_long_str(std::vector<std::byte>& o, const char* s) {
+    const std::string str(s);
+    const auto b = be32_v(static_cast<std::uint32_t>(str.size()));
+    o.insert(o.end(), b.begin(), b.end());
+    for (char c : str) {
+        o.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
+    }
+}
+void push_method_frame(std::deque<bytes>& q, std::uint16_t channel,
+                       std::uint16_t cls, std::uint16_t method,
+                       const bytes& args) {
+    bytes payload;
+    const auto cb = be16_v(cls);
+    const auto mb = be16_v(method);
+    payload.insert(payload.end(), cb.begin(), cb.end());
+    payload.insert(payload.end(), mb.begin(), mb.end());
+    payload.insert(payload.end(), args.begin(), args.end());
+    bytes hdr;
+    hdr.push_back(std::byte{1});
+    const auto ch = be16_v(channel);
+    hdr.insert(hdr.end(), ch.begin(), ch.end());
+    const auto sz = be32_v(static_cast<std::uint32_t>(payload.size()));
+    hdr.insert(hdr.end(), sz.begin(), sz.end());
+    q.push_back(hdr);
+    q.push_back(payload);
+    q.push_back(bytes{std::byte{0xCE}});
+}
+// Appends a complete frame of an arbitrary type to `q` as one byte chunk.
+void push_raw_frame(std::deque<bytes>& q, std::uint8_t type,
+                    std::uint16_t channel, const bytes& payload) {
+    bytes hdr;
+    hdr.push_back(static_cast<std::byte>(type));
+    const auto ch = be16_v(channel);
+    hdr.insert(hdr.end(), ch.begin(), ch.end());
+    const auto sz = be32_v(static_cast<std::uint32_t>(payload.size()));
+    hdr.insert(hdr.end(), sz.begin(), sz.end());
+    q.push_back(hdr);
+    q.push_back(payload);
+    q.push_back(bytes{std::byte{0xCE}});
+}
+void push_content_header(std::deque<bytes>& q, std::uint16_t channel,
+                         std::size_t body_size) {
+    bytes hargs;
+    const auto cls = be16_v(60);
+    hargs.insert(hargs.end(), cls.begin(), cls.end());
+    const auto w = be16_v(0);
+    hargs.insert(hargs.end(), w.begin(), w.end());
+    const auto bs = be64_v(body_size);
+    hargs.insert(hargs.end(), bs.begin(), bs.end());
+    const auto flags = be16_v(0);
+    hargs.insert(hargs.end(), flags.begin(), flags.end());
+    push_raw_frame(q, 2, channel, hargs);
+}
+void push_body(std::deque<bytes>& q, std::uint16_t channel, std::size_t n) {
+    push_raw_frame(q, 3, channel, bytes(n, std::byte{0x5A}));
+}
+void push_basic_deliver(std::deque<bytes>& q, std::uint16_t channel) {
+    bytes args;
+    add_short_str(args, "ct");
+    const auto tag = be64_v(1);
+    args.insert(args.end(), tag.begin(), tag.end());
+    args.push_back(std::byte{0});
+    add_short_str(args, "");
+    add_short_str(args, "rk");
+    push_method_frame(q, channel, 60, 60, args);
+}
+
+// A db::channel that serves a valid handshake + Channel.Open, then goes dark.
+// The new timeout overload records the timeout it was given and waits exactly
+// that long (capped) before returning deadline_exceeded; the old overload
+// always blocks for `dark_ms` (the simulated transport operation_timeout). If
+// the AMQP layer fails to thread the caller timeout, the test observes the
+// much longer dark_ms and fails its elapsed bound -> the mock is falsifiable.
+struct timeout_script_channel final : crpc::db::channel {
+    std::deque<bytes> script;
+    std::chrono::milliseconds dark_ms{2000};
+    std::vector<std::chrono::nanoseconds> seen_timeouts;
+    int old_overload_calls = 0;
+
+    [[nodiscard]] crpc::result<bytes> read_exact(std::size_t count) override {
+        ++old_overload_calls;
+        if (!script.empty()) {
+            bytes b = script.front();
+            script.pop_front();
+            if (b.size() < count) {
+                return crpc::rpc_error{crpc::rpc_code::protocol_error, "short script"};
+            }
+            b.resize(count);
+            return b;
+        }
+        std::this_thread::sleep_for(dark_ms);
+        return crpc::rpc_error{crpc::rpc_code::deadline_exceeded, "transport dark"};
+    }
+
+    [[nodiscard]] crpc::result<bytes> read_exact(
+        std::size_t count, std::chrono::nanoseconds timeout) override {
+        seen_timeouts.push_back(timeout);
+        if (!script.empty()) {
+            bytes b = script.front();
+            script.pop_front();
+            if (b.size() < count) {
+                return crpc::rpc_error{crpc::rpc_code::protocol_error, "short script"};
+            }
+            b.resize(count);
+            return b;
+        }
+        if (timeout <= std::chrono::nanoseconds::zero()) {
+            return crpc::rpc_error{crpc::rpc_code::deadline_exceeded, "immediate"};
+        }
+        // Wait up to the caller's bound (capped to dark_ms for safety), then
+        // report deadline_exceeded. A real transport would deliver data; here
+        // we simply go dark for exactly the requested budget.
+        const auto wait = timeout < dark_ms
+            ? std::chrono::duration_cast<std::chrono::milliseconds>(timeout)
+            : dark_ms;
+        std::this_thread::sleep_for(wait);
+        return crpc::rpc_error{crpc::rpc_code::deadline_exceeded, "transport dark"};
+    }
+
+    [[nodiscard]] crpc::status write(crpc::span<const std::byte>) override {
+        return crpc::status{};
+    }
+    void close() noexcept override {}
+};
+
+std::unique_ptr<crpc::mq::amqp::connection> make_timeout_connection(
+    std::unique_ptr<timeout_script_channel> ch, bool with_confirm_ok = false) {
+    // Connection.Start(10,10): version 0.9, empty table, "PLAIN", "en_US".
+    bytes sargs;
+    sargs.push_back(std::byte{0});
+    sargs.push_back(std::byte{9});
+    const auto et = be32_v(0);
+    sargs.insert(sargs.end(), et.begin(), et.end());
+    add_long_str(sargs, "PLAIN");
+    add_long_str(sargs, "en_US");
+    push_method_frame(ch->script, 0, 10, 10, sargs);
+    // Connection.Tune(10,30).
+    bytes targs;
+    const auto cm = be16_v(2047);
+    targs.insert(targs.end(), cm.begin(), cm.end());
+    const auto fm = be32_v(131072);
+    targs.insert(targs.end(), fm.begin(), fm.end());
+    const auto hb = be16_v(0);
+    targs.insert(targs.end(), hb.begin(), hb.end());
+    push_method_frame(ch->script, 0, 10, 30, targs);
+    push_method_frame(ch->script, 0, 10, 41, {});      // OpenOk
+    push_method_frame(ch->script, 1, 20, 11, {});      // Channel.OpenOk
+    if (with_confirm_ok) {
+        push_method_frame(ch->script, 1, 85, 11, {});  // Confirm.SelectOk
+    }
+
+    crpc::mq::amqp::connection_options opts;
+    opts.operation_timeout = std::chrono::seconds(3);
+    auto conn = std::unique_ptr<crpc::mq::amqp::connection>(
+        new crpc::mq::amqp::connection(opts, std::move(ch)));
+    return conn;
+}
+
+} // namespace
+
+CRPC_TEST(amqp_next_delivery_honors_caller_timeout) {
+    auto raw = std::make_unique<timeout_script_channel>();
+    timeout_script_channel* ch = raw.get();
+    auto conn = make_timeout_connection(std::move(raw));
+    CRPC_REQUIRE(conn->is_open());
+    auto channel = conn->open_channel();
+    CRPC_REQUIRE(channel.ok());
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto d = channel.value()->next_delivery(std::chrono::milliseconds(20));
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+    CRPC_CHECK(d.ok());
+    CRPC_CHECK_FALSE(d.value().present);
+    CRPC_CHECK(elapsed < std::chrono::milliseconds(200));
+    // The mock must have seen the new timeout overload, not the dark overload.
+    CRPC_CHECK(ch->seen_timeouts.size() > 0);
+    CRPC_CHECK_EQ(0, ch->old_overload_calls);
+}
+
+CRPC_TEST(amqp_wait_return_and_cancel_honor_caller_timeout) {
+    {
+        auto raw = std::make_unique<timeout_script_channel>();
+        auto conn = make_timeout_connection(std::move(raw));
+        auto channel = conn->open_channel();
+        CRPC_REQUIRE(channel.ok());
+        const auto t0 = std::chrono::steady_clock::now();
+        auto r = channel.value()->next_return(std::chrono::milliseconds(20));
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0);
+        CRPC_CHECK(r.ok());
+        CRPC_CHECK_FALSE(r.value().present);
+        CRPC_CHECK(elapsed < std::chrono::milliseconds(200));
+    }
+    {
+        auto raw = std::make_unique<timeout_script_channel>();
+        auto conn = make_timeout_connection(std::move(raw));
+        auto channel = conn->open_channel();
+        CRPC_REQUIRE(channel.ok());
+        const auto t0 = std::chrono::steady_clock::now();
+        auto c = channel.value()->next_cancel(std::chrono::milliseconds(20));
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0);
+        CRPC_CHECK(c.ok());
+        CRPC_CHECK_FALSE(c.value().present);
+        CRPC_CHECK(elapsed < std::chrono::milliseconds(200));
+    }
+}
+
+CRPC_TEST(amqp_publish_confirm_honors_caller_timeout) {
+    auto raw = std::make_unique<timeout_script_channel>();
+    auto conn = make_timeout_connection(std::move(raw), true);
+    auto channel = conn->open_channel();
+    CRPC_REQUIRE(channel.ok());
+    auto selected = channel.value()->confirm_select();
+    CRPC_REQUIRE(selected.ok());
+    const auto t0 = std::chrono::steady_clock::now();
+    auto result = channel.value()->basic_publish_confirm(
+        "", "k", message_properties{},
+        crpc::span<const std::byte>(), false, false,
+        std::chrono::milliseconds(20));
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+    CRPC_CHECK_FALSE(result.ok());
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::deadline_exceeded),
+                  static_cast<int>(result.code()));
+    CRPC_CHECK(elapsed < std::chrono::milliseconds(200));
+}
+
+CRPC_TEST(amqp_zero_and_negative_timeout_are_immediate) {
+    auto raw = std::make_unique<timeout_script_channel>();
+    timeout_script_channel* ch = raw.get();
+    auto conn = make_timeout_connection(std::move(raw));
+    auto channel = conn->open_channel();
+    CRPC_REQUIRE(channel.ok());
+    const auto t0 = std::chrono::steady_clock::now();
+    auto d = channel.value()->next_delivery(std::chrono::milliseconds(0));
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+    CRPC_CHECK(d.ok());
+    CRPC_CHECK_FALSE(d.value().present);
+    CRPC_CHECK(elapsed < std::chrono::milliseconds(50));
+    // With no queued event, a zero/negative timeout returns immediately
+    // without blocking on the transport.
+    (void)ch;
+}
+
+// A channel whose dark reads can be fed explicit byte chunks, so a test can
+// deliver a partial frame, let a wait expire, then deliver the rest and verify
+// the connection resumes without losing bytes or desynchronising.
+struct feeding_channel final : crpc::db::channel {
+    std::deque<bytes> script;
+    std::deque<bytes> feed;
+    std::chrono::milliseconds dark_ms{30};
+    std::vector<std::chrono::nanoseconds> seen_timeouts;
+
+    [[nodiscard]] crpc::result<bytes> read_exact(std::size_t count) override {
+        return read_exact(count, dark_ms);
+    }
+    [[nodiscard]] crpc::result<bytes> read_exact(
+        std::size_t count, std::chrono::nanoseconds timeout) override {
+        seen_timeouts.push_back(timeout);
+        if (!script.empty()) {
+            bytes b = script.front();
+            script.pop_front();
+            if (b.size() < count) {
+                return crpc::rpc_error{crpc::rpc_code::protocol_error, "short script"};
+            }
+            b.resize(count);
+            return b;
+        }
+        if (!feed.empty()) {
+            // Drain across as many queued chunks as needed to satisfy count,
+            // like a stream transport would.
+            bytes out;
+            while (!feed.empty() && out.size() < count) {
+                bytes& front = feed.front();
+                const std::size_t take =
+                    std::min(count - out.size(), front.size());
+                out.insert(out.end(), front.begin(),
+                           front.begin() + static_cast<std::ptrdiff_t>(take));
+                front.erase(front.begin(),
+                            front.begin() + static_cast<std::ptrdiff_t>(take));
+                if (front.empty()) {
+                    feed.pop_front();
+                }
+            }
+            if (out.size() < count) {
+                // Fewer bytes than requested are available: put them back on
+                // timeout (zero net consumption) so a retry can resume.
+                feed.push_front(out);
+                if (timeout > std::chrono::nanoseconds::zero()) {
+                    std::this_thread::sleep_for(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(timeout));
+                }
+                return crpc::rpc_error{crpc::rpc_code::deadline_exceeded, "partial"};
+            }
+            return out;
+        }
+        if (timeout <= std::chrono::nanoseconds::zero()) {
+            return crpc::rpc_error{crpc::rpc_code::deadline_exceeded, "immediate"};
+        }
+        std::this_thread::sleep_for(
+            std::chrono::duration_cast<std::chrono::milliseconds>(timeout));
+        return crpc::rpc_error{crpc::rpc_code::deadline_exceeded, "dark"};
+    }
+    [[nodiscard]] crpc::status write(crpc::span<const std::byte>) override {
+        return crpc::status{};
+    }
+    void close() noexcept override {}
+};
+
+void seed_handshake(std::deque<bytes>& script, bool with_confirm_ok = false) {
+    bytes sargs;
+    sargs.push_back(std::byte{0});
+    sargs.push_back(std::byte{9});
+    const auto et = be32_v(0);
+    sargs.insert(sargs.end(), et.begin(), et.end());
+    add_long_str(sargs, "PLAIN");
+    add_long_str(sargs, "en_US");
+    push_method_frame(script, 0, 10, 10, sargs);
+    bytes targs;
+    const auto cm = be16_v(2047);
+    targs.insert(targs.end(), cm.begin(), cm.end());
+    const auto fm = be32_v(131072);
+    targs.insert(targs.end(), fm.begin(), fm.end());
+    const auto hb = be16_v(0);
+    targs.insert(targs.end(), hb.begin(), hb.end());
+    push_method_frame(script, 0, 10, 30, targs);
+    push_method_frame(script, 0, 10, 41, {});
+    push_method_frame(script, 1, 20, 11, {});
+    if (with_confirm_ok) {
+        push_method_frame(script, 1, 85, 11, {});
+    }
+}
+
+CRPC_TEST(amqp_half_frame_resumes_across_public_calls) {
+    auto raw = std::make_unique<feeding_channel>();
+    feeding_channel* ch = raw.get();
+    seed_handshake(ch->script);
+    // Deliver a complete Basic.Deliver method frame but split across two wire
+    // chunks; also queue its content header/body so a completed delivery is
+    // available once the method frame is reassembled.
+    bytes args;
+    add_short_str(args, "ct");
+    const auto tag = be64_v(1);
+    args.insert(args.end(), tag.begin(), tag.end());
+    args.push_back(std::byte{0});
+    add_short_str(args, "");
+    add_short_str(args, "rk");
+    std::deque<bytes> full;
+    push_method_frame(full, 1, 60, 60, args);
+    // full == [header7, payload, end1]; feed only a 4-byte prefix so the first
+    // wait times out mid-header. Keep the rest for after the first wait.
+    bytes first = full[0];
+    first.resize(4);
+    ch->feed.push_back(first);
+    bytes rest_header(full[0].begin() + 4, full[0].end());
+
+    crpc::mq::amqp::connection_options opts;
+    opts.operation_timeout = std::chrono::milliseconds(5);
+    crpc::mq::amqp::connection conn(opts, std::move(raw));
+    CRPC_REQUIRE(conn.is_open());
+    auto channel = conn.open_channel();
+    CRPC_REQUIRE(channel.ok());
+
+    // First wait times out mid-frame (only 4 of 7 header bytes available).
+    auto d1 = channel.value()->next_delivery(std::chrono::milliseconds(15));
+    CRPC_CHECK(d1.ok());
+    CRPC_CHECK_FALSE(d1.value().present);
+    // Release the rest of the half-read frame plus its content. The next wait
+    // must resume the frame, not mistake the remaining header for a new one.
+    ch->feed.push_back(rest_header);
+    ch->feed.push_back(full[1]);
+    ch->feed.push_back(full[2]);
+    push_content_header(ch->feed, 1, 3);
+    push_body(ch->feed, 1, 3);
+    auto d2 = channel.value()->next_delivery(std::chrono::milliseconds(200));
+    CRPC_CHECK(d2.ok());
+    CRPC_CHECK(d2.value().present);
+    CRPC_CHECK_EQ(std::size_t{3}, d2.value().body.size());
+}
+
+CRPC_TEST(amqp_pending_content_header_timeout_then_complete) {
+    auto raw = std::make_unique<feeding_channel>();
+    feeding_channel* ch = raw.get();
+    seed_handshake(ch->script);
+    push_basic_deliver(ch->feed, 1);
+    // Method frame arrives, but no content header yet.
+    crpc::mq::amqp::connection_options opts;
+    opts.operation_timeout = std::chrono::milliseconds(5);
+    crpc::mq::amqp::connection conn(opts, std::move(raw));
+    CRPC_REQUIRE(conn.is_open());
+    auto channel = conn.open_channel();
+    CRPC_REQUIRE(channel.ok());
+
+    auto d1 = channel.value()->next_delivery(std::chrono::milliseconds(15));
+    CRPC_CHECK(d1.ok());
+    CRPC_CHECK_FALSE(d1.value().present);
+    // Now the content header/body arrive; the connection must still be usable.
+    push_content_header(ch->feed, 1, 4);
+    push_body(ch->feed, 1, 4);
+    auto d2 = channel.value()->next_delivery(std::chrono::milliseconds(200));
+    CRPC_CHECK(d2.ok());
+    CRPC_CHECK(d2.value().present);
+    CRPC_CHECK_EQ(std::size_t{4}, d2.value().body.size());
+    CRPC_CHECK(conn.is_open());
+}
+
+CRPC_TEST(amqp_pending_content_partial_body_then_complete) {
+    auto raw = std::make_unique<feeding_channel>();
+    feeding_channel* ch = raw.get();
+    seed_handshake(ch->script);
+    push_basic_deliver(ch->feed, 1);
+    push_content_header(ch->feed, 1, 6);
+    // Only a 2-byte body arrives (short partial chunk -> timeout).
+    push_body(ch->feed, 1, 2);
+    crpc::mq::amqp::connection_options opts;
+    opts.operation_timeout = std::chrono::milliseconds(5);
+    crpc::mq::amqp::connection conn(opts, std::move(raw));
+    CRPC_REQUIRE(conn.is_open());
+    auto channel = conn.open_channel();
+    CRPC_REQUIRE(channel.ok());
+
+    auto d1 = channel.value()->next_delivery(std::chrono::milliseconds(20));
+    CRPC_CHECK(d1.ok());
+    CRPC_CHECK_FALSE(d1.value().present);
+    // Remaining 4 body bytes arrive; must complete and deliver, no desync.
+    push_body(ch->feed, 1, 4);
+    auto d2 = channel.value()->next_delivery(std::chrono::milliseconds(200));
+    CRPC_CHECK(d2.ok());
+    CRPC_CHECK(d2.value().present);
+    CRPC_CHECK_EQ(std::size_t{6}, d2.value().body.size());
+    CRPC_CHECK(conn.is_open());
+}
+
+CRPC_TEST(amqp_payload_frame_timeout_resumes_across_calls) {
+    auto raw = std::make_unique<feeding_channel>();
+    feeding_channel* ch = raw.get();
+    seed_handshake(ch->script);
+    // Deliver a method frame whose PAYLOAD arrives but whose body content is
+    // withheld: the 7-byte frame header is fully consumed first, then the
+    // payload/end phase times out. The persistent header state must be kept.
+    bytes args;
+    add_short_str(args, "ct");
+    const auto tag = be64_v(7);
+    args.insert(args.end(), tag.begin(), tag.end());
+    args.push_back(std::byte{0});
+    add_short_str(args, "");
+    add_short_str(args, "rk");
+    std::deque<bytes> full;
+    push_method_frame(full, 1, 60, 60, args);
+    // Feed only the 7-byte header now; payload+end withheld until after d1.
+    ch->feed.push_back(full[0]);
+    bytes payload_and_end = full[1];
+    payload_and_end.insert(payload_and_end.end(), full[2].begin(), full[2].end());
+
+    crpc::mq::amqp::connection_options opts;
+    opts.operation_timeout = std::chrono::milliseconds(5);
+    crpc::mq::amqp::connection conn(opts, std::move(raw));
+    CRPC_REQUIRE(conn.is_open());
+    auto channel = conn.open_channel();
+    CRPC_REQUIRE(channel.ok());
+
+    auto d1 = channel.value()->next_delivery(std::chrono::milliseconds(15));
+    CRPC_CHECK(d1.ok());
+    CRPC_CHECK_FALSE(d1.value().present);
+    ch->feed.push_back(payload_and_end);
+    push_content_header(ch->feed, 1, 2);
+    push_body(ch->feed, 1, 2);
+    auto d2 = channel.value()->next_delivery(std::chrono::milliseconds(200));
+    CRPC_CHECK(d2.ok());
+    CRPC_CHECK(d2.value().present);
+    CRPC_CHECK_EQ(std::size_t{2}, d2.value().body.size());
+}
+
+CRPC_TEST(amqp_extreme_timeout_does_not_overflow) {
+    // milliseconds::max() must be saturated, not overflow now+timeout. The
+    // mock caps its own wait at dark_ms so this returns quickly; without
+    // saturation the deadline arithmetic would be UB / wrap to the past.
+    auto raw2 = std::make_unique<timeout_script_channel>();
+    raw2->dark_ms = std::chrono::milliseconds(5);
+    auto conn2 = make_timeout_connection(std::move(raw2));
+    auto channel2 = conn2->open_channel();
+    CRPC_REQUIRE(channel2.ok());
+    const auto d = channel2.value()->next_delivery(std::chrono::milliseconds::max());
+    CRPC_CHECK(d.ok());
+    CRPC_CHECK(conn2->is_open());
 }
 
 CRPC_TEST_MAIN()

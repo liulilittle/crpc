@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <unordered_map>
 #include <memory>
 #include <mutex>
@@ -61,8 +62,49 @@ rpc_code code_from_io(const std::error_code& ec) noexcept {
     }
 }
 
+// Saturated deadline for a positive timeout. `now + timeout` is clamped to
+// time_point::max() so a caller passing an extreme duration cannot overflow the
+// steady_clock time_point. A timeout <= 0 yields `now` (immediate expiry).
+[[nodiscard]] std::chrono::steady_clock::time_point deadline_after(
+    std::chrono::nanoseconds timeout) noexcept {
+    const auto now = std::chrono::steady_clock::now();
+    if (timeout <= std::chrono::nanoseconds::zero()) {
+        return now;
+    }
+    const auto limit = std::chrono::steady_clock::time_point::max();
+    if (now > limit - timeout) {
+        return limit;
+    }
+    return now + timeout;
+}
+
+// Converts a steady_clock time-point into the absolute nanosecond domain used
+// by runtime::arm_timer, saturating at int64 max so duration_cast never
+// overflows for a clamped time_point::max() deadline.
+[[nodiscard]] std::uint64_t deadline_ns_of(
+    std::chrono::steady_clock::time_point deadline) noexcept {
+    static const auto ceiling = std::chrono::steady_clock::time_point(
+        std::chrono::nanoseconds(std::numeric_limits<std::int64_t>::max()));
+    if (deadline >= ceiling) {
+        return static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    }
+    if (deadline <= std::chrono::steady_clock::time_point{}) {
+        return 0;
+    }
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            deadline.time_since_epoch()).count());
+}
+
+// Timer callback for the shard read-wait: the callback only calls notify() on a
+// long-lived, caller-owned runtime, so there is no context that can dangle in
+// the window between the wheel popping the entry and invoking the callback.
+void notify_runtime(void* arg) noexcept {
+    static_cast<runtime*>(arg)->notify();
+}
+
 // Saturating shift used by the reconnect backoff. Capped at six doublings so a
-// long outage cannot overflow the nanosecond count.
+// long outage cannot overflow the nanoseconds count.
 std::chrono::nanoseconds backoff_for(std::size_t attempts,
                                       std::chrono::nanoseconds floor_value,
                                       std::chrono::nanoseconds ceiling) noexcept {
@@ -226,6 +268,73 @@ struct connection::impl {
         }
     }
 
+    // Waits until `pred()` holds or `deadline` passes. Used by the explicit
+    // timeout read: the deadine is absolute and shared across the whole read,
+    // so the caller's bound is honoured even when it exceeds operation_timeout.
+    // On the shard/coroutine path the cv wait does not observe time, so a
+    // one-shot runtime timer is armed to notify() the parked coroutine at the
+    // deadline; on a plain thread cv.wait_until does the timing.
+    template <class Pred>
+    status wait_until_pred(std::unique_lock<std::mutex>& lk, Pred pred,
+                           std::chrono::steady_clock::time_point deadline) {
+        const auto now = std::chrono::steady_clock::now();
+        if (deadline <= now) {
+            return pred() ? status{} : status{rpc_code::deadline_exceeded};
+        }
+        const bool shard_path =
+            shard != nullptr && shard->loop_mode() && shard->is_owner_thread();
+        // A unique key per wait so concurrent waits never cancel each other's
+        // timer. RAII cancels it on every exit path.
+        void* timer_key = &timer_key;
+        bool timer_armed = false;
+        if (shard_path) {
+            timer_armed = shard->arm_timer(timer_key, deadline_ns_of(deadline),
+                                           &notify_runtime, shard);
+        }
+        struct timer_guard {
+            runtime* rt;
+            void* key;
+            bool armed;
+            ~timer_guard() {
+                if (armed) {
+                    rt->cancel_timer(key);
+                }
+            }
+        } guard{shard, timer_key, timer_armed};
+
+        for (;;) {
+            if (pred()) {
+                return status{};
+            }
+            const auto current = std::chrono::steady_clock::now();
+            if (current >= deadline) {
+                return status{rpc_code::deadline_exceeded};
+            }
+            if (shard_path) {
+                // Even if arm_timer failed (allocation), park is still woken by
+                // data/close; the deadline recheck above bounds the loop only
+                // after a wake. A failed arm on a silent peer cannot self-wake,
+                // so fall back to a bounded cv wait below.
+                lk.unlock();
+                const status parked = shard->park();
+                lk.lock();
+                if (parked.ok()) {
+                    continue;
+                }
+                if (parked.code() != rpc_code::failed_precondition) {
+                    return parked;
+                }
+                // Not a coroutine of this runtime: use the blocking path.
+                guard.armed = false;
+                guard.rt->cancel_timer(timer_key);
+                timer_armed = false;
+            }
+            if (!cv.wait_until(lk, deadline, pred)) {
+                return status{rpc_code::deadline_exceeded};
+            }
+        }
+    }
+
     // True when the read side should be resumed. Must be called with the lock.
     bool resume_pending() const noexcept {
         return read_paused && buffer.size() < cfg.max_buffered_bytes;
@@ -250,6 +359,15 @@ struct connection::impl {
     // link, honours the backoff and the max_reconnects cap, and refuses to
     // revive a terminal connection.
     status reconnect_now(bool force);
+
+    // Core of both read_exact overloads. `timeout` is either operation_timeout
+    // (unbounded overload, passed as a non-positive value meaning "use cfg")
+    // or an explicit caller deadline captured as a time_point. `use_deadline`
+    // selects which wait primitive bounds the loop. Bytes drained on a bail-out
+    // are always put back so the stream position is unchanged.
+    result<std::vector<std::byte>> read_exact_impl(
+        std::size_t count, std::chrono::steady_clock::time_point deadline,
+        bool use_deadline);
 };
 
 std::size_t connection::impl::source_adapter::on_data(
@@ -572,26 +690,27 @@ status connection::write(span<const std::byte> data) {
     return status{code};
 }
 
-result<std::vector<std::byte>> connection::read_exact(std::size_t count) {
-    auto& self = *impl_;
-    // The wait predicate below is "some bytes arrived", while completion needs
+result<std::vector<std::byte>> connection::impl::read_exact_impl(
+    std::size_t count, std::chrono::steady_clock::time_point deadline,
+    bool use_deadline) {
+    // The wait predicate is "some bytes arrived", while completion needs
     // `count` bytes. Waiting for the full count before consuming cannot work:
     // the delivery thread feeds the same mutex this loop holds, so a partial
     // packet would spin forever with the peer paused on a full buffer. Bytes
     // are therefore drained into `out` as they arrive; a bail-out puts them
     // back so the stream position survives the failed read.
     std::vector<std::byte> out;
-    std::unique_lock<std::mutex> lk(self.mutex);
+    std::unique_lock<std::mutex> lk(mutex);
     for (;;) {
-        while (out.size() < count && !self.buffer.empty()) {
-            out.push_back(self.buffer.front());
-            self.buffer.pop_front();
+        while (out.size() < count && !buffer.empty()) {
+            out.push_back(buffer.front());
+            buffer.pop_front();
         }
         if (out.size() >= count) {
             std::shared_ptr<impl::link> link;
-            if (self.resume_pending()) {
-                self.read_paused = false;
-                link = self.active;
+            if (resume_pending()) {
+                read_paused = false;
+                link = active;
             }
             lk.unlock();
             if (link != nullptr && link->conn != nullptr) {
@@ -599,43 +718,40 @@ result<std::vector<std::byte>> connection::read_exact(std::size_t count) {
             }
             return out;
         }
-        if (self.closed) {
+        if (closed) {
             if (!out.empty()) {
-                self.buffer.insert(self.buffer.begin(), out.begin(), out.end());
+                buffer.insert(buffer.begin(), out.begin(), out.end());
                 out.clear();
             }
-            if (self.buffer.empty()) {
-                if (self.terminal) {
-                    return rpc_error(rpc_code::shutting_down,
-                                     "connection is closed");
+            if (buffer.empty()) {
+                if (terminal) {
+                    return rpc_error(rpc_code::shutting_down, "connection is closed");
                 }
-                const rpc_code pending = self.take_pending_error_locked();
+                const rpc_code pending = take_pending_error_locked();
                 if (pending != rpc_code::ok) {
                     return rpc_error(pending, "connection error");
                 }
-                if (!self.cfg.reconnect_on_eof) {
-                    // A close-delimited body ends here; reconnecting would hide the close
-                    // and leave the reader waiting on a fresh connection.
-                    return rpc_error(self.error_code != rpc_code::ok ? self.error_code
-                                                                     : rpc_code::eof,
+                if (!cfg.reconnect_on_eof) {
+                    // A close-delimited body ends here; reconnecting would hide the
+                    // close and leave the reader waiting on a fresh connection.
+                    return rpc_error(error_code != rpc_code::ok ? error_code
+                                                                : rpc_code::eof,
                                      "connection closed");
                 }
                 lk.unlock();
-                const status re = self.reconnect_now(false);
+                const status re = reconnect_now(false);
                 if (!re.ok()) {
                     return rpc_error(re.code(), "reconnect failed");
                 }
                 lk.lock();
                 continue;
             }
-            const rpc_code code = self.error_code != rpc_code::ok
-                                      ? self.error_code
-                                      : rpc_code::eof;
+            const rpc_code code = error_code != rpc_code::ok ? error_code : rpc_code::eof;
             return rpc_error(code, "connection closed mid-message");
         }
-        if (self.resume_pending()) {
-            std::shared_ptr<impl::link> link = self.active;
-            self.read_paused = false;
+        if (resume_pending()) {
+            std::shared_ptr<impl::link> link = active;
+            read_paused = false;
             lk.unlock();
             if (link != nullptr && link->conn != nullptr) {
                 link->conn->resume_read();
@@ -643,16 +759,27 @@ result<std::vector<std::byte>> connection::read_exact(std::size_t count) {
             lk.lock();
             continue;
         }
-        const status waited = self.wait_for_pred(
-            lk, [&self] { return !self.buffer.empty() || self.closed; },
-            self.cfg.operation_timeout);
+        const status waited = use_deadline
+            ? wait_until_pred(lk, [this] { return !buffer.empty() || closed; }, deadline)
+            : wait_for_pred(lk, [this] { return !buffer.empty() || closed; },
+                            cfg.operation_timeout);
         if (!waited.ok()) {
             if (!out.empty()) {
-                self.buffer.insert(self.buffer.begin(), out.begin(), out.end());
+                buffer.insert(buffer.begin(), out.begin(), out.end());
             }
             return rpc_error(waited.code(), "read wait failed");
         }
     }
+}
+
+result<std::vector<std::byte>> connection::read_exact(std::size_t count) {
+    return impl_->read_exact_impl(count, std::chrono::steady_clock::time_point{},
+                                  false);
+}
+
+result<std::vector<std::byte>> connection::read_exact(
+    std::size_t count, std::chrono::nanoseconds timeout) {
+    return impl_->read_exact_impl(count, deadline_after(timeout), true);
 }
 
 result<std::vector<std::byte>> connection::read_until(std::byte delim) {

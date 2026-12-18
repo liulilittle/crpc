@@ -11,6 +11,13 @@ namespace db {
 
 channel::~channel() = default;
 
+result<std::vector<std::byte>> channel::read_exact(
+    std::size_t count, std::chrono::nanoseconds) {
+    // Default keeps existing subclasses source-compatible: they keep their old
+    // unbounded behaviour. Subclasses that can honour a deadline override.
+    return read_exact(count);
+}
+
 socket_channel::socket_channel(crpc::net::connection_config config,
                                crpc::backend_factory& backend, crpc::runtime* shard)
     : link_(new crpc::net::connection(std::move(config), backend, shard)) {}
@@ -22,6 +29,14 @@ result<std::vector<std::byte>> socket_channel::read_exact(std::size_t count) {
         return rpc_error{rpc_code::shutting_down, "channel is closed"};
     }
     return link_->read_exact(count);
+}
+
+result<std::vector<std::byte>> socket_channel::read_exact(
+    std::size_t count, std::chrono::nanoseconds timeout) {
+    if (!link_) {
+        return rpc_error{rpc_code::shutting_down, "channel is closed"};
+    }
+    return link_->read_exact(count, timeout);
 }
 
 result<std::size_t> socket_channel::read_some(span<std::byte> buffer) {

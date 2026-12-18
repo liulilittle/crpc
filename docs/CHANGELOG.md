@@ -4,6 +4,37 @@
 
 ## Unreleased
 
+### MQ: AMQP wait timeouts and writer field-table depth guard
+
+- **ABI breaking: `db::channel` vtable moved.** Added a virtual overload
+  `read_exact(std::size_t, std::chrono::nanoseconds)` to `crpc::db::channel`.
+  The default delegates to `read_exact(count)`, so existing subclasses still
+  compile, but every later vtable slot for `db::channel` and its derived classes
+  moved and all consumers must be rebuilt. `db::socket_channel` and
+  `db::stream_channel` override it; a subclass overriding it must add
+  `using channel::read_exact;` to keep the one-argument overload visible.
+- **ABI breaking: `mq::amqp::connection` layout grew.** Added persistent
+  half-frame and half-content state members so a deadline expiring mid-frame or
+  mid-content can be resumed on the next call without losing synchronisation or
+  corrupting the stream. Consumers of `mq::amqp::connection` must be rebuilt.
+- **MINOR (new symbol, no layout change).** `net::connection::read_exact(count,
+  timeout)` is a new concrete overload whose timeout is the caller's explicit
+  upper bound (it overrides `config().operation_timeout` rather than being
+  clamped by it). Buffered-but-unconsumed bytes are restored on timeout; the
+  coroutine path is bounded by a one-shot runtime timer. The one-argument
+  overload is unchanged.
+- `channel::next_delivery/next_return/next_cancel` and
+  `basic_publish_confirm` now honour their `timeout` argument: a silent peer no
+  longer blocks them for the transport's `operation_timeout`. Timeout `<= 0`
+  checks already-queued events then returns immediately; extreme values are
+  saturated against overflow. `basic_publish_confirm`'s default 30 s is no
+  longer cut short by a 10 s transport bound.
+- **PATCH (no ABI).** The AMQP writer's field-table/array encoder now refuses
+  nesting deeper than `amqp_default_max_depth` (128) with `encode_error`
+  instead of overflowing the stack, matching the decoder's limit. This is an
+  internal change to the anonymous-namespace recursion helpers; no public
+  signature or layout changed.
+
 ### Text: compile-time checked `format` / `append_to` plus fail-closed runtime path (round 97)
 
 - **MINOR (new symbols, no layout change).** New public header `include/crpc/text/fmt.hpp` adds `crpc::text::format<S>(args...)` and `crpc::text::append_to(out, S, args...)` whose format string is validated at compile time through the `CRPC_FMT(...)` literal wrapper (rejects a runtime buffer), and `crpc::text::format_runtime(runtime_format{...}, args)` / `append_to_runtime(out, ...)` for text only known at run time (errors are reported, never half-printed). Types: `fmt_arg` (builders for i64/u64/f64/str/bool/char/currency), `currency_value`, `runtime_format`. Specifiers `{n}`, `{n:D/X}`, `{n:F/E/N/P/C<p>}`, `{n,w}` / `{n,-w}`. No existing type changes layout or size; nothing is removed or resignatured.

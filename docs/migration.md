@@ -9,6 +9,32 @@ release (1.0.0, `bd006b2`) and 2.0.0. The ABI policy is normative; see
 [abi.md](abi.md). When a change below is MAJOR, a consumer must be rebuilt from
 the same headers; a source-only change is called out as such.
 
+## Unreleased: AMQP timeout correctness (MAJOR + MINOR)
+
+Rebuild every consumer from these headers. Three changes cross the ABI boundary:
+
+- `crpc::db::channel` gained the virtual overload
+  `read_exact(std::size_t, std::chrono::nanoseconds)`. Its vtable slot was
+  inserted after the existing `read_exact(std::size_t)`, moving all later slots
+  for `db::channel` and every derived class. The default implementation
+  delegates to the old overload, so source code that only derives from
+  `db::channel` still compiles, but a binary built against the old vtable must
+  be rebuilt. A subclass that overrides the new overload must add
+  `using channel::read_exact;` to keep the one-argument overload visible.
+- `crpc::mq::amqp::connection` gained two private state members (half-frame
+  and half-content reassembly), changing its `sizeof`. Consumers that construct
+  or hold an `amqp::connection` must be rebuilt and relinked.
+- `crpc::net::connection` gained the concrete overload
+  `read_exact(std::size_t, std::chrono::nanoseconds)`. It is a MINOR addition:
+  the class is pimpl-backed so its layout is unchanged, and the pre-existing
+  `read_exact(count)` keeps its `operation_timeout` behaviour. The new overload
+  treats the caller's timeout as an explicit upper bound.
+
+Behavioural change (no signature change): the AMQP wait calls now honour their
+`timeout` against a silent peer instead of blocking for the transport's
+`operation_timeout`, and the writer refuses field tables nested deeper than
+128 with `encode_error` instead of overflowing the stack.
+
 ## 1. 1.0.0 -> 2.0.0: what breaks
 
 | Change | Kind | Affected type / symbol | 1.0.0 | 2.0.0 |

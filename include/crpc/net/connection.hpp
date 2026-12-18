@@ -137,6 +137,17 @@ public:
     // timeout elapses.
     [[nodiscard]] result<std::vector<std::byte>> read_exact(std::size_t count);
 
+    // Reads exactly `count` bytes with an explicit caller upper bound. Unlike
+    // the no-argument overload (which waits `config().operation_timeout`),
+    // `timeout` overrides that transport bound: it is the total budget for
+    // this read, so a caller asking for 30 s is not cut off at a 10 s
+    // `operation_timeout`. A timeout <= 0 returns already-buffered bytes or
+    // `deadline_exceeded` immediately, consuming nothing. On timeout the bytes
+    // drained so far are put back, so a later read does not lose them. Adding
+    // this concrete member does not change the pimpl layout (MINOR).
+    [[nodiscard]] result<std::vector<std::byte>> read_exact(
+        std::size_t count, std::chrono::nanoseconds timeout);
+
     // Async read up to and including the first `delim`. The delimiter is part
     // of the returned payload. Useful for line-oriented framing. A closed
     // stream that ends before the delimiter reports the backend error code (or

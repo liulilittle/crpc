@@ -105,6 +105,35 @@ behaviour is delivered through the existing `db::connection` verbs
 `no_such_method` for MongoDB; no vtable slot moved because none of the base
 virtuals were added or removed.
 
+The unreleased AMQP timeout-correctness work adds two MAJOR breaks and one
+MINOR symbol. All consumers must be rebuilt from these headers.
+
+- **MAJOR (vtable).** `db::channel` gained a virtual overload
+  `read_exact(std::size_t, std::chrono::nanoseconds)`. Inserting it after the
+  existing `read_exact(std::size_t)` moves every later vtable slot for
+  `db::channel` and all its derived classes (`socket_channel`, `stream_channel`,
+  the TLS channels, and every test fake). The default implementation delegates
+  to the unbounded overload, so the change is source-compatible (no existing
+  subclass must be edited) but binary-incompatible: a consumer holding a
+  `db::channel*` built against the old vtable will call the wrong slot. The
+  library's own `socket_channel` and `stream_channel` override it; consumers
+  with their own `db::channel` subclass must recompile and, to honour the
+  deadline, override the new overload and add `using channel::read_exact;` to
+  keep the one-argument overload visible.
+- **MAJOR (layout).** `mq::amqp::connection` gained persistent half-frame state
+  (`inbound_frame_state`) and persistent half-content state
+  (`pending_content_state`) as private members, so its `sizeof` changed. These
+  hold a partially read frame/content across a timeout and across public calls
+  rather than losing synchronisation. Every consumer that constructs an
+  `mq::amqp::connection` must be rebuilt.
+- **MINOR (new symbol, no layout change).** `net::connection` gained a concrete
+  overload `read_exact(std::size_t, std::chrono::nanoseconds)`. The class is
+  pimpl-backed, so its `sizeof` and vtable are unchanged; the new overload
+  carries the caller's explicit deadline (overriding `connection_config::
+  operation_timeout`) and is the transport the `db::channel` override delegates
+  to. The existing one-argument `read_exact(count)` keeps its operation_timeout
+  behaviour.
+
 The unreleased G19 Phase 0 cluster-primitive hardening adds one more MAJOR
 break plus MINOR symbols. Four consumer-visible cluster types changed layout,
 so every consumer must be rebuilt from the same headers (sizes measured with

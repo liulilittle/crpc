@@ -22,6 +22,7 @@
 #include <vector>
 
 #include <crpc/io.hpp>
+#include <crpc/net/connection.hpp>
 #include <crpc/redis/connection.hpp>
 #include <crpc/runtime.hpp>
 
@@ -896,6 +897,87 @@ CRPC_TEST(connection_shard_task_without_coroutine_falls_back) {
         [&] { return job.done.load(std::memory_order_acquire); }, 3000));
     CRPC_CHECK_EQ(0, job.code);
     CRPC_CHECK(equals(reply, job.reply));
+
+    conn.close();
+    shard.stop();
+    shard.join();
+}
+
+CRPC_TEST(net_connection_plain_thread_read_exact_timeout_is_bounded) {
+    auto pair = crpc::inproc_pair::make_typed();
+    pair_backend backend(std::move(pair.first));
+    crpc::net::connection_config cfg;
+    cfg.ep = crpc::endpoint::inproc("net-timeout-plain");
+    cfg.operation_timeout = std::chrono::seconds(3);
+    crpc::net::connection conn(cfg, backend);
+    CRPC_REQUIRE(conn.is_open());
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto got = conn.read_exact(8, std::chrono::milliseconds(20));
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+    CRPC_CHECK_FALSE(got.ok());
+    CRPC_CHECK(static_cast<int>(got.code()) ==
+               static_cast<int>(crpc::rpc_code::deadline_exceeded));
+    CRPC_CHECK(elapsed < std::chrono::milliseconds(500));
+    // Buffered bytes survive a timeout: feed 3 bytes, time out, then read 3.
+    noop_completion done;
+    const std::vector<std::byte> few{std::byte{1}, std::byte{2}, std::byte{3}};
+    pair.second->sink().push(
+        crpc::span<const std::byte>(few.data(), few.size()), &done);
+    CRPC_REQUIRE(crpc_test::wait_for([&] { return conn.buffered() == 3; }, 2000));
+    auto r = conn.read_exact(3, std::chrono::milliseconds(50));
+    CRPC_CHECK(r.ok());
+    if (r.ok()) {
+        CRPC_CHECK_EQ(std::size_t{3}, r.value().size());
+    }
+    conn.close();
+}
+
+namespace {
+
+struct net_timeout_job {
+    crpc::net::connection* conn = nullptr;
+    std::atomic<int> done{0};
+    int code = 0;
+    std::chrono::milliseconds elapsed{0};
+};
+
+void net_timeout_entry(void* ctx) {
+    auto* job = static_cast<net_timeout_job*>(ctx);
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto got = job->conn->read_exact(8, std::chrono::milliseconds(20));
+    job->elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+    job->code = got.ok() ? 0 : static_cast<int>(got.code());
+    job->done.store(1, std::memory_order_release);
+}
+
+} // namespace
+
+CRPC_TEST(net_connection_shard_read_exact_timeout_is_bounded) {
+    auto pair = crpc::inproc_pair::make_typed();
+    pair_backend backend(std::move(pair.first));
+    crpc::runtime_options ro;
+    ro.start_handler_pool = false;
+    crpc::runtime shard(ro);
+    shard.start_thread();
+    CRPC_REQUIRE(shard.loop_mode());
+
+    crpc::net::connection_config cfg;
+    cfg.ep = crpc::endpoint::inproc("net-timeout-shard");
+    // A long transport bound: only the explicit 20 ms read budget may end the
+    // wait. If the timeout were ignored, this coroutine would park for 3 s.
+    cfg.operation_timeout = std::chrono::seconds(3);
+    crpc::net::connection conn(cfg, backend, &shard);
+    CRPC_REQUIRE(conn.is_open());
+
+    net_timeout_job job;
+    job.conn = &conn;
+    CRPC_REQUIRE(shard.spawn(&net_timeout_entry, &job));
+    CRPC_REQUIRE(crpc_test::wait_for(
+        [&] { return job.done.load(std::memory_order_acquire) == 1; }, 2000));
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::deadline_exceeded), job.code);
+    CRPC_CHECK(job.elapsed < std::chrono::milliseconds(500));
 
     conn.close();
     shard.stop();

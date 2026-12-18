@@ -57,8 +57,11 @@ public:
     stream_channel(const stream_channel&) = delete;
     stream_channel& operator=(const stream_channel&) = delete;
 
+    using channel::read_exact;
     [[nodiscard]] result<std::vector<std::byte>> read_exact(
         std::size_t count) override;
+    [[nodiscard]] result<std::vector<std::byte>> read_exact(
+        std::size_t count, std::chrono::nanoseconds timeout) override;
     [[nodiscard]] result<std::size_t> read_some(span<std::byte> buffer) override;
     [[nodiscard]] status write(span<const std::byte> data) override;
     void close() noexcept override;

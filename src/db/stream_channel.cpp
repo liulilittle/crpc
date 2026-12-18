@@ -249,6 +249,61 @@ result<std::vector<std::byte>> stream_channel::read_exact(std::size_t count) {
     return out;
 }
 
+result<std::vector<std::byte>> stream_channel::read_exact(
+    std::size_t count, std::chrono::nanoseconds timeout) {
+    // All-or-nothing read under mu_: wait on the absolute deadline until
+    // buf_.size() - pos_ >= count, then consume exactly `count`. A timeout or
+    // EOF consumes nothing and loses no bytes. This deliberately does not use
+    // read_some()/wait_for_bytes() (whose timeout_ <= 0 means "infinite").
+    if (closed_) {
+        return rpc_error{rpc_code::shutting_down, "the stream channel is closed"};
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const auto deadline = timeout <= std::chrono::nanoseconds::zero()
+        ? now
+        : (now > std::chrono::steady_clock::time_point::max() - timeout
+               ? std::chrono::steady_clock::time_point::max()
+               : now + timeout);
+
+    std::unique_lock<std::mutex> lk(mu_);
+    const auto enough = [&] { return buf_.size() - pos_ >= count; };
+    for (;;) {
+        if (enough()) {
+            std::vector<std::byte> out;
+            out.reserve(count);
+            out.assign(reinterpret_cast<const std::byte*>(buf_.data() + pos_),
+                       reinterpret_cast<const std::byte*>(buf_.data() + pos_ + count));
+            pos_ += count;
+            bool drained = false;
+            if (pos_ == buf_.size()) {
+                buf_.clear();
+                pos_ = 0;
+                drained = true;
+            } else if (pos_ > 0) {
+                buf_.erase(0, pos_);
+                pos_ = 0;
+            }
+            lk.unlock();
+            if (drained) {
+                resume_reading();
+            }
+            return out;
+        }
+        if (eof_ || closed_) {
+            if (eof_) {
+                return failure(err_);
+            }
+            return rpc_error{rpc_code::shutting_down, "the stream channel is closed"};
+        }
+        if (!cv_.wait_until(lk, deadline, [&] {
+                return enough() || eof_ || closed_;
+            })) {
+            return rpc_error{rpc_code::deadline_exceeded,
+                             "a stream channel read timed out"};
+        }
+    }
+}
+
 status stream_channel::write(span<const std::byte> data) {
     if (closed_) {
         return status{rpc_code::shutting_down, "the stream channel is closed"};

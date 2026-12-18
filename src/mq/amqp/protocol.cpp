@@ -72,17 +72,17 @@ put_u32(out, static_cast<std::uint32_t>(value.size()));
 }
 
 void append_field_value(std::vector<std::byte>& out, const field_value& value,
-                        rpc_code& error);
+                         rpc_code& error, std::size_t depth, std::size_t max_depth);
 
 void append_field_table(std::vector<std::byte>& out, const field_table& table,
-                        rpc_code& error) {
+                         rpc_code& error, std::size_t depth, std::size_t max_depth) {
     std::vector<std::byte> body;
     for (const field_table::entry_type& entry : table.entries()) {
         put_short_string(body, entry.first, error);
         if (error != rpc_code::ok) {
             return;
         }
-        append_field_value(body, entry.second, error);
+        append_field_value(body, entry.second, error, depth, max_depth);
         if (error != rpc_code::ok) {
             return;
         }
@@ -96,7 +96,7 @@ void append_field_table(std::vector<std::byte>& out, const field_table& table,
 }
 
 void append_field_value(std::vector<std::byte>& out, const field_value& value,
-                        rpc_code& error) {
+                         rpc_code& error, std::size_t depth, std::size_t max_depth) {
     put_u8(out, static_cast<std::uint8_t>(value.type));
     switch (value.type) {
     case field_type::boolean:
@@ -153,9 +153,15 @@ void append_field_value(std::vector<std::byte>& out, const field_value& value,
         put_long_string(out, value.text, error);
         break;
     case field_type::array: {
+        // Guard at the case start, before any branch: the decoder counts an
+        // empty array toward the same limit, so encoding must do the same.
+        if (depth >= max_depth) {
+            error = rpc_code::encode_error;
+            return;
+        }
         std::vector<std::byte> body;
         for (const field_value& item : value.array) {
-            append_field_value(body, item, error);
+            append_field_value(body, item, error, depth + 1, max_depth);
             if (error != rpc_code::ok) {
                 return;
             }
@@ -172,8 +178,14 @@ void append_field_value(std::vector<std::byte>& out, const field_value& value,
         put_u64(out, value.timestamp);
         break;
     case field_type::table:
+        // Guard at the case start, before the null-table branch, to mirror the
+        // decoder which counts even an empty table toward the limit.
+        if (depth >= max_depth) {
+            error = rpc_code::encode_error;
+            return;
+        }
         if (value.table != nullptr) {
-            append_field_table(out, *value.table, error);
+            append_field_table(out, *value.table, error, depth + 1, max_depth);
         } else {
             put_u32(out, 0);
         }
@@ -369,7 +381,7 @@ void writer::table(const field_table& value) {
     if (!ok()) {
         return;
     }
-    append_field_table(data_, value, error_);
+    append_field_table(data_, value, error_, 0, amqp_default_max_depth);
 }
 
 void writer::properties(const message_properties& value) {

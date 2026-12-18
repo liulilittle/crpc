@@ -12,6 +12,7 @@
 #ifndef CRPC_DB_CHANNEL_HPP
 #define CRPC_DB_CHANNEL_HPP
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -44,6 +45,21 @@ public:
     // Reads exactly `count` bytes. A peer that closes first is `eof`, a reset is
     // `connection_reset`; both are terminal for this channel.
     [[nodiscard]] result<std::vector<std::byte>> read_exact(std::size_t count) override = 0;
+
+    // Reads exactly `count` bytes with a caller-supplied upper bound `timeout`.
+    // The timeout is an explicit bound on THIS call: if the bytes are not all
+    // available within it, the call returns `deadline_exceeded` and consumes no
+    // bytes (bytes already taken from the transport are put back). A timeout
+    // <= 0 returns the bytes only when they are already buffered, otherwise it
+    // returns `deadline_exceeded` immediately without consuming anything.
+    //
+    // The default delegates to the unbounded `read_exact(count)` for source
+    // compatibility with existing subclasses; a channel that can honour a
+    // deadline must override it (and bring the base overload back into scope
+    // with `using channel::read_exact;`). Adding this virtual moves later
+    // vtable slots -- an ABI MAJOR (docs/abi.md §1/§8).
+    [[nodiscard]] virtual result<std::vector<std::byte>> read_exact(
+        std::size_t count, std::chrono::nanoseconds timeout);
 
     // Reads at least one byte and at most `buffer.size()`, blocking until some arrive.
     //
@@ -110,7 +126,10 @@ public:
     socket_channel(const socket_channel&) = delete;
     socket_channel& operator=(const socket_channel&) = delete;
 
+    using channel::read_exact;
     [[nodiscard]] result<std::vector<std::byte>> read_exact(std::size_t count) override;
+    [[nodiscard]] result<std::vector<std::byte>> read_exact(
+        std::size_t count, std::chrono::nanoseconds timeout) override;
     [[nodiscard]] result<std::size_t> read_some(span<std::byte> buffer) override;
     [[nodiscard]] status write(span<const std::byte> data) override;
     void close() noexcept override;

@@ -76,6 +76,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -439,6 +440,53 @@ public:
 private:
     friend class channel;
 
+    // Persistent half-frame read state (subitem ⑤). A deadline may expire after
+    // the 7-byte header was read but before the payload/end octet arrived; the
+    // next read_frame must resume, not mistake payload bytes for a header. Kept
+    // as connection members so it survives the wait_* retry loop AND a return
+    // to the caller. Layout MAJOR.
+    struct inbound_frame_state {
+        enum class phase : std::uint8_t { header, payload, end };
+        phase stage = phase::header;
+        std::vector<std::byte> header_bytes;
+        frame_header header{};
+        std::vector<std::byte> payload;
+        void clear() noexcept {
+            stage = phase::header;
+            header_bytes.clear();
+            header = frame_header{};
+            payload.clear();
+        }
+    };
+
+    // Persistent half-content assembly (subitem ⑦). A Deliver/Return method
+    // frame may be followed by a slow content header/body; a deadline expiring
+    // mid-content must let the next wait resume assembling, not re-read a fake
+    // method frame. Layout MAJOR.
+    struct pending_content_state {
+        enum class phase : std::uint8_t { none, method, header, body };
+        phase stage = phase::none;
+        std::uint16_t channel = 0;
+        bool is_delivery = false;
+        bool for_get = false;
+        delivery delivered;
+        returned_message returned;
+        message_properties properties;
+        std::vector<std::byte> body;
+        std::uint64_t body_size = 0;
+        void clear() noexcept {
+            stage = phase::none;
+            channel = 0;
+            is_delivery = false;
+            for_get = false;
+            delivered = delivery{};
+            returned = returned_message{};
+            properties = message_properties{};
+            body.clear();
+            body_size = 0;
+        }
+    };
+
     struct queued_method {
         std::uint16_t channel = 0;
         std::uint16_t class_id = 0;
@@ -458,19 +506,41 @@ private:
                                      std::uint16_t method,
                                      span<const std::byte> arguments);
     [[nodiscard]] result<frame> read_frame();
+    // Reads one frame bounded by an absolute monotonic deadline. Shares the
+    // persistent inbound_frame_state with read_frame() and resumes a half-read
+    // frame. `deadline` is in steady_clock; a past deadline checks buffered
+    // data first, then returns deadline_exceeded without consuming bytes.
+    [[nodiscard]] result<frame> read_frame_until(
+        std::chrono::steady_clock::time_point deadline);
     // Waits for one of `methods` on `channel`. `matched` receives the method id
     // that answered. Asynchronous frames (Deliver, Return, Cancel, confirm,
     // server Close) are dispatched while waiting.
     [[nodiscard]] result<std::vector<std::byte>> await_method(
         std::uint16_t channel, std::uint16_t method_class,
         std::initializer_list<std::uint16_t> methods, std::uint16_t* matched);
-    [[nodiscard]] result<bool> handle_incoming(std::uint16_t frame_channel,
-                                               std::uint16_t method_class,
-                                               std::uint16_t method,
-                                               span<const std::byte> arguments);
-    [[nodiscard]] status read_content(std::uint16_t expected_channel,
-                                      message_properties& properties,
-                                      std::vector<std::byte>& body);
+    [[nodiscard]] result<bool> handle_incoming(
+        std::uint16_t frame_channel, std::uint16_t method_class,
+        std::uint16_t method, span<const std::byte> arguments,
+        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
+    // Deadline-aware content assembly. `deadline` may be nullopt for the
+    // handshake/RPC path (operation_timeout semantics via read_frame()). When
+    // set, the wait_* path threads the caller's remaining deadline through to
+    // the content frames, resuming half-assembled content state on retry.
+    [[nodiscard]] status read_content(
+        std::uint16_t expected_channel, message_properties& properties,
+        std::vector<std::byte>& body,
+        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt);
+    // Drives pending_content_ from its current stage to completion, reading
+    // header/body frames with `deadline`. On success the caller either copies
+    // the result out (basic_get) or pushes it into deliveries_/returns_
+    // (Deliver/Return) according to pending_content_.for_get. A deadline expiry
+    // preserves the partial state for the next call.
+    [[nodiscard]] status drive_content(
+        std::optional<std::chrono::steady_clock::time_point> deadline);
+    // Tries to finish a pending content event left by a previous timed-out
+    // read. Returns true when a pending event existed.
+    [[nodiscard]] bool drain_pending_content(
+        std::chrono::steady_clock::time_point deadline);
     [[nodiscard]] status close_channel(std::uint16_t id);
     [[nodiscard]] bool channel_closed(std::uint16_t id) const noexcept;
     [[nodiscard]] result<delivery> wait_delivery(std::uint16_t id,
@@ -529,6 +599,10 @@ private:
     std::map<std::uint16_t, std::deque<confirm_event>> confirm_events_;
     std::map<std::uint16_t, std::deque<std::string>> consumer_cancels_;
     std::map<std::uint16_t, std::map<std::uint64_t, bool>> confirm_results_;
+
+    // Half-frame and half-content state persisted across reads/waits/returns.
+    inbound_frame_state inbound_;
+    pending_content_state pending_content_;
 
     // Serialises whole frames. The heartbeat writer only takes this lock.
     std::mutex write_mutex_;

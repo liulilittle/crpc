@@ -85,6 +85,35 @@ struct close_info {
     return first.empty() ? std::string("en_US") : std::string(first);
 }
 
+// Computes an absolute steady_clock deadline from a caller timeout without
+// overflow. A timeout <= 0 yields "now" (immediate expiry); a huge timeout is
+// clamped to time_point::max(). Milliseconds -> nanoseconds is done only on the
+// small (clamped) value.
+[[nodiscard]] std::chrono::steady_clock::time_point deadline_after_ns(
+    std::chrono::nanoseconds timeout) noexcept {
+    const auto now = std::chrono::steady_clock::now();
+    if (timeout <= std::chrono::nanoseconds::zero()) {
+        return now;
+    }
+    if (now > std::chrono::steady_clock::time_point::max() - timeout) {
+        return std::chrono::steady_clock::time_point::max();
+    }
+    return now + timeout;
+}
+
+// Remaining time until `deadline` as nanoseconds, clamped to [0, max] so it can
+// be passed to the transport's explicit-timeout read_exact without overflow.
+[[nodiscard]] std::chrono::nanoseconds remaining_ns(
+    std::chrono::steady_clock::time_point deadline) noexcept {
+    const auto now = std::chrono::steady_clock::now();
+    if (deadline <= now) {
+        return std::chrono::nanoseconds::zero();
+    }
+    const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now);
+    return left < std::chrono::nanoseconds::zero() ? std::chrono::nanoseconds::zero()
+                                                    : left;
+}
+
 void append_client_properties(writer& out, const connection_options& options) {
     field_table capabilities;
     capabilities.set("publisher_confirms", field_value::make_bool(true));
@@ -217,6 +246,8 @@ result<std::unique_ptr<connection>> connection::open(connection_options options,
 
 void connection::fail() noexcept {
     open_.store(false, std::memory_order_release);
+    inbound_.clear();
+    pending_content_.clear();
     if (link_ != nullptr) {
         link_->close();
     }
@@ -331,6 +362,8 @@ status connection::attach_to_node(std::size_t index) {
 }
 
 void connection::reset_protocol_state() noexcept {
+    inbound_.clear();
+    pending_content_.clear();
     pending_methods_.clear();
     deliveries_.clear();
     returns_.clear();
@@ -413,9 +446,13 @@ status connection::replay_channels() {
 
 result<connection::confirm_event> connection::wait_confirm(
     std::uint16_t id, std::uint64_t target_tag, std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto deadline = deadline_after_ns(std::chrono::duration_cast<std::chrono::nanoseconds>(timeout));
     auto& results = confirm_results_[id];
     for (;;) {
+        // Resume a half-content event left by a previous wait first; this may
+        // produce a delivery/return that this wait does not care about but must
+        // not lose.
+        (void)drain_pending_content(deadline);
         auto& events = confirm_events_[id];
         while (!events.empty()) {
             confirm_event event = events.front();
@@ -442,7 +479,7 @@ result<connection::confirm_event> connection::wait_confirm(
                              "timed out waiting for the broker's publisher confirm"};
         }
 
-        auto incoming = read_frame();
+        auto incoming = read_frame_until(deadline);
         if (!incoming) {
             if (incoming.error().code == rpc_code::deadline_exceeded) {
                 continue;
@@ -471,8 +508,11 @@ result<connection::confirm_event> connection::wait_confirm(
             return head.error();
         }
         auto handled = handle_incoming(incoming.value().channel, incoming_class,
-                                       incoming_method, payload.subspan(4));
+                                       incoming_method, payload.subspan(4), deadline);
         if (!handled) {
+            if (handled.error().code == rpc_code::deadline_exceeded) {
+                continue;
+            }
             return handled.error();
         }
         if (handled.value()) {
@@ -493,8 +533,10 @@ result<connection::confirm_event> connection::wait_confirm(
 
 result<consumer_cancel> connection::wait_cancel(std::uint16_t id,
                                                 std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto deadline = deadline_after_ns(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(timeout));
     for (;;) {
+        (void)drain_pending_content(deadline);
         const auto pending = consumer_cancels_.find(id);
         if (pending != consumer_cancels_.end() && !pending->second.empty()) {
             consumer_cancel out;
@@ -506,7 +548,7 @@ result<consumer_cancel> connection::wait_cancel(std::uint16_t id,
         if (std::chrono::steady_clock::now() >= deadline) {
             return consumer_cancel{};
         }
-        auto incoming = read_frame();
+        auto incoming = read_frame_until(deadline);
         if (!incoming) {
             if (incoming.error().code == rpc_code::deadline_exceeded) {
                 continue;
@@ -534,8 +576,11 @@ result<consumer_cancel> connection::wait_cancel(std::uint16_t id,
             return head.error();
         }
         auto handled = handle_incoming(incoming.value().channel, incoming_class,
-                                       incoming_method, payload.subspan(4));
+                                       incoming_method, payload.subspan(4), deadline);
         if (!handled) {
+            if (handled.error().code == rpc_code::deadline_exceeded) {
+                continue;
+            }
             return handled.error();
         }
         if (handled.value()) {
@@ -722,58 +767,95 @@ status connection::perform_handshake() {
 }
 
 result<frame> connection::read_frame() {
+    // The handshake/RPC path keeps the historical operation_timeout semantics:
+    // one frame bounded by a fresh operation_timeout deadline. No-arg callers
+    // (await_method, handshake) share the SAME persistent half-frame state.
+    return read_frame_until(deadline_after_ns(options_.operation_timeout));
+}
+
+result<frame> connection::read_frame_until(
+    std::chrono::steady_clock::time_point deadline) {
     if (link_ == nullptr) {
         return rpc_error{rpc_code::shutting_down, "the AMQP connection has no channel"};
     }
-    auto header_bytes = link_->read_exact(7);
-    if (!header_bytes) {
-        if (header_bytes.error().code != rpc_code::deadline_exceeded) {
-            fail();
+    // Three phases share the single absolute deadline. Each read_exact(count,
+    // remaining) is all-or-nothing: on timeout nothing is consumed, so a retry
+    // resumes from the same phase without losing or duplicating bytes.
+    for (;;) {
+        if (inbound_.stage == inbound_frame_state::phase::header) {
+            const std::size_t need = 7 - inbound_.header_bytes.size();
+            auto got = link_->read_exact(need, remaining_ns(deadline));
+            if (!got) {
+                if (got.error().code != rpc_code::deadline_exceeded) {
+                    fail();
+                }
+                return got.error();
+            }
+            inbound_.header_bytes.insert(inbound_.header_bytes.end(),
+                                         got.value().begin(), got.value().end());
+            if (inbound_.header_bytes.size() < 7) {
+                // Cannot happen with an all-or-nothing read_exact, but be safe.
+                return rpc_error{rpc_code::protocol_error, "short AMQP frame header"};
+            }
+            const status decoded = decode_frame_header(
+                span_of(inbound_.header_bytes), inbound_.header);
+            if (!decoded) {
+                inbound_.clear();
+                fail();
+                return decoded.error();
+            }
+            if (static_cast<std::size_t>(inbound_.header.size) > options_.max_inbound_frame) {
+                inbound_.clear();
+                fail();
+                return rpc_error{rpc_code::resource_exhausted,
+                                 "an inbound AMQP frame exceeds max_inbound_frame"};
+            }
+            inbound_.stage = inbound_frame_state::phase::payload;
+            continue;
         }
-        return header_bytes.error();
-    }
-    frame_header header;
-    const status decoded = decode_frame_header(
-        span<const std::byte>(header_bytes.value().data(), header_bytes.value().size()),
-        header);
-    if (!decoded) {
-        fail();
-        return decoded.error();
-    }
-    if (static_cast<std::size_t>(header.size) > options_.max_inbound_frame) {
-        fail();
-        return rpc_error{rpc_code::resource_exhausted,
-                         "an inbound AMQP frame exceeds max_inbound_frame"};
-    }
-    auto payload = link_->read_exact(static_cast<std::size_t>(header.size));
-    if (!payload) {
-        if (payload.error().code != rpc_code::deadline_exceeded) {
-            fail();
+
+        if (inbound_.stage == inbound_frame_state::phase::payload) {
+            const std::size_t total = static_cast<std::size_t>(inbound_.header.size);
+            const std::size_t need = total - inbound_.payload.size();
+            auto got = link_->read_exact(need, remaining_ns(deadline));
+            if (!got) {
+                if (got.error().code != rpc_code::deadline_exceeded) {
+                    fail();
+                }
+                return got.error();
+            }
+            inbound_.payload.insert(inbound_.payload.end(),
+                                    got.value().begin(), got.value().end());
+            inbound_.stage = inbound_frame_state::phase::end;
+            continue;
         }
-        return payload.error();
-    }
-    auto end = link_->read_exact(1);
-    if (!end) {
-        if (end.error().code != rpc_code::deadline_exceeded) {
-            fail();
+
+        // End-octet phase.
+        auto got = link_->read_exact(1, remaining_ns(deadline));
+        if (!got) {
+            if (got.error().code != rpc_code::deadline_exceeded) {
+                fail();
+            }
+            return got.error();
         }
-        return end.error();
+        if (got.value().empty() || got.value()[0] != frame_end_octet) {
+            inbound_.clear();
+            fail();
+            return rpc_error{rpc_code::protocol_error, "the AMQP frame-end octet is not 0xCE"};
+        }
+        frame out;
+        out.type = inbound_.header.type;
+        out.channel = inbound_.header.channel;
+        out.payload = std::move(inbound_.payload);
+        inbound_.clear();
+        return out;
     }
-    if (end.value().empty() || end.value()[0] != frame_end_octet) {
-        fail();
-        return rpc_error{rpc_code::protocol_error, "the AMQP frame-end octet is not 0xCE"};
-    }
-    frame out;
-    out.type = header.type;
-    out.channel = header.channel;
-    out.payload = std::move(payload.value());
-    return out;
 }
 
-result<bool> connection::handle_incoming(std::uint16_t frame_channel,
-                                         std::uint16_t method_class,
-                                         std::uint16_t method,
-                                         span<const std::byte> arguments) {
+result<bool> connection::handle_incoming(
+    std::uint16_t frame_channel, std::uint16_t method_class,
+    std::uint16_t method, span<const std::byte> arguments,
+    std::optional<std::chrono::steady_clock::time_point> deadline) {
     if (method_class == class_id::connection && method == method_id::close) {
         close_info info;
         if (!parse_close(arguments, info)) {
@@ -824,13 +906,20 @@ result<bool> connection::handle_incoming(std::uint16_t frame_channel,
             fail();
             return rpc_error{rpc_code::protocol_error, "Basic.Deliver arguments are malformed"};
         }
-        const status content =
-            read_content(frame_channel, delivered.properties, delivered.body);
+        pending_content_.clear();
+        pending_content_.stage = pending_content_state::phase::header;
+        pending_content_.channel = frame_channel;
+        pending_content_.is_delivery = true;
+        pending_content_.delivered = std::move(delivered);
+        const status content = drive_content(deadline);
         if (!content) {
             return content.error();
         }
-        delivered.present = true;
-        deliveries_[frame_channel].push_back(std::move(delivered));
+        pending_content_.delivered.properties = pending_content_.properties;
+        pending_content_.delivered.body = std::move(pending_content_.body);
+        pending_content_.delivered.present = true;
+        deliveries_[frame_channel].push_back(std::move(pending_content_.delivered));
+        pending_content_.clear();
         return true;
     }
 
@@ -845,13 +934,20 @@ result<bool> connection::handle_incoming(std::uint16_t frame_channel,
             fail();
             return rpc_error{rpc_code::protocol_error, "Basic.Return arguments are malformed"};
         }
-        const status content =
-            read_content(frame_channel, returned.properties, returned.body);
+        pending_content_.clear();
+        pending_content_.stage = pending_content_state::phase::header;
+        pending_content_.channel = frame_channel;
+        pending_content_.is_delivery = false;
+        pending_content_.returned = std::move(returned);
+        const status content = drive_content(deadline);
         if (!content) {
             return content.error();
         }
-        returned.present = true;
-        returns_.push_back(std::move(returned));
+        pending_content_.returned.properties = pending_content_.properties;
+        pending_content_.returned.body = std::move(pending_content_.body);
+        pending_content_.returned.present = true;
+        returns_.push_back(std::move(pending_content_.returned));
+        pending_content_.clear();
         return true;
     }
 
@@ -968,81 +1064,160 @@ result<std::vector<std::byte>> connection::await_method(
     }
 }
 
-status connection::read_content(std::uint16_t expected_channel,
-                                message_properties& properties,
-                                std::vector<std::byte>& body) {
-    for (;;) {
-        auto incoming = read_frame();
-        if (!incoming) {
-            return status{incoming.error()};
+status connection::drive_content(
+    std::optional<std::chrono::steady_clock::time_point> deadline) {
+    // Helper that reads a frame with either the caller deadline (wait_* path)
+    // or the operation_timeout deadline (handshake/RPC/basic_get path).
+    auto next_frame = [&]() -> result<frame> {
+        if (deadline.has_value()) {
+            return read_frame_until(*deadline);
         }
-        if (incoming.value().type == frame_type::heartbeat) {
-            continue;
-        }
-        if (incoming.value().type != frame_type::header) {
-            fail();
-            return status{rpc_code::protocol_error,
-                          "expected a content header frame after a method frame"};
-        }
-        if (incoming.value().channel != expected_channel) {
-            fail();
-            return status{rpc_code::protocol_error,
-                          "the content header is on a different channel"};
-        }
-        reader in(span_of(incoming.value().payload));
-        const std::uint16_t content_class = in.u16();
-        const std::uint16_t weight = in.u16();
-        const std::uint64_t body_size = in.u64();
-        if (!in.ok()) {
-            fail();
-            return status{in.error(), "the content header is malformed"};
-        }
-        if (content_class != class_id::basic) {
-            fail();
-            return status{rpc_code::protocol_error,
-                          "the content header class is not Basic"};
-        }
-        if (weight != 0) {
-            fail();
-            return status{rpc_code::protocol_error, "the content weight is not zero"};
-        }
-        if (!in.read_properties(properties)) {
-            fail();
-            return status{in.error(), "the content properties are malformed"};
-        }
-        if (body_size > static_cast<std::uint64_t>(options_.max_body_size)) {
-            fail();
-            return status{rpc_code::resource_exhausted,
-                          "the content body exceeds max_body_size"};
-        }
-        body.clear();
-        body.reserve(static_cast<std::size_t>(
-            std::min<std::uint64_t>(body_size, 1024u * 1024u)));
-        while (static_cast<std::uint64_t>(body.size()) < body_size) {
-            auto part = read_frame();
-            if (!part) {
-                return status{part.error()};
+        return read_frame();
+    };
+
+    // Header stage: read and parse one content header frame into pending state.
+    if (pending_content_.stage == pending_content_state::phase::header) {
+        for (;;) {
+            auto incoming = next_frame();
+            if (!incoming) {
+                return status{incoming.error()};
             }
-            if (part.value().type == frame_type::heartbeat) {
+            if (incoming.value().type == frame_type::heartbeat) {
                 continue;
             }
-            if (part.value().type != frame_type::body ||
-                part.value().channel != expected_channel) {
+            if (incoming.value().type != frame_type::header) {
+                pending_content_.clear();
                 fail();
                 return status{rpc_code::protocol_error,
-                              "a body frame is missing or on the wrong channel"};
+                              "expected a content header frame after a method frame"};
             }
-            if (static_cast<std::uint64_t>(body.size() + part.value().payload.size()) >
-                body_size) {
+            if (incoming.value().channel != pending_content_.channel) {
+                pending_content_.clear();
                 fail();
                 return status{rpc_code::protocol_error,
-                              "the content body is longer than its header announced"};
+                              "the content header is on a different channel"};
             }
-            body.insert(body.end(), part.value().payload.begin(),
-                        part.value().payload.end());
+            reader in(span_of(incoming.value().payload));
+            const std::uint16_t content_class = in.u16();
+            const std::uint16_t weight = in.u16();
+            const std::uint64_t body_size = in.u64();
+            if (!in.ok()) {
+                pending_content_.clear();
+                fail();
+                return status{in.error(), "the content header is malformed"};
+            }
+            if (content_class != class_id::basic) {
+                pending_content_.clear();
+                fail();
+                return status{rpc_code::protocol_error,
+                              "the content header class is not Basic"};
+            }
+            if (weight != 0) {
+                pending_content_.clear();
+                fail();
+                return status{rpc_code::protocol_error, "the content weight is not zero"};
+            }
+            if (!in.read_properties(pending_content_.properties)) {
+                pending_content_.clear();
+                fail();
+                return status{in.error(), "the content properties are malformed"};
+            }
+            if (body_size > static_cast<std::uint64_t>(options_.max_body_size)) {
+                pending_content_.clear();
+                fail();
+                return status{rpc_code::resource_exhausted,
+                              "the content body exceeds max_body_size"};
+            }
+            pending_content_.body_size = body_size;
+            pending_content_.body.clear();
+            pending_content_.body.reserve(static_cast<std::size_t>(
+                std::min<std::uint64_t>(body_size, 1024u * 1024u)));
+            pending_content_.stage = pending_content_state::phase::body;
+            break;
         }
-        return status{};
     }
+
+    // Body stage: accumulate body frames until body_size bytes are present. A
+    // timeout leaves the stage and the bytes intact for the next call.
+    while (static_cast<std::uint64_t>(pending_content_.body.size()) <
+           pending_content_.body_size) {
+        auto part = next_frame();
+        if (!part) {
+            return status{part.error()};
+        }
+        if (part.value().type == frame_type::heartbeat) {
+            continue;
+        }
+        if (part.value().type != frame_type::body ||
+            part.value().channel != pending_content_.channel) {
+            pending_content_.clear();
+            fail();
+            return status{rpc_code::protocol_error,
+                          "a body frame is missing or on the wrong channel"};
+        }
+        if (static_cast<std::uint64_t>(pending_content_.body.size() +
+                                       part.value().payload.size()) >
+            pending_content_.body_size) {
+            pending_content_.clear();
+            fail();
+            return status{rpc_code::protocol_error,
+                          "the content body is longer than its header announced"};
+        }
+        pending_content_.body.insert(pending_content_.body.end(),
+                                     part.value().payload.begin(),
+                                     part.value().payload.end());
+    }
+    return status{};
+}
+
+status connection::read_content(
+    std::uint16_t expected_channel, message_properties& properties,
+    std::vector<std::byte>& body,
+    std::optional<std::chrono::steady_clock::time_point> deadline) {
+    if (pending_content_.stage == pending_content_state::phase::none) {
+        pending_content_.clear();
+        pending_content_.channel = expected_channel;
+        pending_content_.stage = pending_content_state::phase::header;
+        pending_content_.for_get = true;
+    }
+    const status driven = drive_content(deadline);
+    if (!driven) {
+        return driven;
+    }
+    properties = pending_content_.properties;
+    body = std::move(pending_content_.body);
+    pending_content_.clear();
+    return status{};
+}
+
+bool connection::drain_pending_content(
+    std::chrono::steady_clock::time_point deadline) {
+    if (pending_content_.stage == pending_content_state::phase::none) {
+        return false;
+    }
+    if (pending_content_.for_get) {
+        // basic_get resumes via read_content, which copies out to its locals.
+        return true;
+    }
+    const status driven = drive_content(deadline);
+    if (!driven) {
+        // A deadline expiry (or non-terminal error) leaves the state intact.
+        return true;
+    }
+    if (pending_content_.is_delivery) {
+        pending_content_.delivered.properties = pending_content_.properties;
+        pending_content_.delivered.body = std::move(pending_content_.body);
+        pending_content_.delivered.present = true;
+        deliveries_[pending_content_.channel].push_back(
+            std::move(pending_content_.delivered));
+    } else {
+        pending_content_.returned.properties = pending_content_.properties;
+        pending_content_.returned.body = std::move(pending_content_.body);
+        pending_content_.returned.present = true;
+        returns_.push_back(std::move(pending_content_.returned));
+    }
+    pending_content_.clear();
+    return true;
 }
 
 bool connection::channel_closed(std::uint16_t id) const noexcept {
@@ -1051,8 +1226,11 @@ bool connection::channel_closed(std::uint16_t id) const noexcept {
 
 result<delivery> connection::wait_delivery(std::uint16_t id,
                                            std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto deadline = deadline_after_ns(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(timeout));
     for (;;) {
+        // Finish any half-assembled content left by a previous wait first.
+        (void)drain_pending_content(deadline);
         auto pending = deliveries_.find(id);
         if (pending != deliveries_.end() && !pending->second.empty()) {
             delivery next = std::move(pending->second.front());
@@ -1063,7 +1241,7 @@ result<delivery> connection::wait_delivery(std::uint16_t id,
             delivery none;
             return none;
         }
-        auto incoming = read_frame();
+        auto incoming = read_frame_until(deadline);
         if (!incoming) {
             if (incoming.error().code == rpc_code::deadline_exceeded) {
                 continue;
@@ -1087,8 +1265,11 @@ result<delivery> connection::wait_delivery(std::uint16_t id,
         const std::uint16_t incoming_class = head.u16();
         const std::uint16_t incoming_method = head.u16();
         auto handled = handle_incoming(incoming.value().channel, incoming_class,
-                                       incoming_method, payload.subspan(4));
+                                       incoming_method, payload.subspan(4), deadline);
         if (!handled) {
+            if (handled.error().code == rpc_code::deadline_exceeded) {
+                continue;
+            }
             return handled.error();
         }
         if (handled.value()) {
@@ -1108,8 +1289,10 @@ result<delivery> connection::wait_delivery(std::uint16_t id,
 }
 
 result<returned_message> connection::wait_return(std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto deadline = deadline_after_ns(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(timeout));
     for (;;) {
+        (void)drain_pending_content(deadline);
         if (!returns_.empty()) {
             returned_message next = std::move(returns_.front());
             returns_.pop_front();
@@ -1119,7 +1302,7 @@ result<returned_message> connection::wait_return(std::chrono::milliseconds timeo
             returned_message none;
             return none;
         }
-        auto incoming = read_frame();
+        auto incoming = read_frame_until(deadline);
         if (!incoming) {
             if (incoming.error().code == rpc_code::deadline_exceeded) {
                 continue;
@@ -1143,8 +1326,11 @@ result<returned_message> connection::wait_return(std::chrono::milliseconds timeo
         const std::uint16_t incoming_class = head.u16();
         const std::uint16_t incoming_method = head.u16();
         auto handled = handle_incoming(incoming.value().channel, incoming_class,
-                                       incoming_method, payload.subspan(4));
+                                       incoming_method, payload.subspan(4), deadline);
         if (!handled) {
+            if (handled.error().code == rpc_code::deadline_exceeded) {
+                continue;
+            }
             return handled.error();
         }
         if (!handled.value()) {
