@@ -357,22 +357,26 @@ status encode_ping(span<std::byte> out, const ping_opaque& opaque,
 
 status decode_settings(span<const std::byte> payload,
                        std::vector<setting>& out) noexcept {
-    if (payload.size() % 6 != 0) {
-        return rpc_code::protocol_error;
-    }
-    std::vector<setting> parsed;
-    parsed.reserve(payload.size() / 6);
-    for (std::size_t offset = 0; offset < payload.size(); offset += 6) {
-        frame_reader reader(payload.subspan(offset, 6));
-        u16 id = 0;
-        u32 value = 0;
-        if (!reader.get_u16(id) || !reader.get_u32(value)) {
+    try {
+        if (payload.size() % 6 != 0) {
             return rpc_code::protocol_error;
         }
-        parsed.push_back(setting{id, value});
+        std::vector<setting> parsed;
+        parsed.reserve(payload.size() / 6);
+        for (std::size_t offset = 0; offset < payload.size(); offset += 6) {
+            frame_reader reader(payload.subspan(offset, 6));
+            u16 id = 0;
+            u32 value = 0;
+            if (!reader.get_u16(id) || !reader.get_u32(value)) {
+                return rpc_code::protocol_error;
+            }
+            parsed.push_back(setting{id, value});
+        }
+        out = std::move(parsed);
+        return status{};
+    } catch (...) {
+        return status{rpc_code::resource_exhausted};
     }
-    out = std::move(parsed);
-    return status{};
 }
 
 status encode_settings(span<std::byte> out, span<const setting> entries,

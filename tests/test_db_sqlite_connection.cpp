@@ -14,6 +14,7 @@
 
 #include "test_framework.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -628,6 +629,62 @@ CRPC_TEST(factory_opens_connections_and_names_itself) {
     CRPC_REQUIRE(session != nullptr);
     CRPC_CHECK(session->is_open());
     CRPC_CHECK(session->ping().ok());
+}
+
+// --- noexcept OOM injection for streaming_cursor::last_error() (W11 P2 #14) --
+// `last_error()` returns `rpc_error` by value. When it carries a non-empty
+// message the copy allocates; under its noexcept override an allocation
+// failure used to escape as std::terminate. A gated one-shot `operator new`
+// throws at the first >16-byte allocation after arming. Setup (including the
+// call that fills `last_error_`) runs before arming; a control copy proves the
+// message is non-empty, and `fired()` guards a false green.
+namespace {
+std::atomic<bool> sq_oom_armed{false};
+std::atomic<bool> sq_oom_fired{false};
+} // namespace
+
+void* operator new(std::size_t size) {
+    if (size > 16 && sq_oom_armed.load(std::memory_order_seq_cst)) {
+        sq_oom_armed.store(false, std::memory_order_seq_cst);
+        sq_oom_fired.store(true, std::memory_order_seq_cst);
+        throw std::bad_alloc();
+    }
+    if (void* p = std::malloc(size == 0 ? 1 : size)) {
+        return p;
+    }
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+CRPC_TEST(sqlite_streaming_last_error_oom_returns_resource_exhausted) {
+    require_backend();
+    connection session{connection_options{}};
+    CRPC_REQUIRE(session.is_open());
+    CRPC_REQUIRE(run(session, "CREATE TABLE t(x INTEGER)").ok());
+    CRPC_REQUIRE(run(session, "INSERT INTO t VALUES(1)").ok());
+    auto stream = run_streaming(session, "SELECT x FROM t");
+    CRPC_REQUIRE(stream.state.ok());
+    CRPC_REQUIRE(stream.cursor != nullptr);
+    CRPC_REQUIRE(stream.cursor->is_streaming());
+    // Close the connection while the cursor is held so the next() failure path
+    // sets last_error_ to "the connection was closed" (25 chars, >16B copy).
+    session.close();
+    CRPC_CHECK_FALSE(stream.cursor->next());
+
+    // Control before arming: a non-empty message forces a >16B copy.
+    CRPC_REQUIRE(!stream.cursor->last_error().message.empty());
+
+    sq_oom_fired = false;
+    sq_oom_armed.store(true, std::memory_order_seq_cst);
+    const crpc::rpc_error err = stream.cursor->last_error();
+    sq_oom_armed.store(false, std::memory_order_seq_cst);
+    CRPC_CHECK(sq_oom_fired.load());
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::resource_exhausted),
+                  static_cast<int>(err.code));
 }
 
 CRPC_TEST_MAIN()

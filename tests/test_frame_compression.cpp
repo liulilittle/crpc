@@ -64,10 +64,30 @@ using namespace crpc;
 // constructor). Every measurement takes a snapshot first.
 namespace {
 std::atomic<std::size_t> g_allocations{0};
+std::atomic<int> g_oom_fail_ordinal{0};
+std::atomic<int> g_oom_ordinal{0};
+std::atomic<int> g_oom_fired{0};
+struct oom_arm {
+    explicit oom_arm(int ordinal) {
+        g_oom_ordinal.store(0, std::memory_order_relaxed);
+        g_oom_fired.store(0, std::memory_order_relaxed);
+        g_oom_fail_ordinal.store(ordinal, std::memory_order_release);
+    }
+    ~oom_arm() { g_oom_fail_ordinal.store(0, std::memory_order_release); }
+    bool fired() const { return g_oom_fired.load(std::memory_order_relaxed) > 0; }
+};
 } // namespace
 
 void* operator new(std::size_t size) {
     g_allocations.fetch_add(1, std::memory_order_relaxed);
+    const int fail_at = g_oom_fail_ordinal.load(std::memory_order_acquire);
+    if (fail_at > 0 && size > 16) {
+        const int ord = g_oom_ordinal.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (ord == fail_at) {
+            g_oom_fired.fetch_add(1, std::memory_order_relaxed);
+            throw std::bad_alloc();
+        }
+    }
     if (void* pointer = std::malloc(size == 0 ? 1 : size)) {
         return pointer;
     }
@@ -2668,6 +2688,63 @@ CRPC_TEST(tc48_container_crc_failure_zero_written) {
         CRPC_CHECK_EQ(static_cast<int>(result.code()), static_cast<int>(rpc_code::protocol_error));
         CRPC_CHECK_EQ(decoded_size, std::size_t{0});
     }
+}
+
+// #8 noexcept OOM regression: build_code_lengths() allocates several scratch
+// vectors inside a noexcept function. An allocation failure used to call
+// std::terminate. With the fix, catch(...) returns false, which the caller maps
+// to an encode_error status (src/compression/deflate_core.cpp:509/541); the
+// outermost deflate_compress then falls back to a stored block.
+//
+// The injector counts allocations >16 bytes (Debug CRT container proxy). The
+// first build_code_lengths() call of a compress is the litlen table (288 syms);
+// its lengths.assign(288) is allocation ordinal 16 after the LZ77 tokenization
+// and the first write_dynamic_block setup. A warmup compress before arming
+// reproduces the exact sequence (verified by the instrumented calibration
+// probe: phase 288 begins at ordinal 16 for the 512-byte text_bytes input).
+CRPC_TEST(deflate_oom_build_code_lengths_returns_encode_error) {
+    const std::vector<std::byte> plain = text_bytes(512);
+    const std::size_t bound = compressed_payload_bound(compression_algorithm::deflate, plain.size());
+    std::vector<std::byte> stream(bound);
+    std::size_t written = 0;
+
+    // Warmup: tokenize/setup allocations reach a steady ordinal sequence.
+    CRPC_CHECK(compress_payload(compression_algorithm::deflate, as_span(plain),
+                                as_writable_span(stream), written)
+                   .ok());
+
+    status result;
+    {
+        oom_arm arm(16);
+        result = compress_payload(compression_algorithm::deflate, as_span(plain),
+                                  as_writable_span(stream), written);
+        CRPC_CHECK(arm.fired());
+    }
+    // The OOM is caught inside build_code_lengths -> false -> write_dynamic_block
+    // returns encode_error -> deflate_compress falls back to a stored block.
+    // The process survives (no terminate) and a valid stream is produced.
+    CRPC_CHECK(result.ok());
+    CRPC_CHECK(written > 0);
+    // A stored block is 5 bytes of header/padding plus the 512 payload bytes.
+    CRPC_CHECK_EQ(written, plain.size() + 5);
+}
+
+// Calibration guard: with the same warmup, the ordinal-16 arm fires. If the
+// allocation sequence drifts, this case fails instead of the OOM case passing
+// vacuously with arm.fired()==false.
+CRPC_TEST(deflate_oom_ordinal_calibration_fires) {
+    const std::vector<std::byte> plain = text_bytes(512);
+    const std::size_t bound = compressed_payload_bound(compression_algorithm::deflate, plain.size());
+    std::vector<std::byte> stream(bound);
+    std::size_t written = 0;
+    CRPC_CHECK(compress_payload(compression_algorithm::deflate, as_span(plain),
+                                as_writable_span(stream), written)
+                   .ok());
+    oom_arm arm(16);
+    CRPC_CHECK(compress_payload(compression_algorithm::deflate, as_span(plain),
+                                as_writable_span(stream), written)
+                   .ok());
+    CRPC_CHECK(arm.fired());
 }
 
 CRPC_TEST_MAIN()

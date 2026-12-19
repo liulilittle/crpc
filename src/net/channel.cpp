@@ -43,23 +43,31 @@ struct tcp_stream::impl {
           options(std::move(opts)) {}
 
     [[nodiscard]] rpc_error read_fail() const noexcept {
-        if (read_terminal.code != rpc_code::ok) {
-            return read_terminal;
+        try {
+            if (read_terminal.code != rpc_code::ok) {
+                return read_terminal;
+            }
+            if (closed || sock == detail::invalid_socket) {
+                return rpc_error{rpc_code::shutting_down, "stream is closed"};
+            }
+            return rpc_error{rpc_code::internal, "stream is not ready"};
+        } catch (...) {
+            return rpc_error{rpc_code::resource_exhausted};
         }
-        if (closed || sock == detail::invalid_socket) {
-            return rpc_error{rpc_code::shutting_down, "stream is closed"};
-        }
-        return rpc_error{rpc_code::internal, "stream is not ready"};
     }
 
     [[nodiscard]] rpc_error write_fail() const noexcept {
-        if (write_terminal.code != rpc_code::ok) {
-            return write_terminal;
+        try {
+            if (write_terminal.code != rpc_code::ok) {
+                return write_terminal;
+            }
+            if (closed || sock == detail::invalid_socket) {
+                return rpc_error{rpc_code::shutting_down, "stream is closed"};
+            }
+            return rpc_error{rpc_code::internal, "stream is not ready"};
+        } catch (...) {
+            return rpc_error{rpc_code::resource_exhausted};
         }
-        if (closed || sock == detail::invalid_socket) {
-            return rpc_error{rpc_code::shutting_down, "stream is closed"};
-        }
-        return rpc_error{rpc_code::internal, "stream is not ready"};
     }
 };
 

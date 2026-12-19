@@ -19,14 +19,18 @@ bool version_conflict_retryable(rpc_code code, bool /* idempotent */,
 } // namespace
 
 rpc_error make_version_conflict(u64 expected, u64 actual) noexcept {
-    char buffer[96];
-    const int written = std::snprintf(
-        buffer, sizeof(buffer), "version conflict: expected %llu, current %llu",
-        static_cast<unsigned long long>(expected),
-        static_cast<unsigned long long>(actual));
-    const std::string message =
-        written > 0 ? std::string(buffer) : std::string("version conflict");
-    return rpc_error(rpc_code::failed_precondition, message);
+    try {
+        char buffer[96];
+        const int written = std::snprintf(
+            buffer, sizeof(buffer), "version conflict: expected %llu, current %llu",
+            static_cast<unsigned long long>(expected),
+            static_cast<unsigned long long>(actual));
+        const std::string message =
+            written > 0 ? std::string(buffer) : std::string("version conflict");
+        return rpc_error(rpc_code::failed_precondition, message);
+    } catch (...) {
+        return rpc_error{rpc_code::resource_exhausted};
+    }
 }
 
 crpc::resilience::retry_policy default_version_policy() noexcept {

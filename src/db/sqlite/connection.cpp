@@ -151,7 +151,11 @@ template <typename T>
 }
 
 [[nodiscard]] std::string load_error_text() noexcept {
-    return std::string("winsqlite3.dll could not be loaded from the system directory");
+    try {
+        return std::string("winsqlite3.dll could not be loaded from the system directory");
+    } catch (...) {
+        return {};
+    }
 }
 
 #else
@@ -182,11 +186,15 @@ template <typename T>
 }
 
 [[nodiscard]] std::string load_error_text() noexcept {
-    const char* reason = ::dlerror();
-    if (reason == nullptr) {
-        return std::string("libsqlite3 could not be loaded");
+    try {
+        const char* reason = ::dlerror();
+        if (reason == nullptr) {
+            return std::string("libsqlite3 could not be loaded");
+        }
+        return std::string("libsqlite3 could not be loaded: ") + reason;
+    } catch (...) {
+        return {};
     }
-    return std::string("libsqlite3 could not be loaded: ") + reason;
 }
 
 #endif
@@ -1051,7 +1059,13 @@ public:
     }
 
     bool is_streaming() const noexcept override { return true; }
-    rpc_error last_error() const noexcept override { return last_error_; }
+    rpc_error last_error() const noexcept override {
+        try {
+            return last_error_;
+        } catch (...) {
+            return rpc_error{rpc_code::resource_exhausted};
+        }
+    }
     std::size_t rows_decoded() const noexcept override { return decoded_; }
     std::size_t rows_buffered() const noexcept override { return has_row_ ? 1u : 0u; }
 

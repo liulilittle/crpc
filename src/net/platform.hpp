@@ -469,11 +469,15 @@ inline bool unix_to_sockaddr(const std::string& path, sockaddr_un& out,
 
 // The error message shown next to an rpc_code, with the OS error number.
 inline std::string error_text(const char* context, int error) noexcept {
-    std::string out = context;
-    out += " (os error ";
-    out += std::to_string(error);
-    out += ")";
-    return out;
+    try {
+        std::string out = context;
+        out += " (os error ";
+        out += std::to_string(error);
+        out += ")";
+        return out;
+    } catch (...) {
+        return {};
+    }
 }
 
 } // namespace detail

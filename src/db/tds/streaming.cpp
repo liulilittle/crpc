@@ -64,7 +64,13 @@ public:
     [[nodiscard]] std::int64_t affected_rows() const noexcept override { return affected_; }
 
     [[nodiscard]] bool is_streaming() const noexcept override { return true; }
-    [[nodiscard]] rpc_error last_error() const noexcept override { return error_; }
+    [[nodiscard]] rpc_error last_error() const noexcept override {
+        try {
+            return error_;
+        } catch (...) {
+            return rpc_error{rpc_code::resource_exhausted};
+        }
+    }
 
     void close() noexcept override;
 

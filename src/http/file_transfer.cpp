@@ -134,40 +134,44 @@ private:
     }
 
     [[nodiscard]] std::string hex_final() noexcept {
-        const std::uint64_t bit_length = total_ * 8u;
-        std::array<std::uint8_t, 64> tail{};
-        std::size_t tail_len = block_len_;
-        std::memcpy(tail.data(), block_.data(), block_len_);
-        tail[tail_len++] = 0x80u;
-        if (tail_len > 56u) {
-            while (tail_len < 64u) {
+        try {
+            const std::uint64_t bit_length = total_ * 8u;
+            std::array<std::uint8_t, 64> tail{};
+            std::size_t tail_len = block_len_;
+            std::memcpy(tail.data(), block_.data(), block_len_);
+            tail[tail_len++] = 0x80u;
+            if (tail_len > 56u) {
+                while (tail_len < 64u) {
+                    tail[tail_len++] = 0;
+                }
+                compress(tail.data());
+                tail_len = 0;
+            }
+            while (tail_len < 56u) {
                 tail[tail_len++] = 0;
             }
-            compress(tail.data());
-            tail_len = 0;
-        }
-        while (tail_len < 56u) {
-            tail[tail_len++] = 0;
-        }
-        for (int i = 7; i >= 0; --i) {
-            tail[tail_len++] = static_cast<std::uint8_t>(
-                (bit_length >> (static_cast<unsigned>(i) * 8u)) & 0xffu);
-        }
-        compress(tail.data());
-
-        static const char digits[] = "0123456789abcdef";
-        std::string out;
-        out.resize(64);
-        for (std::size_t i = 0; i < 8; ++i) {
-            const std::uint32_t word = state_[i];
-            for (std::size_t j = 0; j < 4; ++j) {
-                const std::uint8_t byte = static_cast<std::uint8_t>(
-                    (word >> ((3u - j) * 8u)) & 0xffu);
-                out[i * 8u + j * 2u] = digits[byte >> 4];
-                out[i * 8u + j * 2u + 1u] = digits[byte & 0x0fu];
+            for (int i = 7; i >= 0; --i) {
+                tail[tail_len++] = static_cast<std::uint8_t>(
+                    (bit_length >> (static_cast<unsigned>(i) * 8u)) & 0xffu);
             }
+            compress(tail.data());
+
+            static const char digits[] = "0123456789abcdef";
+            std::string out;
+            out.resize(64);
+            for (std::size_t i = 0; i < 8; ++i) {
+                const std::uint32_t word = state_[i];
+                for (std::size_t j = 0; j < 4; ++j) {
+                    const std::uint8_t byte = static_cast<std::uint8_t>(
+                        (word >> ((3u - j) * 8u)) & 0xffu);
+                    out[i * 8u + j * 2u] = digits[byte >> 4];
+                    out[i * 8u + j * 2u + 1u] = digits[byte & 0x0fu];
+                }
+            }
+            return out;
+        } catch (...) {
+            return {};
         }
-        return out;
     }
 
     std::array<std::uint32_t, 8> state_;

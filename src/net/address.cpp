@@ -34,37 +34,41 @@ inline bool contains_forbidden(std::string_view text) noexcept {
 // Maps a `getaddrinfo` return into the failure vocabulary. `host` is the name
 // that failed, for the message.
 inline rpc_error classify_resolution(int code, const std::string& host) noexcept {
-    const std::string message = "name resolution failed for " + host;
+    try {
+        const std::string message = "name resolution failed for " + host;
 #if defined(CRPC_OS_WINDOWS)
-    switch (code) {
-    case WSAHOST_NOT_FOUND:
-    case WSATRY_AGAIN:
-    case WSANO_RECOVERY:
-    case WSANO_DATA:
-        return rpc_error(rpc_code::unavailable, message);
-    case WSAEAFNOSUPPORT:
-        return rpc_error(rpc_code::invalid_argument, message);
-    case WSA_NOT_ENOUGH_MEMORY:
-        return rpc_error(rpc_code::resource_exhausted, message);
-    default:
-        return rpc_error(rpc_code::internal, message);
-    }
+        switch (code) {
+        case WSAHOST_NOT_FOUND:
+        case WSATRY_AGAIN:
+        case WSANO_RECOVERY:
+        case WSANO_DATA:
+            return rpc_error(rpc_code::unavailable, message);
+        case WSAEAFNOSUPPORT:
+            return rpc_error(rpc_code::invalid_argument, message);
+        case WSA_NOT_ENOUGH_MEMORY:
+            return rpc_error(rpc_code::resource_exhausted, message);
+        default:
+            return rpc_error(rpc_code::internal, message);
+        }
 #else
-    switch (code) {
-    case EAI_NONAME:
-    case EAI_NODATA:
-    case EAI_FAIL:
-        return rpc_error(rpc_code::unavailable, message);
-    case EAI_AGAIN:
-        return rpc_error(rpc_code::unavailable, message);
-    case EAI_MEMORY:
-        return rpc_error(rpc_code::resource_exhausted, message);
-    case EAI_SYSTEM:
-        return rpc_error(rpc_code::internal, message);
-    default:
-        return rpc_error(rpc_code::internal, message);
-    }
+        switch (code) {
+        case EAI_NONAME:
+        case EAI_NODATA:
+        case EAI_FAIL:
+            return rpc_error(rpc_code::unavailable, message);
+        case EAI_AGAIN:
+            return rpc_error(rpc_code::unavailable, message);
+        case EAI_MEMORY:
+            return rpc_error(rpc_code::resource_exhausted, message);
+        case EAI_SYSTEM:
+            return rpc_error(rpc_code::internal, message);
+        default:
+            return rpc_error(rpc_code::internal, message);
+        }
 #endif
+    } catch (...) {
+        return rpc_error{rpc_code::resource_exhausted};
+    }
 }
 
 } // namespace

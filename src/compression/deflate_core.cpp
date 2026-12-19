@@ -241,6 +241,7 @@ struct huffman_encoder {
 // the zlib bl_count adjustment so the result stays a complete prefix code.
 [[nodiscard]] bool build_code_lengths(const std::vector<u32>& freq, int symbol_count,
                                       int max_length, std::vector<u8>& lengths) noexcept {
+  try {
     lengths.assign(static_cast<std::size_t>(symbol_count), 0);
     std::vector<int> symbols;
     for (int i = 0; i < symbol_count; ++i) {
@@ -339,6 +340,12 @@ struct huffman_encoder {
         }
     }
     return true;
+  } catch (...) {
+    // Allocation failure while building the scratch tables must not escape the
+    // noexcept boundary. The caller maps false to an error status; no message
+    // string is constructed here (C-EXC: catch body stays allocation-free).
+    return false;
+  }
 }
 
 // --- LZ77 --------------------------------------------------------------------

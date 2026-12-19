@@ -226,23 +226,52 @@ struct hub::impl {
     // detach, disconnect) and compares the aggregates against the counters.
 
     void queue_push_back(subscription_state& sub, queued_message&& message) noexcept {
-        if (sub.queue.empty()) {
-            ++live_nonempty_queues;
+        // Capture the byte count before the move so the rollback below never
+        // depends on the state of a moved-from message.
+        const std::size_t bytes = message.bytes;
+        bool counted_nonempty = false;
+        try {
+            if (sub.queue.empty()) {
+                ++live_nonempty_queues;
+                counted_nonempty = true;
+            }
+            ++live_queued_messages;
+            live_queued_bytes += bytes;
+            sub.queued_bytes += bytes;
+            sub.queue.push_back(std::move(message));
+        } catch (...) {
+            // An allocation failure must leave every O(1) aggregate exact so
+            // stats() stays consistent with the (unchanged) queue. std::deque
+            // gives push_back the strong guarantee, so the queue is untouched.
+            if (counted_nonempty) {
+                --live_nonempty_queues;
+            }
+            --live_queued_messages;
+            live_queued_bytes -= bytes;
+            sub.queued_bytes -= bytes;
         }
-        ++live_queued_messages;
-        live_queued_bytes += message.bytes;
-        sub.queued_bytes += message.bytes;
-        sub.queue.push_back(std::move(message));
     }
 
     void queue_push_front(subscription_state& sub, queued_message&& message) noexcept {
-        if (sub.queue.empty()) {
-            ++live_nonempty_queues;
+        const std::size_t bytes = message.bytes;
+        bool counted_nonempty = false;
+        try {
+            if (sub.queue.empty()) {
+                ++live_nonempty_queues;
+                counted_nonempty = true;
+            }
+            ++live_queued_messages;
+            live_queued_bytes += bytes;
+            sub.queued_bytes += bytes;
+            sub.queue.push_front(std::move(message));
+        } catch (...) {
+            if (counted_nonempty) {
+                --live_nonempty_queues;
+            }
+            --live_queued_messages;
+            live_queued_bytes -= bytes;
+            sub.queued_bytes -= bytes;
         }
-        ++live_queued_messages;
-        live_queued_bytes += message.bytes;
-        sub.queued_bytes += message.bytes;
-        sub.queue.push_front(std::move(message));
     }
 
     void queue_pop_front(subscription_state& sub) noexcept {

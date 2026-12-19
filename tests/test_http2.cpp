@@ -14,8 +14,13 @@
 //   * stream state transitions, RST_STREAM and GOAWAY;
 //   * deterministic mutation fuzzing that must never crash.
 #include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1370,6 +1375,98 @@ CRPC_TEST(fuzz_connection_never_crash) {
 }
 
 } // namespace
+
+// --- noexcept OOM injection (W11 P2 #6/#7) ------------------------------------
+// A gated one-shot `operator new` override. Disarmed it never fails, so it does
+// not disturb the test harness. Armed, it throws bad_alloc at the Nth >16B
+// allocation. Setup runs before arming; `fired()` guards against false greens.
+namespace {
+std::atomic<bool> h2_oom_armed{false};
+std::atomic<bool> h2_oom_fired{false};
+long h2_oom_ordinal = 1;
+long h2_oom_count = 0;
+bool h2_oom_counting = false;
+} // namespace
+
+void* operator new(std::size_t size) {
+    if (h2_oom_counting && size > 16) {
+        ++h2_oom_count;
+        if (h2_oom_armed.load(std::memory_order_seq_cst) &&
+            h2_oom_count == h2_oom_ordinal) {
+            h2_oom_armed.store(false, std::memory_order_seq_cst);
+            h2_oom_fired.store(true, std::memory_order_seq_cst);
+            throw std::bad_alloc();
+        }
+    }
+    if (void* p = std::malloc(size == 0 ? 1 : size)) {
+        return p;
+    }
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+CRPC_TEST(h2_decode_settings_oom_returns_resource_exhausted) {
+    std::vector<std::byte> payload;
+    for (std::uint16_t id = 1; id <= 4; ++id) {
+        payload.push_back(static_cast<std::byte>((id >> 8) & 0xff));
+        payload.push_back(static_cast<std::byte>(id & 0xff));
+        const std::uint32_t value = 100 + id;
+        for (int i = 0; i < 4; ++i) {
+            payload.push_back(static_cast<std::byte>((value >> (24 - 8 * i)) & 0xff));
+        }
+    }
+    // Control decode before arming: prove the wire is valid and the success path works.
+    {
+        std::vector<setting> ctrl;
+        const status s = decode_settings(span<const std::byte>(payload.data(), payload.size()), ctrl);
+        CRPC_REQUIRE(static_cast<bool>(s));
+        CRPC_CHECK_EQ(std::size_t{4}, ctrl.size());
+    }
+    std::vector<setting> out;
+    h2_oom_count = 0;
+    h2_oom_fired = false;
+    h2_oom_ordinal = 1; // reserve(payload.size()/6) is the first >16B allocation.
+    h2_oom_counting = true;
+    h2_oom_armed.store(true, std::memory_order_seq_cst);
+    const status s = decode_settings(span<const std::byte>(payload.data(), payload.size()), out);
+    h2_oom_counting = false;
+    h2_oom_armed.store(false, std::memory_order_seq_cst);
+    CRPC_CHECK(h2_oom_fired.load());
+    CRPC_CHECK_FALSE(static_cast<bool>(s));
+    CRPC_CHECK_EQ(static_cast<int>(rpc_code::resource_exhausted), static_cast<int>(s.code()));
+}
+
+CRPC_TEST(h2_huffman_decode_oom_returns_resource_exhausted) {
+    const std::string plain(200, 'a');
+    std::vector<std::byte> buf(huffman_encoded_size(plain));
+    std::size_t written = 0;
+    const status enc = huffman_encode(span<std::byte>(buf.data(), buf.size()), plain, written);
+    CRPC_REQUIRE(static_cast<bool>(enc));
+    buf.resize(written);
+    // Control decode before arming.
+    {
+        std::string ctrl;
+        const status s = huffman_decode(span<const std::byte>(buf.data(), buf.size()), ctrl);
+        CRPC_REQUIRE(static_cast<bool>(s));
+        CRPC_CHECK_EQ(plain, ctrl);
+    }
+    std::string out;
+    h2_oom_count = 0;
+    h2_oom_fired = false;
+    h2_oom_ordinal = 2; // out.push_back growth allocates on symbol #2.
+    h2_oom_counting = true;
+    h2_oom_armed.store(true, std::memory_order_seq_cst);
+    const status s = huffman_decode(span<const std::byte>(buf.data(), buf.size()), out);
+    h2_oom_counting = false;
+    h2_oom_armed.store(false, std::memory_order_seq_cst);
+    CRPC_CHECK(h2_oom_fired.load());
+    CRPC_CHECK_FALSE(static_cast<bool>(s));
+    CRPC_CHECK_EQ(static_cast<int>(rpc_code::resource_exhausted), static_cast<int>(s.code()));
+}
 
 CRPC_TEST_MAIN()
 

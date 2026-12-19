@@ -10,10 +10,13 @@
 #endif
 #include "test_framework.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <new>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,6 +27,59 @@
 
 using namespace crpc;
 using namespace crpc::push;
+
+// Gated one-shot allocation failure used by the noexcept-invariant regression
+// cases below. Disarmed by default, so it never affects any other test.
+//
+// The hit rule is a size predicate, not an allocation ordinal. The only
+// large allocation in the tested publish path that is NOT the shared payload
+// control block is the std::deque storage allocated inside queue_push_back.
+// Measured on MSVC x64 / libstdc++ x64 / libc++ ABI: that deque allocation is
+// >= 64 B on every STL (64 B deque map / 72 B node on MSVC, 504 B node block on
+// libstdc++/libc++), while the payload control block is smaller (48 B MSVC,
+// 40 B libstdc++/libc++) and the payload bytes are 4 B. A 64-byte threshold
+// therefore selects the deque storage on all three compilers. Ordinals cannot:
+// libstdc++/libc++ preallocate the deque node at construction, so a warm queue
+// performs no node allocation during a publish and an ordinal-based arm misses
+// the noexcept body, then fires later during failure reporting (a false red:
+// uncaught bad_alloc). Multiple publishes are retried because the node block is
+// allocated only periodically (every ~8 pushes on libstdc++/libc++).
+namespace {
+std::atomic<int> g_oom_fail_size_min{0};
+std::atomic<int> g_oom_fired{0};
+std::atomic<std::size_t> g_oom_hit_size{0};
+constexpr std::size_t k_queue_node_size_min = 64;
+struct oom_arm {
+    explicit oom_arm(std::size_t min_size) {
+        g_oom_fired.store(0, std::memory_order_relaxed);
+        g_oom_hit_size.store(0, std::memory_order_relaxed);
+        g_oom_fail_size_min.store(static_cast<int>(min_size),
+                                  std::memory_order_release);
+    }
+    ~oom_arm() { g_oom_fail_size_min.store(0, std::memory_order_release); }
+    bool fired() const { return g_oom_fired.load(std::memory_order_relaxed) > 0; }
+    std::size_t hit_size() const { return g_oom_hit_size.load(std::memory_order_relaxed); }
+};
+}
+
+void* operator new(std::size_t size) {
+    const int min = g_oom_fail_size_min.load(std::memory_order_acquire);
+    if (min > 0 && g_oom_fired.load(std::memory_order_relaxed) == 0 &&
+        size >= static_cast<std::size_t>(min)) {
+        g_oom_hit_size.store(size, std::memory_order_relaxed);
+        g_oom_fired.fetch_add(1, std::memory_order_relaxed);
+        throw std::bad_alloc();
+    }
+    if (void* p = std::malloc(size == 0 ? 1 : size)) {
+        return p;
+    }
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -1555,6 +1611,87 @@ CRPC_TEST(hub_front_replay_success_clears_slow_high_water) {
     h.tick(1'200'000);
     CRPC_CHECK_EQ(h.stats().slow_disconnects, static_cast<u64>(0));
     CRPC_CHECK_EQ(h.stats().active_subscriptions, static_cast<u64>(1));
+}
+
+// The publish path allocates the shared payload control block and the payload
+// bytes BEFORE entering queue_push_back; only the per-subscriber std::deque
+// storage is allocated inside its noexcept try body. That deque allocation is
+// >= 64 bytes on every STL (64 B map / 72 B node on MSVC, 504 B node block on
+// libstdc++/libc++), while the control block (48/40 B) and payload bytes (4 B)
+// are smaller. Arming on size >= 64 therefore hits the deque storage only.
+// Deque node boundaries differ per STL (MSVC allocates on the first publish;
+// libstdc++/libc++ preallocate the first node and add one only every ~8
+// elements), so we retry a bounded number of publishes until the arm fires.
+// Each non-firing publish succeeds; the firing publish must leave every O(1)
+// aggregate unchanged.
+CRPC_TEST(hub_oom_publish_queue_push_back_keeps_stats_exact) {
+    hub h;
+    subscribe_options opts;
+    CRPC_CHECK(h.subscribe("oom", 1, delivery_mode::unreliable, false, opts).ok());
+    CRPC_CHECK(h.attach(1) != hub::invalid_connection);
+    for (int i = 0; i < 8; ++i) {
+        h.publish("oom", as_bytes("AAAA"), delivery_mode::unreliable);
+    }
+    hub_stats before = h.stats();
+    CRPC_CHECK_EQ(before.queued_messages, static_cast<u64>(8));
+    bool fired = false;
+    for (int attempt = 0; attempt < 100 && !fired; ++attempt) {
+        {
+            oom_arm arm(k_queue_node_size_min);
+            h.publish("oom", as_bytes("BBBB"), delivery_mode::unreliable);
+            fired = arm.fired();
+        }
+        if (!fired) {
+            before = h.stats();
+        }
+    }
+    CRPC_CHECK(fired);
+    const hub_stats after = h.stats();
+    CRPC_CHECK_EQ(after.queued_messages, before.queued_messages);
+    CRPC_CHECK_EQ(after.queued_bytes, before.queued_bytes);
+    CRPC_CHECK_EQ(after.active_queues, before.active_queues);
+}
+
+// Calibration of the size predicate: the injected allocation must be a real
+// >= 64-byte queue node (not the < 64-byte payload block), and must be caught
+// inside queue_push_back so stats stay exact. If the predicate never fired we
+// would have a false green, so we assert both the captured size and the arm.
+CRPC_TEST(hub_oom_size_predicate_hits_queue_node) {
+    hub h;
+    subscribe_options opts;
+    CRPC_CHECK(h.subscribe("cal", 1, delivery_mode::unreliable, false, opts).ok());
+    CRPC_CHECK(h.attach(1) != hub::invalid_connection);
+    hub_stats before = h.stats();
+    std::size_t hit_size = 0;
+    for (int attempt = 0; attempt < 100 && hit_size == 0; ++attempt) {
+        {
+            oom_arm arm(k_queue_node_size_min);
+            h.publish("cal", as_bytes("BBBB"), delivery_mode::unreliable);
+            if (arm.fired()) {
+                hit_size = arm.hit_size();
+            }
+        }
+        if (hit_size == 0) {
+            before = h.stats();
+        }
+    }
+    CRPC_CHECK(hit_size >= k_queue_node_size_min);
+    CRPC_CHECK_EQ(h.stats().queued_messages, before.queued_messages);
+    CRPC_CHECK_EQ(h.stats().queued_bytes, before.queued_bytes);
+}
+
+// Normal paths are byte-for-byte unchanged: with no arm active the injector is
+// fully transparent and publishes queue normally (no catch entered).
+CRPC_TEST(hub_normal_publish_unaffected_by_injector_when_disarmed) {
+    hub h;
+    subscribe_options opts;
+    CRPC_CHECK(h.subscribe("nor", 1, delivery_mode::unreliable, false, opts).ok());
+    CRPC_CHECK(h.attach(1) != hub::invalid_connection);
+    h.publish("nor", as_bytes("AAAA"), delivery_mode::unreliable);
+    h.publish("nor", as_bytes("BBBB"), delivery_mode::unreliable);
+    CRPC_CHECK_EQ(h.stats().queued_messages, static_cast<u64>(2));
+    CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(8));
+    CRPC_CHECK_EQ(h.stats().active_queues, static_cast<u64>(1));
 }
 
 CRPC_TEST_MAIN()

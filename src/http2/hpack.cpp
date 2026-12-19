@@ -414,55 +414,59 @@ status hpack_decode_string(span<const std::byte> in, std::size_t& consumed,
 // --- Huffman -----------------------------------------------------------------
 
 status huffman_decode(span<const std::byte> in, std::string& out) noexcept {
-    const huffman_tables& tables = get_huffman_tables();
-    const std::size_t total_bits = in.size() * 8;
-    std::size_t bit = 0;
-    while (bit < total_bits) {
-        const std::size_t start = bit;
-        u32 code = 0;
-        std::size_t index = 0;
-        bool matched = false;
-        u8 symbol = 0;
-        for (int length = 1; length <= tables.max_len; ++length) {
-            if (bit >= total_bits) {
-                break;
-            }
-            const u8 byte = static_cast<u8>(in[bit >> 3]);
-            const u32 bit_value = (static_cast<u32>(byte) >> (7 - (bit & 7u))) & 1u;
-            ++bit;
-            code = (code << 1) | bit_value;
-            const std::size_t length_index = static_cast<std::size_t>(length);
-            const u32 first = tables.first_code[length_index];
-            const u16 count = tables.counts[length_index];
-            if (code - first < static_cast<u32>(count)) {
-                const u16 decoded = tables.symbols[index + (code - first)];
-                if (decoded == 256) {
-                    return rpc_code::protocol_error; // EOS must not appear
+    try {
+        const huffman_tables& tables = get_huffman_tables();
+        const std::size_t total_bits = in.size() * 8;
+        std::size_t bit = 0;
+        while (bit < total_bits) {
+            const std::size_t start = bit;
+            u32 code = 0;
+            std::size_t index = 0;
+            bool matched = false;
+            u8 symbol = 0;
+            for (int length = 1; length <= tables.max_len; ++length) {
+                if (bit >= total_bits) {
+                    break;
                 }
-                symbol = static_cast<u8>(decoded);
-                matched = true;
-                break;
+                const u8 byte = static_cast<u8>(in[bit >> 3]);
+                const u32 bit_value = (static_cast<u32>(byte) >> (7 - (bit & 7u))) & 1u;
+                ++bit;
+                code = (code << 1) | bit_value;
+                const std::size_t length_index = static_cast<std::size_t>(length);
+                const u32 first = tables.first_code[length_index];
+                const u16 count = tables.counts[length_index];
+                if (code - first < static_cast<u32>(count)) {
+                    const u16 decoded = tables.symbols[index + (code - first)];
+                    if (decoded == 256) {
+                        return rpc_code::protocol_error; // EOS must not appear
+                    }
+                    symbol = static_cast<u8>(decoded);
+                    matched = true;
+                    break;
+                }
+                index += static_cast<std::size_t>(count);
             }
-            index += static_cast<std::size_t>(count);
-        }
-        if (matched) {
-            out.push_back(static_cast<char>(symbol));
-            continue;
-        }
-        // The bits consumed since `start` are EOS padding: at most seven bits,
-        // all ones.
-        if (total_bits - start > 7) {
-            return rpc_code::protocol_error;
-        }
-        for (std::size_t p = start; p < total_bits; ++p) {
-            const u8 byte = static_cast<u8>(in[p >> 3]);
-            if (((static_cast<u32>(byte) >> (7 - (p & 7u))) & 1u) == 0) {
+            if (matched) {
+                out.push_back(static_cast<char>(symbol));
+                continue;
+            }
+            // The bits consumed since `start` are EOS padding: at most seven bits,
+            // all ones.
+            if (total_bits - start > 7) {
                 return rpc_code::protocol_error;
             }
+            for (std::size_t p = start; p < total_bits; ++p) {
+                const u8 byte = static_cast<u8>(in[p >> 3]);
+                if (((static_cast<u32>(byte) >> (7 - (p & 7u))) & 1u) == 0) {
+                    return rpc_code::protocol_error;
+                }
+            }
+            break;
         }
-        break;
+        return status{};
+    } catch (...) {
+        return status{rpc_code::resource_exhausted};
     }
-    return status{};
 }
 
 std::size_t huffman_encoded_size(std::string_view value) noexcept {

@@ -9,12 +9,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <new>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -1382,6 +1384,87 @@ CRPC_TEST(tds_streaming_commit_zeroes_the_echoed_descriptor) {
                              batch_request[10 + i] == transaction_descriptor_fixture[i];
     }
     CRPC_CHECK_FALSE(echoes_the_fixture);
+}
+
+// --- noexcept OOM injection for streaming_cursor::last_error (W11 P2 #15) ----
+// `last_error()` returns `error_` by value. When `error_` carries a non-empty
+// message the copy allocates; under a noexcept boundary an allocation failure
+// would escape as std::terminate. A gated one-shot `operator new` throws at the
+// first >16B allocation after arming. Setup runs before arming; `fired()` guards
+// false greens.
+namespace {
+std::atomic<bool> tds_oom_armed{false};
+std::atomic<bool> tds_oom_fired{false};
+long tds_oom_ordinal = 1;
+long tds_oom_count = 0;
+bool tds_oom_counting = false;
+} // namespace
+
+void* operator new(std::size_t size) {
+    if (tds_oom_counting && size > 16) {
+        ++tds_oom_count;
+        if (tds_oom_armed.load(std::memory_order_seq_cst) &&
+            tds_oom_count == tds_oom_ordinal) {
+            tds_oom_armed.store(false, std::memory_order_seq_cst);
+            tds_oom_fired.store(true, std::memory_order_seq_cst);
+            throw std::bad_alloc();
+        }
+    }
+    if (void* p = std::malloc(size == 0 ? 1 : size)) {
+        return p;
+    }
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+CRPC_TEST(tds_streaming_last_error_oom_returns_resource_exhausted) {
+    // Server reports an ERROR token first (so `error_` carries a non-empty
+    // message), then a result set so `query_streaming` hands back a live cursor
+    // rather than failing during prime.
+    int batch = 0;
+    auto respond = login_server();
+    auto session = open_with([respond, &batch](packet_type type,
+                                               crpc::span<const std::byte> payload) {
+        if (type != packet_type::sql_batch) {
+            return respond(type, payload);
+        }
+        ++batch;
+        bytes reply;
+        if (batch == 1) {
+            put_error(reply, 208, 16, "Invalid object name for the OOM probe of last_error.");
+            put_colmetadata(reply, {{0x38, 0, "id"}});
+            put_int4_row(reply, 7);
+            put_done(reply, 0, 1);
+        } else {
+            put_done(reply, 0, 0);
+        }
+        return reply;
+    });
+
+    result_set* rows = nullptr;
+    const crpc::status opened = session->query_streaming("SELECT 1", {}, &rows);
+    crpc::db::statement_guard guard(rows);
+    CRPC_REQUIRE(static_cast<bool>(opened));
+    CRPC_REQUIRE(rows != nullptr);
+    // Control call before arming: the message is non-empty, so the by-value copy
+    // performs a >16B allocation on the success path too.
+    CRPC_REQUIRE(!rows->last_error().message.empty());
+
+    tds_oom_count = 0;
+    tds_oom_fired = false;
+    tds_oom_ordinal = 1; // first >16B allocation is the message copy in last_error().
+    tds_oom_counting = true;
+    tds_oom_armed.store(true, std::memory_order_seq_cst);
+    const crpc::rpc_error err = rows->last_error();
+    tds_oom_counting = false;
+    tds_oom_armed.store(false, std::memory_order_seq_cst);
+    CRPC_CHECK(tds_oom_fired.load());
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::resource_exhausted),
+                  static_cast<int>(err.code));
 }
 
 CRPC_TEST_MAIN()

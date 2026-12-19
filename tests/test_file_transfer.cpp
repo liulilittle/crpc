@@ -1,7 +1,10 @@
 // CRPC -- upload sink and download source tests.
+#include <atomic>
 #include <cstddef>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <string>
 #include <vector>
 #if defined(_WIN32)
@@ -364,6 +367,60 @@ CRPC_TEST(file_transfer_download_file) {
 
     std::error_code ec;
     std::filesystem::remove(part.temp_path, ec);
+}
+
+// --- noexcept OOM injection for sha256::hex_final() (W11 P2 #3) --------------
+// `upload_sink::finalize()` calls `hasher_->hex()`, which reaches
+// `sha256::hex_final() noexcept` and its `out.resize(64)`. An allocation
+// failure there used to escape the noexcept boundary as std::terminate. A
+// gated one-shot `operator new` throws at the first >=64-byte allocation after
+// arming; setup (sink construction, write) runs before arming. `fired()` guards
+// a false green, and a non-armed control proves the input ShA is valid.
+namespace {
+std::atomic<bool> ft_oom_armed{false};
+std::atomic<bool> ft_oom_fired{false};
+} // namespace
+
+void* operator new(std::size_t size) {
+    if (ft_oom_armed.load(std::memory_order_seq_cst) && size >= 64) {
+        ft_oom_armed.store(false, std::memory_order_seq_cst);
+        ft_oom_fired.store(true, std::memory_order_seq_cst);
+        throw std::bad_alloc();
+    }
+    if (void* p = std::malloc(size == 0 ? 1 : size)) {
+        return p;
+    }
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+CRPC_TEST(file_transfer_sha256_oom_finalize_survives) {
+    upload_options options = memory_options(1024 * 1024);
+    options.compute_sha256 = true;
+    upload_sink sink("f", "x", "text/plain", options);
+    CRPC_CHECK(sink.write(as_span("abc")).ok());
+
+    // Control before arming: the published vector proves the hash path works.
+    {
+        auto finalized = sink.finalize();
+        CRPC_REQUIRE(finalized.ok());
+        CRPC_CHECK_EQ(
+            std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            std::move(finalized.value()).sha256);
+    }
+
+    // Fresh sink, write before arming, arm, then finalize under injected OOM.
+    upload_sink second("f", "x", "text/plain", options);
+    CRPC_REQUIRE(second.write(as_span("abc")).ok());
+    ft_oom_fired = false;
+    ft_oom_armed.store(true, std::memory_order_seq_cst);
+    (void)second.finalize();
+    ft_oom_armed.store(false, std::memory_order_seq_cst);
+    CRPC_CHECK(ft_oom_fired.load());
 }
 
 CRPC_TEST_MAIN()
