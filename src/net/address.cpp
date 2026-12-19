@@ -200,32 +200,51 @@ void run_resolve(std::shared_ptr<resolve_job> job, std::string host) noexcept {
 
     addrinfo* result_list = nullptr;
     const int code = ::getaddrinfo(host.c_str(), nullptr, &hints, &result_list);
+    int reported_code = code;
     std::vector<ip_address> addresses;
-    if (code == 0 && result_list != nullptr) {
-        for (const addrinfo* it = result_list; it != nullptr; it = it->ai_next) {
-            if (it->ai_addrlen != 0 && it->ai_addr != nullptr) {
-                sockaddr_storage storage{};
-                const std::size_t copy = it->ai_addrlen < sizeof(storage)
-                                             ? static_cast<std::size_t>(it->ai_addrlen)
-                                             : sizeof(storage);
-                std::memcpy(&storage, it->ai_addr, copy);
-                std::string literal;
-                u16 port_unused = 0;
-                if (detail::sockaddr_to_host(storage, literal, port_unused)) {
-                    result<ip_address> parsed = ip_address::parse(literal);
-                    if (parsed) {
-                        addresses.push_back(std::move(parsed.value()));
+    try {
+        if (code == 0 && result_list != nullptr) {
+            for (const addrinfo* it = result_list; it != nullptr; it = it->ai_next) {
+                if (it->ai_addrlen != 0 && it->ai_addr != nullptr) {
+                    sockaddr_storage storage{};
+                    const std::size_t copy = it->ai_addrlen < sizeof(storage)
+                                                 ? static_cast<std::size_t>(it->ai_addrlen)
+                                                 : sizeof(storage);
+                    std::memcpy(&storage, it->ai_addr, copy);
+                    std::string literal;
+                    u16 port_unused = 0;
+                    if (detail::sockaddr_to_host(storage, literal, port_unused)) {
+                        result<ip_address> parsed = ip_address::parse(literal);
+                        if (parsed) {
+                            addresses.push_back(std::move(parsed.value()));
+                        }
                     }
                 }
             }
         }
+    } catch (...) {
+        // Allocation failure inside this noexcept worker must not escape to
+        // std::terminate. Publish a code-only error through the existing job
+        // channel; classify_resolution maps it to resource_exhausted. Building
+        // a message-bearing rpc_error here would itself allocate and terminate.
+#if defined(CRPC_OS_WINDOWS)
+        reported_code = WSA_NOT_ENOUGH_MEMORY;
+#else
+        reported_code = EAI_MEMORY;
+#endif
+        addresses.clear();
+    }
+    // getaddrinfo allocates the list on success; release it on every path,
+    // including the exception path above. On failure result_list is nullptr and
+    // freeaddrinfo(nullptr) is a documented no-op on Winsock and POSIX.
+    if (result_list != nullptr) {
         ::freeaddrinfo(result_list);
     }
 
     {
         std::lock_guard<std::mutex> lock(job->mutex);
         if (!job->cancelled) {
-            job->gai_code = code;
+            job->gai_code = reported_code;
             job->addresses = std::move(addresses);
         }
         job->done = true;

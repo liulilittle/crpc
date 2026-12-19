@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <new>
 
 #include <crpc/endian.hpp>
 
@@ -413,7 +414,12 @@ text_parser::parse_result text_parser::take_value(std::size_t size, std::string&
         fail(rpc_code::protocol_error);
         return parse_result::error;
     }
-    out.assign(reinterpret_cast<const char*>(buffer_.data() + offset_), size);
+    try {
+        out.assign(reinterpret_cast<const char*>(buffer_.data() + offset_), size);
+    } catch (const std::bad_alloc&) {
+        fail(rpc_code::resource_exhausted);
+        return parse_result::error;
+    }
     consume(size + 2);
     return parse_result::ok;
 }

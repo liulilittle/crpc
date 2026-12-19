@@ -15,9 +15,12 @@
 //     all fail closed with `protocol_error`.
 #include "test_framework.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
+#include <new>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,6 +28,49 @@
 #include <crpc/error.hpp>
 #include <crpc/memcached/protocol.hpp>
 #include <crpc/span.hpp>
+
+namespace {
+
+// One-shot allocation-failure injection for the take_value noexcept case below.
+// Same pattern and >16 threshold as tests/test_noexcept_safety.cpp: the Debug
+// CRT allocates a 16-byte proxy even for an empty std::string, so failing a
+// <=16-byte request would terminate inside a noexcept constructor before any
+// handler could run. The first >16-byte allocation on the value_block path is
+// take_value's out.assign, which is exactly the target.
+std::atomic<bool> g_tv_fail_next_alloc{false};
+std::atomic<int> g_tv_oom_injected{0};
+
+} // namespace
+
+void* operator new(std::size_t size) {
+    if (size > 16 && g_tv_fail_next_alloc.exchange(false, std::memory_order_seq_cst)) {
+        g_tv_oom_injected.fetch_add(1, std::memory_order_relaxed);
+        throw std::bad_alloc();
+    }
+    if (void* pointer = std::malloc(size == 0 ? 1 : size)) {
+        return pointer;
+    }
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try {
+        return ::operator new(size);
+    } catch (...) {
+        return nullptr;
+    }
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
+    try {
+        return ::operator new(size);
+    } catch (...) {
+        return nullptr;
+    }
+}
+void operator delete(void* pointer) noexcept { std::free(pointer); }
+void operator delete[](void* pointer) noexcept { std::free(pointer); }
+void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
+void operator delete[](void* pointer, std::size_t) noexcept { std::free(pointer); }
 
 namespace {
 
@@ -863,6 +909,93 @@ CRPC_TEST(split_tokens_rules) {
 
     CRPC_CHECK(crpc::memcached::split_tokens("").empty());
     CRPC_CHECK(crpc::memcached::split_tokens("   ").empty());
+}
+
+// --- take_value allocation safety ---------------------------------------------
+
+// A value block longer than SSO makes take_value's `out.assign` allocate inside
+// a noexcept function. With a one-shot allocation failure armed on the public
+// next() path, that allocation must be caught in take_value itself and surfaced
+// as result::error + resource_exhausted, never as std::terminate. The injected
+// counter is asserted so a case that never reaches assign cannot pass as green.
+CRPC_TEST(text_parse_value_assign_oom_returns_resource_exhausted) {
+    const std::size_t n = 64; // > MSVC SSO (15) -> assign allocates on the heap.
+    text_parser parser(1024);
+    const std::string header = "VALUE k 0 " + std::to_string(n) + "\r\n";
+    parser.feed(as_bytes(header));
+    text_reply reply;
+    // First next() parks in value_block (need_more, no assign) before we arm.
+    CRPC_CHECK_EQ(static_cast<int>(text_parser::result::need_more),
+                  static_cast<int>(parser.next(reply)));
+
+    std::string payload(n, 'x');
+    payload += "\r\n";
+    payload += "END\r\n";
+    parser.feed(as_bytes(payload));
+
+    g_tv_oom_injected.store(0, std::memory_order_relaxed);
+    g_tv_fail_next_alloc.store(true, std::memory_order_seq_cst);
+    const text_parser::result second = parser.next(reply);
+    g_tv_fail_next_alloc.store(false, std::memory_order_seq_cst);
+
+    CRPC_CHECK_EQ(static_cast<int>(text_parser::result::error),
+                  static_cast<int>(second));
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::resource_exhausted),
+                  static_cast<int>(parser.error()));
+    CRPC_CHECK_EQ(1, g_tv_oom_injected.load(std::memory_order_relaxed));
+}
+
+// The meta `VA` path reaches the same take_value assign but does only moves
+// afterwards, so it isolates the terminate to that one allocation. This is the
+// second public entry that must turn an assign OOM into a clean error.
+CRPC_TEST(text_parse_meta_value_assign_oom_returns_resource_exhausted) {
+    const std::size_t n = 64;
+    text_parser parser(1024);
+    const std::string header = "VA " + std::to_string(n) + "\r\n";
+    parser.feed(as_bytes(header));
+    text_reply reply;
+    CRPC_CHECK_EQ(static_cast<int>(text_parser::result::need_more),
+                  static_cast<int>(parser.next(reply)));
+
+    std::string payload(n, 'x');
+    payload += "\r\n";
+    parser.feed(as_bytes(payload));
+
+    g_tv_oom_injected.store(0, std::memory_order_relaxed);
+    g_tv_fail_next_alloc.store(true, std::memory_order_seq_cst);
+    const text_parser::result second = parser.next(reply);
+    g_tv_fail_next_alloc.store(false, std::memory_order_seq_cst);
+
+    CRPC_CHECK_EQ(static_cast<int>(text_parser::result::error),
+                  static_cast<int>(second));
+    CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::resource_exhausted),
+                  static_cast<int>(parser.error()));
+    CRPC_CHECK_EQ(1, g_tv_oom_injected.load(std::memory_order_relaxed));
+}
+
+// Control: the identical path with no injection must still decode the value.
+// Proves the injection alone causes the error, not the parsing path itself.
+CRPC_TEST(text_parse_value_assign_normal_is_green) {
+    const std::size_t n = 64;
+    text_parser parser(1024);
+    const std::string header = "VA " + std::to_string(n) + "\r\n";
+    parser.feed(as_bytes(header));
+    text_reply reply;
+    CRPC_CHECK_EQ(static_cast<int>(text_parser::result::need_more),
+                  static_cast<int>(parser.next(reply)));
+
+    std::string payload(n, 'x');
+    payload += "\r\n";
+    parser.feed(as_bytes(payload));
+
+    g_tv_oom_injected.store(0, std::memory_order_relaxed);
+    const text_parser::result second = parser.next(reply);
+    CRPC_CHECK_EQ(static_cast<int>(text_parser::result::reply_ready),
+                  static_cast<int>(second));
+    CRPC_CHECK_EQ(static_cast<int>(text_reply::kind::meta_hit),
+                  static_cast<int>(reply.type));
+    CRPC_CHECK_EQ(n, reply.value.size());
+    CRPC_CHECK_EQ(0, g_tv_oom_injected.load(std::memory_order_relaxed));
 }
 
 CRPC_TEST_MAIN()

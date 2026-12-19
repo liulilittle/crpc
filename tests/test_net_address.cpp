@@ -2,12 +2,16 @@
 // with its failure classes, and the Unix-domain-socket path rules.
 #include "test_framework.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <new>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <crpc/error.hpp>
@@ -25,7 +29,53 @@ using crpc::net::resolve_host;
     return address::parse_tcp(text).ok();
 }
 
+// Fault injection for the resolver's detached worker. `run_resolve` is
+// `noexcept`; an allocation failure escaping it calls std::terminate and kills
+// the whole process instead of surfacing a `resource_exhausted` error. The
+// global `operator new` below throws only on the resolver worker thread, only
+// while armed, and only for the exact size of `ip_address` -- the vector
+// growth performed by `addresses.push_back` in run_resolve. Every other test in
+// this executable runs with the hook disarmed, so it is a no-op.
+std::atomic<bool> g_oom_armed{false};
+std::atomic<bool> g_oom_fired{false};
+std::thread::id g_oom_main_id;
+
 } // namespace
+
+void* operator new(std::size_t size) {
+    if (g_oom_armed.load(std::memory_order_relaxed) &&
+        std::this_thread::get_id() != g_oom_main_id &&
+        size == sizeof(ip_address)) {
+        g_oom_armed.store(false, std::memory_order_relaxed);
+        g_oom_fired.store(true, std::memory_order_relaxed);
+        throw std::bad_alloc();
+    }
+    if (void* p = std::malloc(size == 0 ? 1 : size)) {
+        return p;
+    }
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try {
+        return ::operator new(size);
+    } catch (...) {
+        return nullptr;
+    }
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
+    try {
+        return ::operator new(size);
+    } catch (...) {
+        return nullptr;
+    }
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+namespace {
 
 CRPC_TEST(net_port_validation) {
     CRPC_CHECK_EQ(std::uint16_t{1}, crpc::net::parse_port("1").value_or(0));
@@ -133,6 +183,28 @@ CRPC_TEST(net_resolve_hostname) {
     }
 }
 
+CRPC_TEST(net_resolve_worker_oom_returns_resource_exhausted) {
+    // Fault injection: arm the `operator new` hook so the resolver's detached
+    // worker throws std::bad_alloc at its first `addresses.push_back`. With the
+    // fix, run_resolve catches it inside its noexcept boundary and publishes a
+    // code-only WSA_NOT_ENOUGH_MEMORY -> resource_exhausted through resolve_job.
+    // Without the fix the exception escapes noexcept and std::terminate kills
+    // the process (the harness turns terminate into a non-zero exit).
+    crpc::net::resolve_options options;
+    options.timeout = std::chrono::seconds(5);
+    g_oom_fired.store(false, std::memory_order_relaxed);
+    g_oom_armed.store(true, std::memory_order_relaxed);
+    const auto resolved = resolve_host("localhost", options);
+    g_oom_armed.store(false, std::memory_order_relaxed);
+
+    CRPC_CHECK(g_oom_fired.load(std::memory_order_relaxed));
+    CRPC_CHECK_FALSE(resolved.ok());
+    if (!resolved.ok()) {
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::resource_exhausted),
+                       static_cast<int>(resolved.code()));
+    }
+}
+
 CRPC_TEST(net_resolve_rejects_malformed) {
     const auto empty = resolve_host("");
     CRPC_CHECK_FALSE(empty.ok());
@@ -207,4 +279,10 @@ CRPC_TEST(net_unix_support_probe_matches_a_real_attempt) {
     }
 }
 
-CRPC_TEST_MAIN()
+} // namespace
+
+int main(int argc, char** argv) {
+    CRPC_TEST_EARLY();
+    g_oom_main_id = std::this_thread::get_id();
+    return ::crpc_test::run_all(argc, argv);
+}
