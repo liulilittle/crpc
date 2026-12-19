@@ -555,4 +555,169 @@ CRPC_TEST(unit_of_work_deduplicates_enlisted_repositories) {
     CRPC_CHECK_EQ(0, repo.rollback_calls);
 }
 
+// --- Reentrant enlist during participant callbacks (iterator invalidation) ---
+
+// A repository that re-enters `unit_of_work::enlist` from one of its lifecycle
+// callbacks. The victim is a fresh participant, so the reentrant enlist forces
+// `participants_` to reallocate while a traversal loop holds an iterator into
+// its old buffer -- the exact shape that invalidates range-for / rbegin iterators.
+struct reentrant_enlisting_repository final : repository_base {
+    unit_of_work* uow = nullptr;
+    repository_base* victim = nullptr;
+    int fire_site = 0; // 1 = flush, 2 = commit, 3 = rollback
+    bool fired = false;
+    int begins = 0;
+    int flushes = 0;
+    int commits = 0;
+    int rollbacks = 0;
+
+    void fire_once() {
+        if (!fired && uow != nullptr && victim != nullptr) {
+            fired = true;
+            uow->enlist(*victim);
+        }
+    }
+
+    void begin() override { ++begins; }
+    status flush() override {
+        ++flushes;
+        if (fire_site == 1) {
+            fire_once();
+        }
+        return status{};
+    }
+    void commit() noexcept override {
+        ++commits;
+        if (fire_site == 2) {
+            fire_once();
+        }
+    }
+    void rollback() noexcept override {
+        ++rollbacks;
+        if (fire_site == 3) {
+            fire_once();
+        }
+    }
+};
+
+struct counting_repository final : repository_base {
+    int begins = 0;
+    int flushes = 0;
+    int commits = 0;
+    int rollbacks = 0;
+
+    void begin() override { ++begins; }
+    status flush() override {
+        ++flushes;
+        return status{};
+    }
+    void commit() noexcept override { ++commits; }
+    void rollback() noexcept override { ++rollbacks; }
+};
+
+// RED proof #1: reentrant enlist from flush(). With the stock header the
+// range-for iterator in commit()'s flush phase dangles after the reallocation
+// (heap-use-after-free at unit_of_work.hpp:83); with the index-based fix the
+// newly enlisted participant is invisible to both the flush and commit loops.
+CRPC_TEST(unit_of_work_reentrant_enlist_during_flush_survives_realloc) {
+    unit_of_work uow;
+    reentrant_enlisting_repository trigger;
+    counting_repository second;
+    counting_repository victim;
+
+    trigger.uow = &uow;
+    trigger.victim = &victim;
+    trigger.fire_site = 1;
+    uow.enlist(trigger);
+    uow.enlist(second);
+    // size == capacity == 2 here; the reentrant enlist must reallocate.
+
+    CRPC_CHECK(uow.commit().ok());
+    CRPC_CHECK_FALSE(uow.is_active());
+
+    CRPC_CHECK_EQ(1, trigger.flushes);
+    CRPC_CHECK_EQ(1, second.flushes);
+    CRPC_CHECK_EQ(0, victim.flushes);
+    CRPC_CHECK_EQ(1, trigger.commits);
+    CRPC_CHECK_EQ(1, second.commits);
+    // The participant enlisted reentrantly during flush must NOT be committed:
+    // a commit without a matching flush breaks all-or-nothing.
+    CRPC_CHECK_EQ(0, victim.commits);
+    CRPC_CHECK_EQ(1, victim.begins);
+}
+
+// RED proof #2: reentrant enlist from commit(). The stock header's second
+// range-for iterator dangles after the reallocation (unit_of_work.hpp:95).
+CRPC_TEST(unit_of_work_reentrant_enlist_during_commit_survives_realloc) {
+    unit_of_work uow;
+    reentrant_enlisting_repository trigger;
+    counting_repository second;
+    counting_repository victim;
+
+    trigger.uow = &uow;
+    trigger.victim = &victim;
+    trigger.fire_site = 2;
+    uow.enlist(trigger);
+    uow.enlist(second);
+
+    CRPC_CHECK(uow.commit().ok());
+    CRPC_CHECK_FALSE(uow.is_active());
+
+    CRPC_CHECK_EQ(1, trigger.commits);
+    CRPC_CHECK_EQ(1, second.commits);
+    CRPC_CHECK_EQ(0, victim.commits);
+    CRPC_CHECK_EQ(1, victim.begins);
+}
+
+// RED proof #3: reentrant enlist from rollback(). The stock header's reverse
+// iterator dangles after the reallocation (unit_of_work.hpp:124-125).
+CRPC_TEST(unit_of_work_reentrant_enlist_during_rollback_survives_realloc) {
+    unit_of_work uow;
+    reentrant_enlisting_repository trigger;
+    counting_repository second;
+    counting_repository victim;
+
+    trigger.uow = &uow;
+    trigger.victim = &victim;
+    trigger.fire_site = 3;
+    uow.enlist(trigger);
+    uow.enlist(second);
+
+    uow.rollback();
+    CRPC_CHECK_FALSE(uow.is_active());
+
+    CRPC_CHECK_EQ(1, trigger.rollbacks);
+    CRPC_CHECK_EQ(1, second.rollbacks);
+    // Restored in reverse enlistment order; the participant enlisted during
+    // the rollback itself is not part of this round's reverse walk.
+    CRPC_CHECK_EQ(0, victim.rollbacks);
+    CRPC_CHECK_EQ(1, victim.begins);
+}
+
+// Explicit semantic guard against the "capture a separate commit count" pseudo
+// fix: a participant enlisted during flush would then be committed without
+// ever being flushed. The index-based fix keeps the flush set == commit set.
+CRPC_TEST(unit_of_work_reentrant_enlist_is_never_committed_without_flush) {
+    unit_of_work uow;
+    reentrant_enlisting_repository trigger;
+    counting_repository second;
+    counting_repository victim;
+
+    trigger.uow = &uow;
+    trigger.victim = &victim;
+    trigger.fire_site = 1;
+    uow.enlist(trigger);
+    uow.enlist(second); // size == capacity; victim is enlisted only reentrantly
+    (void)uow.commit();
+
+    CRPC_CHECK_EQ(0, victim.flushes);
+    CRPC_CHECK_EQ(0, victim.commits);
+    CRPC_CHECK_EQ(1, victim.begins);
+}
+
+// rollback() must stay noexcept so an allocation failure inside it cannot turn
+// into std::terminate. The fix walks by index (no vector snapshot / copy).
+static_assert(noexcept(std::declval<unit_of_work&>().rollback()),
+              "unit_of_work::rollback must remain noexcept");
+
 CRPC_TEST_MAIN()

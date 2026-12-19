@@ -80,7 +80,9 @@ public:
                           "unit of work is no longer active; commit may run only once");
         }
 
-        for (repository_base* repo : participants_) {
+        const std::size_t commit_count = participants_.size();
+        for (std::size_t i = 0; i < commit_count; ++i) {
+            repository_base* repo = participants_[i];
             const status flushed = repo->flush();
             if (!flushed.ok()) {
                 // The failing participant may already have partially written,
@@ -92,8 +94,8 @@ public:
             }
         }
 
-        for (repository_base* repo : participants_) {
-            repo->commit();
+        for (std::size_t i = 0; i < commit_count; ++i) {
+            participants_[i]->commit();
         }
         discard();
         return status{};
@@ -121,8 +123,8 @@ private:
     // Reverse order: a participant enlisted later may depend on an earlier
     // one (a child table on its parent row), so it must be undone first.
     void rollback_participants() noexcept {
-        for (auto it = participants_.rbegin(); it != participants_.rend(); ++it) {
-            (*it)->rollback();
+        for (std::size_t n = participants_.size(); n > 0; --n) {
+            participants_[n - 1]->rollback();
         }
     }
 
