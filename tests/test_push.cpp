@@ -22,8 +22,10 @@
 #include <vector>
 
 #include <crpc/error.hpp>
+#include <crpc/wire.hpp>
 #include <crpc/push/hub.hpp>
 #include <crpc/push/stream.hpp>
+#include <crpc/push/wire.hpp>
 
 using namespace crpc;
 using namespace crpc::push;
@@ -1692,6 +1694,94 @@ CRPC_TEST(hub_normal_publish_unaffected_by_injector_when_disarmed) {
     CRPC_CHECK_EQ(h.stats().queued_messages, static_cast<u64>(2));
     CRPC_CHECK_EQ(h.stats().queued_bytes, static_cast<u64>(8));
     CRPC_CHECK_EQ(h.stats().active_queues, static_cast<u64>(1));
+}
+
+// W11 noexcept-invariant regressions for the three new P2 OOM->terminate fixes.
+// Each test arms the size-predicate allocator only immediately before entering
+// the noexcept body and asserts the function returns resource_exhausted (13)
+// with no uncaught bad_alloc escaping (the crash guards would fail the case).
+// Long topics (>SSO) force the topic.assign allocation inside the catch-protected
+// body; the retransmission-budget branch builds a >SSO rpc_error message.
+
+CRPC_TEST(decode_subscribe_request_oom_returns_resource_exhausted) {
+    const std::string topic(64, 's');
+    std::vector<std::byte> in(12 + topic.size(), std::byte{0});
+    std::byte* p = in.data();
+    crpc::endian::store_le64(p, 4242);
+    p[8] = std::byte{1};
+    p[9] = std::byte{0};
+    crpc::endian::store_le16(p + 10, static_cast<u16>(topic.size()));
+    std::memcpy(in.data() + 12, topic.data(), topic.size());
+    subscribe_request out;
+    // Prepare/validate the input while the injector is disarmed.
+    CRPC_CHECK(decode_subscribe_request(span<const std::byte>(in.data(), in.size()), out).ok());
+    bool caught_oom = false;
+    {
+        // 32 B: below the std::string SSO threshold, above the atomic bookkeeping.
+        // The 64-byte topic.assign is the first allocation in the noexcept body.
+        oom_arm arm(32);
+        const status s = decode_subscribe_request(
+            span<const std::byte>(in.data(), in.size()), out);
+        caught_oom = arm.fired();
+        CRPC_CHECK_EQ(caught_oom, true);
+        CRPC_CHECK_EQ(code_id(s.code()), code_id(rpc_code::resource_exhausted));
+    }
+    CRPC_CHECK(caught_oom);
+}
+
+CRPC_TEST(decode_push_subscription_oom_returns_resource_exhausted) {
+    const std::string topic(64, 'p');
+    std::vector<std::byte> in(10 + topic.size(), std::byte{0});
+    std::byte* p = in.data();
+    crpc::endian::store_le32(p, 77);
+    crpc::endian::store_le16(p + 4, 9);
+    p[6] = std::byte{1};
+    p[7] = std::byte{0};
+    crpc::endian::store_le16(p + 8, static_cast<u16>(topic.size()));
+    std::memcpy(in.data() + 10, topic.data(), topic.size());
+    push_subscription out;
+    CRPC_CHECK(decode_push_subscription(span<const std::byte>(in.data(), in.size()), out).ok());
+    bool caught_oom = false;
+    {
+        oom_arm arm(32);
+        const status s = decode_push_subscription(
+            span<const std::byte>(in.data(), in.size()), out);
+        caught_oom = arm.fired();
+        CRPC_CHECK_EQ(caught_oom, true);
+        CRPC_CHECK_EQ(code_id(s.code()), code_id(rpc_code::resource_exhausted));
+    }
+    CRPC_CHECK(caught_oom);
+}
+
+CRPC_TEST(retransmit_front_sub_oom_returns_resource_exhausted) {
+    hub h;
+    subscribe_options opts;
+    opts.max_replay = 4;
+    opts.max_messages = 64;
+    opts.retransmit_budget = 0;
+    CRPC_CHECK(h.subscribe("oomrf", 1, delivery_mode::reliable, false, opts).ok());
+    const auto cid = h.attach(1);
+    CRPC_CHECK(cid != hub::invalid_connection);
+    publish_options po;
+    po.has_topic_seq = true;
+    po.topic_seq = 1;
+    h.publish("oomrf", as_bytes("ABCD"), delivery_mode::reliable, po);
+    push_message taken;
+    // Taking the reliable message marks its replay entry transmitted; with
+    // retransmit_budget=0 the retransmit-front budget branch is now armed.
+    CRPC_CHECK(h.try_take(cid, taken));
+    // Inject OOM into the budget-exhausted branch. Its >SSO rpc_error message
+    // allocates inside the noexcept body (31 chars > 15-byte SSO on every STL),
+    // which must be caught and converted to code-only resource_exhausted (13).
+    bool caught_oom = false;
+    {
+        oom_arm arm(24);
+        const status s = h.retransmit_front(1, "oomrf");
+        caught_oom = arm.fired();
+        CRPC_CHECK_EQ(caught_oom, true);
+        CRPC_CHECK_EQ(code_id(s.code()), code_id(rpc_code::resource_exhausted));
+    }
+    CRPC_CHECK(caught_oom);
 }
 
 CRPC_TEST_MAIN()

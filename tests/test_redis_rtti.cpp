@@ -30,11 +30,46 @@
 #if CRPC_HAVE_RTTI
 
 #include <chrono>
+#include <atomic>
+#include <cstdlib>
+#include <new>
 
 #include <crpc/io.hpp>
 #include <crpc/redis/client.hpp>
 #include <crpc/redis/resp.hpp>
 #include <crpc/runtime.hpp>
+
+// Gated one-shot `operator new` for the scalar_arg noexcept OOM test. Disarmed
+// it never fails, so it does not disturb the harness; armed it throws bad_alloc
+// at the Nth >16B allocation. Setup runs before arming; `fired` blocks false greens.
+namespace {
+std::atomic<bool> rtti_oom_armed{false};
+std::atomic<bool> rtti_oom_fired{false};
+long rtti_oom_ordinal = 1;
+long rtti_oom_count = 0;
+bool rtti_oom_counting = false;
+} // namespace
+
+void* operator new(std::size_t size) {
+    if (rtti_oom_counting && size > 16) {
+        ++rtti_oom_count;
+        if (rtti_oom_armed.load(std::memory_order_seq_cst) &&
+            rtti_oom_count == rtti_oom_ordinal) {
+            rtti_oom_armed.store(false, std::memory_order_seq_cst);
+            rtti_oom_fired.store(true, std::memory_order_seq_cst);
+            throw std::bad_alloc();
+        }
+    }
+    if (void* p = std::malloc(size == 0 ? 1 : size)) {
+        return p;
+    }
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 // --- reflected DTOs ----------------------------------------------------------
 
@@ -784,6 +819,27 @@ CRPC_TEST(rtti_client_execute_dto_round_trip) {
     CRPC_CHECK_EQ(std::string("nineteen"), positional_back.name);
 
     c.close();
+}
+
+CRPC_TEST(rtti_scalar_arg_oom_returns_false) {
+    // A long string value takes the out = v.as_string() branch, whose allocation
+    // must be caught inside scalar_arg's noexcept frame (returns false).
+    value v = vstr(std::string("rtti-scalar-arg-long-string-over-sso"));
+    std::string ctrl;
+    CRPC_REQUIRE(rtti_detail::scalar_arg(v, ctrl));
+    CRPC_CHECK_EQ(std::string("rtti-scalar-arg-long-string-over-sso"), ctrl);
+
+    std::string out = "sentinel";
+    rtti_oom_count = 0;
+    rtti_oom_fired = false;
+    rtti_oom_ordinal = 1; // out = v.as_string() allocates the long buffer.
+    rtti_oom_counting = true;
+    rtti_oom_armed.store(true, std::memory_order_seq_cst);
+    const bool ok = rtti_detail::scalar_arg(v, out);
+    rtti_oom_counting = false;
+    rtti_oom_armed.store(false, std::memory_order_seq_cst);
+    CRPC_CHECK(rtti_oom_fired.load());
+    CRPC_CHECK_FALSE(ok);
 }
 
 CRPC_TEST_MAIN()

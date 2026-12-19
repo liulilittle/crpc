@@ -382,33 +382,37 @@ status hpack_encode_string(span<std::byte> out, std::size_t& written,
 
 status hpack_decode_string(span<const std::byte> in, std::size_t& consumed,
                            std::string& out) noexcept {
-    consumed = 0;
-    out.clear();
-    if (in.empty()) {
-        return rpc_code::protocol_error;
-    }
-    const bool huffman = (static_cast<u8>(in[0]) & 0x80u) != 0;
-    std::size_t prefix_consumed = 0;
-    u64 length = 0;
-    const status decoded = hpack_decode_integer(in, prefix_consumed, 7, length);
-    if (!decoded) {
-        return decoded;
-    }
-    if (length > static_cast<u64>(in.size() - prefix_consumed)) {
-        return rpc_code::protocol_error;
-    }
-    const std::size_t byte_length = static_cast<std::size_t>(length);
-    const span<const std::byte> data = in.subspan(prefix_consumed, byte_length);
-    if (huffman) {
-        const status huffman_status = huffman_decode(data, out);
-        if (!huffman_status) {
-            return huffman_status;
+    try {
+        consumed = 0;
+        out.clear();
+        if (in.empty()) {
+            return rpc_code::protocol_error;
         }
-    } else {
-        out.assign(reinterpret_cast<const char*>(data.data()), data.size());
+        const bool huffman = (static_cast<u8>(in[0]) & 0x80u) != 0;
+        std::size_t prefix_consumed = 0;
+        u64 length = 0;
+        const status decoded = hpack_decode_integer(in, prefix_consumed, 7, length);
+        if (!decoded) {
+            return decoded;
+        }
+        if (length > static_cast<u64>(in.size() - prefix_consumed)) {
+            return rpc_code::protocol_error;
+        }
+        const std::size_t byte_length = static_cast<std::size_t>(length);
+        const span<const std::byte> data = in.subspan(prefix_consumed, byte_length);
+        if (huffman) {
+            const status huffman_status = huffman_decode(data, out);
+            if (!huffman_status) {
+                return huffman_status;
+            }
+        } else {
+            out.assign(reinterpret_cast<const char*>(data.data()), data.size());
+        }
+        consumed = prefix_consumed + byte_length;
+        return status{};
+    } catch (...) {
+        return status{rpc_code::resource_exhausted};
     }
-    consumed = prefix_consumed + byte_length;
-    return status{};
 }
 
 // --- Huffman -----------------------------------------------------------------

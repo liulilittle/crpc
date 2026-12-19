@@ -123,28 +123,32 @@ status encode_subscribe_request(span<std::byte> out, const subscribe_request& va
 }
 
 status decode_subscribe_request(span<const std::byte> in, subscribe_request& value) noexcept {
-    byte_reader reader(in);
-    u64 subscriber_id = 0;
-    u8 mode = 0;
-    u8 ordered = 0;
-    u16 topic_len = 0;
-    if (!reader.get_u64(subscriber_id) || !reader.get_u8(mode) ||
-        !reader.get_u8(ordered) || !reader.get_u16(topic_len)) {
-        return status{rpc_code::protocol_error};
+    try {
+        byte_reader reader(in);
+        u64 subscriber_id = 0;
+        u8 mode = 0;
+        u8 ordered = 0;
+        u16 topic_len = 0;
+        if (!reader.get_u64(subscriber_id) || !reader.get_u8(mode) ||
+            !reader.get_u8(ordered) || !reader.get_u16(topic_len)) {
+            return status{rpc_code::protocol_error};
+        }
+        if (subscriber_id == 0 || mode > static_cast<u8>(delivery_mode::unreliable) ||
+            ordered > 1 || topic_len == 0 ||
+            static_cast<u64>(topic_len) != static_cast<u64>(reader.remaining())) {
+            return status{rpc_code::protocol_error};
+        }
+        const span<const std::byte> bytes = reader.remaining_bytes();
+        subscribe_request parsed;
+        parsed.subscriber_id = subscriber_id;
+        parsed.mode = static_cast<delivery_mode>(mode);
+        parsed.ordered = ordered != 0;
+        parsed.topic.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        value = std::move(parsed);
+        return status{};
+    } catch (...) {
+        return status{rpc_code::resource_exhausted};
     }
-    if (subscriber_id == 0 || mode > static_cast<u8>(delivery_mode::unreliable) ||
-        ordered > 1 || topic_len == 0 ||
-        static_cast<u64>(topic_len) != static_cast<u64>(reader.remaining())) {
-        return status{rpc_code::protocol_error};
-    }
-    const span<const std::byte> bytes = reader.remaining_bytes();
-    subscribe_request parsed;
-    parsed.subscriber_id = subscriber_id;
-    parsed.mode = static_cast<delivery_mode>(mode);
-    parsed.ordered = ordered != 0;
-    parsed.topic.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    value = std::move(parsed);
-    return status{};
 }
 
 std::size_t encoded_push_subscription_size(const push_subscription& value) noexcept {
@@ -179,31 +183,35 @@ status encode_push_subscription(span<std::byte> out, const push_subscription& va
 
 status decode_push_subscription(span<const std::byte> in,
                                 push_subscription& value) noexcept {
-    byte_reader reader(in);
-    u32 stream_id = 0;
-    u16 topic_id = 0;
-    u8 mode = 0;
-    u8 ordered = 0;
-    u16 topic_len = 0;
-    if (!reader.get_u32(stream_id) || !reader.get_u16(topic_id) ||
-        !reader.get_u8(mode) || !reader.get_u8(ordered) || !reader.get_u16(topic_len)) {
-        return status{rpc_code::protocol_error};
+    try {
+        byte_reader reader(in);
+        u32 stream_id = 0;
+        u16 topic_id = 0;
+        u8 mode = 0;
+        u8 ordered = 0;
+        u16 topic_len = 0;
+        if (!reader.get_u32(stream_id) || !reader.get_u16(topic_id) ||
+            !reader.get_u8(mode) || !reader.get_u8(ordered) || !reader.get_u16(topic_len)) {
+            return status{rpc_code::protocol_error};
+        }
+        if (stream_id == 0 || topic_id == 0 ||
+            mode > static_cast<u8>(delivery_mode::unreliable) || ordered > 1 ||
+            topic_len == 0 ||
+            static_cast<u64>(topic_len) != static_cast<u64>(reader.remaining())) {
+            return status{rpc_code::protocol_error};
+        }
+        const span<const std::byte> bytes = reader.remaining_bytes();
+        push_subscription parsed;
+        parsed.stream_id = stream_id;
+        parsed.topic_id = topic_id;
+        parsed.mode = static_cast<delivery_mode>(mode);
+        parsed.ordered = ordered != 0;
+        parsed.topic.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        value = std::move(parsed);
+        return status{};
+    } catch (...) {
+        return status{rpc_code::resource_exhausted};
     }
-    if (stream_id == 0 || topic_id == 0 ||
-        mode > static_cast<u8>(delivery_mode::unreliable) || ordered > 1 ||
-        topic_len == 0 ||
-        static_cast<u64>(topic_len) != static_cast<u64>(reader.remaining())) {
-        return status{rpc_code::protocol_error};
-    }
-    const span<const std::byte> bytes = reader.remaining_bytes();
-    push_subscription parsed;
-    parsed.stream_id = stream_id;
-    parsed.topic_id = topic_id;
-    parsed.mode = static_cast<delivery_mode>(mode);
-    parsed.ordered = ordered != 0;
-    parsed.topic.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    value = std::move(parsed);
-    return status{};
 }
 
 } // namespace crpc::push

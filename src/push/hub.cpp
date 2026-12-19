@@ -561,109 +561,113 @@ struct hub::impl {
     // the subscription (resource_exhausted) rather than skip data.
     [[nodiscard]] status retransmit_front_sub(const subscriber_state& state,
                                               subscription_state& sub) noexcept {
-        if (sub.mode != delivery_mode::reliable) {
-            return status{};
-        }
-        const std::size_t count_capacity =
-            sub.options.max_messages == 0 ? 1 : sub.options.max_messages;
-        const std::size_t byte_capacity =
-            sub.options.max_bytes == 0 ? 1 : sub.options.max_bytes;
-        const std::size_t budget = sub.options.retransmit_budget;
+        try {
+            if (sub.mode != delivery_mode::reliable) {
+                return status{};
+            }
+            const std::size_t count_capacity =
+                sub.options.max_messages == 0 ? 1 : sub.options.max_messages;
+            const std::size_t byte_capacity =
+                sub.options.max_bytes == 0 ? 1 : sub.options.max_bytes;
+            const std::size_t budget = sub.options.retransmit_budget;
 
-        // A complete replay window contains every assigned sequence above the
-        // acknowledged one. Entries are appended in sequence order and are only
-        // popped after an ack (from the front) or by max_replay trimming (also
-        // from the front), so the first unacknowledged sequence must be the
-        // first surviving entry.
-        u64 expected = sub.acked_upto + 1;
-        bool gap = false;
-        std::size_t needed = 0;
-        std::size_t needed_bytes = 0;
-        for (const replay_entry& entry : sub.replay) {
-            if (entry.seq <= sub.acked_upto) {
-                continue;
-            }
-            if (entry.seq != expected) {
-                gap = true;
-                break;
-            }
-            ++expected;
-            if (!entry.in_queue) {
-                if (entry.transmitted && entry.attempts >= budget) {
-                    return status(rpc_error(rpc_code::not_acknowledged,
-                                            "retransmission budget exhausted"));
-                }
-                ++needed;
-                needed_bytes += entry.bytes;
-            }
-        }
-        if (gap) {
-            return status(rpc_error(rpc_code::resource_exhausted,
-                                    "replay window gap"));
-        }
-        // Every assigned sequence is present iff the expected successor equals
-        // next_seq. A gap here means the window was trimmed at the front.
-        if (sub.next_seq > sub.acked_upto + 1 &&
-            expected != sub.next_seq) {
-            return status(rpc_error(rpc_code::resource_exhausted,
-                                    "replay window gap"));
-        }
-        if (needed == 0) {
-            return status{};
-        }
-
-        // Make room by dropping queued UNRELIABLE messages only. A reliable
-        // queued message is part of the contiguous unacknowledged run; dropping
-        // it here would let a later sequence reach the consumer first. Front
-        // replay needs `max_messages >= max_replay` so the queue can hold the
-        // whole window; the long-poll start() enforces that. Tail replay has no
-        // such requirement, and a direct caller with a smaller queue gets a
-        // safe `resource_exhausted` restart instead of losing unacked data.
-        if (sub.queue.size() + needed > count_capacity ||
-            sub.queued_bytes + needed_bytes > byte_capacity) {
-            for (auto it = sub.queue.begin();
-                 it != sub.queue.end() &&
-                 (sub.queue.size() + needed > count_capacity ||
-                  sub.queued_bytes + needed_bytes > byte_capacity);) {
-                if (it->mode == delivery_mode::reliable) {
-                    ++it;
+            // A complete replay window contains every assigned sequence above the
+            // acknowledged one. Entries are appended in sequence order and are only
+            // popped after an ack (from the front) or by max_replay trimming (also
+            // from the front), so the first unacknowledged sequence must be the
+            // first surviving entry.
+            u64 expected = sub.acked_upto + 1;
+            bool gap = false;
+            std::size_t needed = 0;
+            std::size_t needed_bytes = 0;
+            for (const replay_entry& entry : sub.replay) {
+                if (entry.seq <= sub.acked_upto) {
                     continue;
                 }
-                it = queue_erase(sub, it);
-                ++counters.dropped_overflow;
+                if (entry.seq != expected) {
+                    gap = true;
+                    break;
+                }
+                ++expected;
+                if (!entry.in_queue) {
+                    if (entry.transmitted && entry.attempts >= budget) {
+                        return status(rpc_error(rpc_code::not_acknowledged,
+                                                "retransmission budget exhausted"));
+                    }
+                    ++needed;
+                    needed_bytes += entry.bytes;
+                }
             }
-        }
-        if (sub.queue.size() + needed > count_capacity ||
-            sub.queued_bytes + needed_bytes > byte_capacity) {
-            maybe_clear_high_water(sub);
-            return status(rpc_error(rpc_code::resource_exhausted,
-                                    "queue cannot hold the replay window"));
-        }
+            if (gap) {
+                return status(rpc_error(rpc_code::resource_exhausted,
+                                        "replay window gap"));
+            }
+            // Every assigned sequence is present iff the expected successor equals
+            // next_seq. A gap here means the window was trimmed at the front.
+            if (sub.next_seq > sub.acked_upto + 1 &&
+                expected != sub.next_seq) {
+                return status(rpc_error(rpc_code::resource_exhausted,
+                                        "replay window gap"));
+            }
+            if (needed == 0) {
+                return status{};
+            }
 
-        for (std::size_t index = sub.replay.size(); index > 0; --index) {
-            replay_entry& entry = sub.replay[index - 1];
-            if (entry.seq <= sub.acked_upto || entry.in_queue) {
-                continue;
+            // Make room by dropping queued UNRELIABLE messages only. A reliable
+            // queued message is part of the contiguous unacknowledged run; dropping
+            // it here would let a later sequence reach the consumer first. Front
+            // replay needs `max_messages >= max_replay` so the queue can hold the
+            // whole window; the long-poll start() enforces that. Tail replay has no
+            // such requirement, and a direct caller with a smaller queue gets a
+            // safe `resource_exhausted` restart instead of losing unacked data.
+            if (sub.queue.size() + needed > count_capacity ||
+                sub.queued_bytes + needed_bytes > byte_capacity) {
+                for (auto it = sub.queue.begin();
+                     it != sub.queue.end() &&
+                     (sub.queue.size() + needed > count_capacity ||
+                      sub.queued_bytes + needed_bytes > byte_capacity);) {
+                    if (it->mode == delivery_mode::reliable) {
+                        ++it;
+                        continue;
+                    }
+                    it = queue_erase(sub, it);
+                    ++counters.dropped_overflow;
+                }
             }
-            queued_message message;
-            message.target = state.active;
-            message.publisher_id = entry.publisher_id;
-            message.epoch = entry.epoch;
-            message.seq = entry.seq;
-            message.topic_seq = entry.topic_seq;
-            message.mode = delivery_mode::reliable;
-            message.payload = entry.payload;
-            message.bytes = entry.bytes;
-            queue_push_front(sub, std::move(message));
-            entry.in_queue = true;
-            if (entry.transmitted) {
-                ++entry.attempts;
-                ++counters.retransmits;
+            if (sub.queue.size() + needed > count_capacity ||
+                sub.queued_bytes + needed_bytes > byte_capacity) {
+                maybe_clear_high_water(sub);
+                return status(rpc_error(rpc_code::resource_exhausted,
+                                        "queue cannot hold the replay window"));
             }
+
+            for (std::size_t index = sub.replay.size(); index > 0; --index) {
+                replay_entry& entry = sub.replay[index - 1];
+                if (entry.seq <= sub.acked_upto || entry.in_queue) {
+                    continue;
+                }
+                queued_message message;
+                message.target = state.active;
+                message.publisher_id = entry.publisher_id;
+                message.epoch = entry.epoch;
+                message.seq = entry.seq;
+                message.topic_seq = entry.topic_seq;
+                message.mode = delivery_mode::reliable;
+                message.payload = entry.payload;
+                message.bytes = entry.bytes;
+                queue_push_front(sub, std::move(message));
+                entry.in_queue = true;
+                if (entry.transmitted) {
+                    ++entry.attempts;
+                    ++counters.retransmits;
+                }
+            }
+            note_high_water(sub);
+            maybe_clear_high_water(sub);
+            return status{};
+        } catch (...) {
+            return status{rpc_code::resource_exhausted};
         }
-        note_high_water(sub);
-        maybe_clear_high_water(sub);
-        return status{};
     }
 
     [[nodiscard]] bool take_from(hub::connection_id connection,

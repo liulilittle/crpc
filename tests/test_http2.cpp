@@ -1468,5 +1468,37 @@ CRPC_TEST(h2_huffman_decode_oom_returns_resource_exhausted) {
     CRPC_CHECK_EQ(static_cast<int>(rpc_code::resource_exhausted), static_cast<int>(s.code()));
 }
 
+CRPC_TEST(h2_hpack_decode_string_oom_returns_resource_exhausted) {
+    // Non-Huffman literal with a payload longer than SSO: the `out.assign` in
+    // hpack_decode_string must not let bad_alloc escape its noexcept frame.
+    const std::string literal(64, 'x');
+    std::vector<std::byte> buf;
+    buf.push_back(static_cast<std::byte>(literal.size())); // 7-bit length, no continuation
+    for (char c : literal) {
+        buf.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
+    }
+    // Control decode before arming.
+    {
+        std::size_t c = 0;
+        std::string o;
+        const status s = hpack_decode_string(span<const std::byte>(buf.data(), buf.size()), c, o);
+        CRPC_REQUIRE(static_cast<bool>(s));
+        CRPC_CHECK_EQ(literal, o);
+    }
+    std::size_t consumed = 0;
+    std::string out;
+    h2_oom_count = 0;
+    h2_oom_fired = false;
+    h2_oom_ordinal = 1; // out.assign allocates the 64-byte literal buffer.
+    h2_oom_counting = true;
+    h2_oom_armed.store(true, std::memory_order_seq_cst);
+    const status s = hpack_decode_string(span<const std::byte>(buf.data(), buf.size()), consumed, out);
+    h2_oom_counting = false;
+    h2_oom_armed.store(false, std::memory_order_seq_cst);
+    CRPC_CHECK(h2_oom_fired.load());
+    CRPC_CHECK_FALSE(static_cast<bool>(s));
+    CRPC_CHECK_EQ(static_cast<int>(rpc_code::resource_exhausted), static_cast<int>(s.code()));
+}
+
 CRPC_TEST_MAIN()
 

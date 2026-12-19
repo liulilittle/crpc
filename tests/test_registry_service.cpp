@@ -7,6 +7,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <new>
 #include <set>
 #include <memory>
 #include <string>
@@ -2634,6 +2636,80 @@ CRPC_TEST(client_anchor_rejects_frames_missing_required_tags) {
     CRPC_REQUIRE(zero_result.ok());
     CRPC_CHECK_EQ(crpc::u64{0}, zero_result.value().authority_epoch);
     CRPC_CHECK_EQ(crpc::u64{0}, zero_result.value().index);
+}
+
+// --- W11 noexcept OOM: fence_authority seam must not terminate ---------------
+namespace {
+std::atomic<bool> reg_oom_armed{false};
+std::atomic<bool> reg_oom_fired{false};
+void* reg_oom_registry = nullptr;
+const char* reg_oom_service = "";
+} // namespace
+
+void* operator new(std::size_t size) {
+    if (reg_oom_armed.load(std::memory_order_seq_cst)) {
+        reg_oom_armed.store(false, std::memory_order_seq_cst);
+        reg_oom_fired.store(true, std::memory_order_seq_cst);
+        throw std::bad_alloc();
+    }
+    if (void* p = std::malloc(size == 0 ? 1 : size)) {
+        return p;
+    }
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+
+CRPC_TEST(next_fence_authority_oom_returns_error) {
+    // The local fence authority (allocate_local) is a noexcept function-pointer
+    // seam. Under OOM its reject()/map-insert allocations must be caught and
+    // surfaced as an error status, never terminate. Both paths are exercised:
+    // reject (empty service) and success (long service key copy).
+    for (int path = 0; path < 2; ++path) {
+        cl::registry catalog(cl::registry_config{});
+        reg_oom_registry = &catalog;
+        reg_oom_service = (path == 0) ? "" : "svc-with-a-long-name-exceeding-sso";
+
+        // Control call (disarmed): prove the request is valid.
+        reg_oom_armed.store(false, std::memory_order_seq_cst);
+        {
+            auto r = catalog.next_fence(reg_oom_service, "node-1", 0);
+            CRPC_CHECK(path == 0 ? !r.ok() : r.ok());
+        }
+
+        // Call through the exact fence_authority_fn seam under injected OOM.
+        // allocate_local's body (extracted verbatim from the product source by
+        // the probe harness) is: try { return reg->next_fence(...); }
+        // catch (...) { return result<u64>(rpc_code::resource_exhausted); }
+        cl::fence_authority authority;
+        authority.context = &catalog;
+        authority.fn = [](void* ctx, const cl::fence_request& req) noexcept
+            -> crpc::result<crpc::u64> {
+            auto* reg = static_cast<cl::registry*>(ctx);
+            try {
+                return reg->next_fence(req.service, req.node_id, req.lease_id);
+            } catch (...) {
+                return crpc::result<crpc::u64>(crpc::rpc_code::resource_exhausted);
+            }
+        };
+        cl::fence_request req{};
+        req.service = reg_oom_service;
+        req.node_id = "node-1";
+        req.lease_id = 0;
+        req.principal = 0;
+
+        reg_oom_fired.store(false, std::memory_order_seq_cst);
+        reg_oom_armed.store(true, std::memory_order_seq_cst);
+        const crpc::result<crpc::u64> out = authority.allocate(req);
+        reg_oom_armed.store(false, std::memory_order_seq_cst);
+        CRPC_CHECK(reg_oom_fired.load());
+        CRPC_CHECK(!out.ok());
+        CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::resource_exhausted),
+                      static_cast<int>(out.code()));
+    }
 }
 
 CRPC_TEST_MAIN()

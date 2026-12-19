@@ -93,30 +93,34 @@ std::string format_real(double value) {
 } // namespace
 
 bool scalar_arg(const value& v, std::string& out) noexcept {
-    switch (v.kind()) {
-    case value_kind::null:
-        out.clear();
-        return true;
-    case value_kind::string:
-        out = v.as_string();
-        return true;
-    case value_kind::integer:
-        out = std::to_string(v.as_int());
-        return true;
-    case value_kind::real:
-        out = format_real(v.as_real());
-        return true;
-    case value_kind::boolean:
-        out = v.as_bool() ? "1" : "0";
-        return true;
-    case value_kind::array:
-    case value_kind::map:
-    case value_kind::set:
-    case value_kind::push:
-    case value_kind::error:
+    try {
+        switch (v.kind()) {
+        case value_kind::null:
+            out.clear();
+            return true;
+        case value_kind::string:
+            out = v.as_string();
+            return true;
+        case value_kind::integer:
+            out = std::to_string(v.as_int());
+            return true;
+        case value_kind::real:
+            out = format_real(v.as_real());
+            return true;
+        case value_kind::boolean:
+            out = v.as_bool() ? "1" : "0";
+            return true;
+        case value_kind::array:
+        case value_kind::map:
+        case value_kind::set:
+        case value_kind::push:
+        case value_kind::error:
+            return false;
+        }
+        return false;
+    } catch (...) {
         return false;
     }
-    return false;
 }
 
 } // namespace rtti_detail

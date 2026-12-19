@@ -419,7 +419,11 @@ namespace {
 // verified `req.node_id` against the rule.
 result<u64> allocate_local(void* context, const fence_request& request) noexcept {
     auto* reg = static_cast<registry*>(context);
-    return reg->next_fence(request.service, request.node_id, request.lease_id);
+    try {
+        return reg->next_fence(request.service, request.node_id, request.lease_id);
+    } catch (...) {
+        return result<u64>(rpc_code::resource_exhausted);
+    }
 }
 
 } // namespace
