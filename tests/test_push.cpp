@@ -50,7 +50,7 @@ namespace {
 std::atomic<int> g_oom_fail_size_min{0};
 std::atomic<int> g_oom_fired{0};
 std::atomic<std::size_t> g_oom_hit_size{0};
-constexpr std::size_t k_queue_node_size_min = 64;
+[[maybe_unused]] constexpr std::size_t k_queue_node_size_min = 64;
 struct oom_arm {
     explicit oom_arm(std::size_t min_size) {
         g_oom_fired.store(0, std::memory_order_relaxed);
