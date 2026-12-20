@@ -78,6 +78,12 @@ void* operator new(std::size_t size) {
     throw std::bad_alloc();
 }
 void* operator new[](std::size_t size) { return ::operator new(size); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try { return ::operator new(size); } catch (...) { return nullptr; }
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
+    try { return ::operator new[](size); } catch (...) { return nullptr; }
+}
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
@@ -1626,6 +1632,7 @@ CRPC_TEST(hub_front_replay_success_clears_slow_high_water) {
 // elements), so we retry a bounded number of publishes until the arm fires.
 // Each non-firing publish succeeds; the firing publish must leave every O(1)
 // aggregate unchanged.
+#if !defined(CRPC_SHARED)
 CRPC_TEST(hub_oom_publish_queue_push_back_keeps_stats_exact) {
     hub h;
     subscribe_options opts;
@@ -1681,6 +1688,7 @@ CRPC_TEST(hub_oom_size_predicate_hits_queue_node) {
     CRPC_CHECK_EQ(h.stats().queued_messages, before.queued_messages);
     CRPC_CHECK_EQ(h.stats().queued_bytes, before.queued_bytes);
 }
+#endif
 
 // Normal paths are byte-for-byte unchanged: with no arm active the injector is
 // fully transparent and publishes queue normally (no catch entered).
@@ -1703,6 +1711,7 @@ CRPC_TEST(hub_normal_publish_unaffected_by_injector_when_disarmed) {
 // Long topics (>SSO) force the topic.assign allocation inside the catch-protected
 // body; the retransmission-budget branch builds a >SSO rpc_error message.
 
+#if !defined(CRPC_SHARED)
 CRPC_TEST(decode_subscribe_request_oom_returns_resource_exhausted) {
     const std::string topic(64, 's');
     std::vector<std::byte> in(12 + topic.size(), std::byte{0});
@@ -1783,5 +1792,6 @@ CRPC_TEST(retransmit_front_sub_oom_returns_resource_exhausted) {
     }
     CRPC_CHECK(caught_oom);
 }
+#endif
 
 CRPC_TEST_MAIN()

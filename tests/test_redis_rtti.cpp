@@ -66,6 +66,12 @@ void* operator new(std::size_t size) {
     throw std::bad_alloc();
 }
 void* operator new[](std::size_t size) { return ::operator new(size); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try { return ::operator new(size); } catch (...) { return nullptr; }
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
+    try { return ::operator new[](size); } catch (...) { return nullptr; }
+}
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
@@ -821,6 +827,7 @@ CRPC_TEST(rtti_client_execute_dto_round_trip) {
     c.close();
 }
 
+#if !defined(CRPC_SHARED)
 CRPC_TEST(rtti_scalar_arg_oom_returns_false) {
     // A long string value takes the out = v.as_string() branch, whose allocation
     // must be caught inside scalar_arg's noexcept frame (returns false).
@@ -841,6 +848,7 @@ CRPC_TEST(rtti_scalar_arg_oom_returns_false) {
     CRPC_CHECK(rtti_oom_fired.load());
     CRPC_CHECK_FALSE(ok);
 }
+#endif
 
 CRPC_TEST_MAIN()
 

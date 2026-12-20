@@ -183,6 +183,7 @@ CRPC_TEST(net_resolve_hostname) {
     }
 }
 
+#if !defined(CRPC_SHARED)
 CRPC_TEST(net_resolve_worker_oom_returns_resource_exhausted) {
     // Fault injection: arm the `operator new` hook so the resolver's detached
     // worker throws std::bad_alloc at its first `addresses.push_back`. With the
@@ -204,6 +205,7 @@ CRPC_TEST(net_resolve_worker_oom_returns_resource_exhausted) {
                        static_cast<int>(resolved.code()));
     }
 }
+#endif
 
 CRPC_TEST(net_resolve_rejects_malformed) {
     const auto empty = resolve_host("");

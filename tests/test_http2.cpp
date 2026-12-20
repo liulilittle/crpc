@@ -1404,11 +1404,18 @@ void* operator new(std::size_t size) {
     throw std::bad_alloc();
 }
 void* operator new[](std::size_t size) { return ::operator new(size); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try { return ::operator new(size); } catch (...) { return nullptr; }
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
+    try { return ::operator new[](size); } catch (...) { return nullptr; }
+}
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
+#if !defined(CRPC_SHARED)
 CRPC_TEST(h2_decode_settings_oom_returns_resource_exhausted) {
     std::vector<std::byte> payload;
     for (std::uint16_t id = 1; id <= 4; ++id) {
@@ -1499,6 +1506,7 @@ CRPC_TEST(h2_hpack_decode_string_oom_returns_resource_exhausted) {
     CRPC_CHECK_FALSE(static_cast<bool>(s));
     CRPC_CHECK_EQ(static_cast<int>(rpc_code::resource_exhausted), static_cast<int>(s.code()));
 }
+#endif
 
 CRPC_TEST_MAIN()
 

@@ -2702,6 +2702,7 @@ CRPC_TEST(tc48_container_crc_failure_zero_written) {
 // and the first write_dynamic_block setup. A warmup compress before arming
 // reproduces the exact sequence (verified by the instrumented calibration
 // probe: phase 288 begins at ordinal 16 for the 512-byte text_bytes input).
+#if !defined(CRPC_SHARED)
 CRPC_TEST(deflate_oom_build_code_lengths_returns_encode_error) {
     const std::vector<std::byte> plain = text_bytes(512);
     const std::size_t bound = compressed_payload_bound(compression_algorithm::deflate, plain.size());
@@ -2746,5 +2747,6 @@ CRPC_TEST(deflate_oom_ordinal_calibration_fires) {
                    .ok());
     CRPC_CHECK(arm.fired());
 }
+#endif
 
 CRPC_TEST_MAIN()

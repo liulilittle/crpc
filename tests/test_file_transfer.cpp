@@ -393,11 +393,18 @@ void* operator new(std::size_t size) {
     throw std::bad_alloc();
 }
 void* operator new[](std::size_t size) { return ::operator new(size); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try { return ::operator new(size); } catch (...) { return nullptr; }
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
+    try { return ::operator new[](size); } catch (...) { return nullptr; }
+}
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
+#if !defined(CRPC_SHARED)
 CRPC_TEST(file_transfer_sha256_oom_finalize_survives) {
     upload_options options = memory_options(1024 * 1024);
     options.compute_sha256 = true;
@@ -422,5 +429,6 @@ CRPC_TEST(file_transfer_sha256_oom_finalize_survives) {
     ft_oom_armed.store(false, std::memory_order_seq_cst);
     CRPC_CHECK(ft_oom_fired.load());
 }
+#endif
 
 CRPC_TEST_MAIN()

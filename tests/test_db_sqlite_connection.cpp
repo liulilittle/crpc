@@ -655,11 +655,18 @@ void* operator new(std::size_t size) {
     throw std::bad_alloc();
 }
 void* operator new[](std::size_t size) { return ::operator new(size); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    try { return ::operator new(size); } catch (...) { return nullptr; }
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
+    try { return ::operator new[](size); } catch (...) { return nullptr; }
+}
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
+#if !defined(CRPC_SHARED)
 CRPC_TEST(sqlite_streaming_last_error_oom_returns_resource_exhausted) {
     require_backend();
     connection session{connection_options{}};
@@ -686,5 +693,6 @@ CRPC_TEST(sqlite_streaming_last_error_oom_returns_resource_exhausted) {
     CRPC_CHECK_EQ(static_cast<int>(crpc::rpc_code::resource_exhausted),
                   static_cast<int>(err.code));
 }
+#endif
 
 CRPC_TEST_MAIN()

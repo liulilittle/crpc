@@ -918,6 +918,7 @@ CRPC_TEST(split_tokens_rules) {
 // next() path, that allocation must be caught in take_value itself and surfaced
 // as result::error + resource_exhausted, never as std::terminate. The injected
 // counter is asserted so a case that never reaches assign cannot pass as green.
+#if !defined(CRPC_SHARED)
 CRPC_TEST(text_parse_value_assign_oom_returns_resource_exhausted) {
     const std::size_t n = 64; // > MSVC SSO (15) -> assign allocates on the heap.
     text_parser parser(1024);
@@ -972,6 +973,7 @@ CRPC_TEST(text_parse_meta_value_assign_oom_returns_resource_exhausted) {
                   static_cast<int>(parser.error()));
     CRPC_CHECK_EQ(1, g_tv_oom_injected.load(std::memory_order_relaxed));
 }
+#endif
 
 // Control: the identical path with no injection must still decode the value.
 // Proves the injection alone causes the error, not the parsing path itself.
